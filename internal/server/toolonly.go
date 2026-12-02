@@ -48,6 +48,7 @@ import (
 //     （≈1400B / 950B），句号收尾、零工具调用；
 //   - 按 25 分钟样本放宽到 N token 的覆盖率（prompt≥8k 那批 46 条）：
 //     ≤650(2000B) 41% / ≤1000 76% / ≤2500 87% / 不设限 100%。
+//
 // 上限取 2000B。曾试过放到 7500B（覆盖 41%→77%），但上线后出现反向副作用：
 // 已经写完的任务被推着再调一次工具（用户反馈「任务该结束了却一直在工具调用」），
 // 因为「模型肯再调一次」并不等于「它还没做完」。在没有可靠判据区分「提前收尾」与
@@ -151,7 +152,7 @@ func toolOnlyLastSentence(s string) string {
 // toolOnlyNudge 安全续写的指令。必须点明「别再用文字解释」——否则模型会再写一段
 // 总结，那段正文会被丢弃，等于白发一次请求；也必须点明「不要重复上一个工具调用」，
 // 否则一个以为「再来一次就好」的模型会把刚执行完的工具原样再跑一遍（写操作会二次生效）。
-const toolOnlyNudge = "继续执行下一步。需要查看文件、执行命令或使用工具时，直接调用工具，不要再用文字解释或重复已有结论。不要重复调用刚才已经执行过的同一个工具、也不要重发相同的参数。如果确实已经全部完成，请只回复 DONE。"
+const toolOnlyNudge = "继续执行下一步。需要查看文件、执行命令或使用工具时，直接调用工具，不要再用文字解释或重复已有结论。不要重复调用刚才已经执行过的同一个工具、也不要重发相同的参数。如果确实已经全部完成，不要输出任何内容，直接结束。"
 
 // lastMessageIsToolResult 请求体的最后一条消息是否工具结果。
 //
@@ -175,46 +176,68 @@ func lastMessageIsToolResult(body []byte) bool {
 // tryToolOnlyRescue 安全续写：只采纳工具调用，正文一律丢弃。
 func (r *continueReader) tryToolOnlyRescue() bool {
 	switch {
-	case r.toolOnlyTried, r.narrationTries > 0, r.errSeen, r.toolSeen, r.clientGone(), r.outputCapped():
-		return false
+	case r.toolOnlyTried:
+		return r.skip("toolonly", "tried")
+	case r.narrationTries > 0:
+		return r.skip("toolonly", "narration_first")
+	case r.errSeen:
+		return r.skip("toolonly", "err_frame")
+	case r.toolSeen:
+		return r.skip("toolonly", "tool_seen")
+	case r.browserIncomplete:
+		return r.skip("toolonly", "browser_incomplete")
+	case r.browserCompleteTried:
+		return r.skip("toolonly", "browser_complete_tried")
+	case r.clientGone():
+		return r.skip("toolonly", "client_gone")
+	case r.outputCapped():
+		return r.skip("toolonly", "output_capped")
 	case r.finish != "stop":
-		return false
+		return r.skip("toolonly", "finish_not_stop")
 	case r.text.Len() == 0 || r.text.Len() > toolOnlyMaxBytes:
-		return false
+		return r.skip("toolonly", "text_len")
 	case r.atSegmentCap():
-		return false
+		return r.skip("toolonly", "segment_cap")
 	}
 	// 正文里含工具调用标记（DSML / XML 形态）：客户端会自己解析执行，这不是「提前收尾」。
 	if hasToolCallMarkup(r.text.String()) {
-		return false
+		return r.skip("toolonly", "tool_markup")
 	}
 	// 模型在等用户拍板（问句 / 「请确认后我再…」）：故意的收尾，不能替它继续。
 	// 这条比长度闸门更优先——线上就是这么把「等确认的邮件」直接发出去的（issue #209）。
 	if textYieldsToUser(r.text.String()) {
-		return false
+		return r.skip("toolonly", "yields_to_user")
 	}
 	// 正文已经像最终答复（够长 + 以句末标点收尾）：不救。见 toolOnlyFinalAnswerBytes
 	// 的实测依据——不加这条时 agent 客户端的每个回合都会被推着多调一次工具。
 	if toolOnlyLooksFinished(r.text.String()) {
-		return false
+		return r.skip("toolonly", "looks_finished")
 	}
 	// 尾部落在预告符上：交给 narration（那条会把正文接上去，比这里更合适）。
 	if narrationTailSuspends(r.text.String()) {
-		return false
+		return r.skip("toolonly", "tail_suspends")
 	}
 	declared, toolTurn := bodyToolShape(r.body)
-	if !declared || !toolTurn || !lastMessageIsToolResult(r.body) {
-		return false
+	if !declared || !toolTurn {
+		return r.skip("toolonly", "no_tool_history")
+	}
+	if !lastMessageIsToolResult(r.body) {
+		return r.skip("toolonly", "last_not_tool_result")
 	}
 	// prompt 未知（上游没给 usage）就不救：无法区分长会话与一句问答。
-	if p, ok := r.usage["prompt_tokens"].(float64); !ok || p < toolOnlyMinPrompt {
-		return false
+	p, ok := r.usage["prompt_tokens"].(float64)
+	if !ok {
+		return r.skip("toolonly", "usage_unknown")
+	}
+	if p < toolOnlyMinPrompt {
+		return r.skip("toolonly", "prompt_short")
 	}
 	body, err := r.continuationBodyWithNudge(toolOnlyNudge)
 	if err != nil {
-		return false
+		return r.skip("toolonly", "body_build_failed")
 	}
 	r.toolOnlyTried = true
+	noteRescue("toolonly")
 	// 首段的终态帧先存起来：续写段如果只给正文，要原样回放这一份。
 	r.origFinish, r.origTail = r.finish, r.tail
 	// 异步换段：等待期内客户端只会收到 keepalive（见 openSegmentAsync）。
