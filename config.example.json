@@ -91,7 +91,9 @@
     "passthrough_ip": false,
     "dump_dir": "",
     "dump_max_bytes": 0,
-    "restriction_hold_seconds": 1800
+    "restriction_hold_seconds": 1800,
+    "restriction_hold_enabled": true,
+    "auth_hold_enabled": true
   },
   "features": {
     "sanitize_blacklist_fingerprints": true,

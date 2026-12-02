@@ -524,6 +524,11 @@ func (p *Pool) PickByUIDForModel(uid, model string) *auth.Auth {
 		return nil
 	}
 	now := time.Now()
+	// 域级派发闸：粘性路径同样停派（否则「域已暂停」只对普通轮转生效，
+	// 绑定了会话的客户端仍会持续打上游）。
+	if p.realmHeldLocked(e.a.Realm(), now) {
+		return nil
+	}
 	if !p.selectable(e, now, model) {
 		return nil
 	}

@@ -136,6 +136,14 @@ type Pool struct {
 	// scheduling 策略游标：(realm, 模型) → 上次用到的账号。运行态不持久化
 	// （重启从环头重来，只影响下一次的起点，不影响正确性）。
 	scheduling map[string]scheduleCursor
+	// realmHolds 域级派发闸（SetRealmHold 注入；nil = 无闸，缺省即现状）。
+	// 网关在「token 失效潮」/「11140 风控连坐」时暂停整个域派发——池子在这里统一
+	// 拦下，而不是在每个 handler 的取号点各写一遍：所有调用方（chat / images /
+	// search / fetch / videos / 3D / embeddings / 粘性路径）天然全覆盖。
+	// 与 egress/windows 同口径：进程内状态，重启清零；面板可手动恢复（ClearRealmHold）。
+	realmHolds func(realm string) bool
+	// heldRealms 当前被域级闸挡住的域（realm → 最近一次拦截时刻），供 /status 透出。
+	heldRealms map[string]time.Time
 }
 
 // defaultBreaker* 熔断器默认参数（FreeBuff2API 参考口径）。
@@ -178,6 +186,43 @@ func (p *Pool) Close() {
 		close(p.stopCh)
 	})
 	p.Flush()
+}
+
+// SetRealmHold 注入域级派发闸：fn(realm) 为 true 时该域选号一律返回 nil
+//（网关在 token 失效潮 / 11140 风控连坐期间暂停该域派发）。nil = 关闭。
+// 回调在 pick / PickByUID 的锁内调用，必须无阻塞、不得反向调用 Pool 方法。
+func (p *Pool) SetRealmHold(fn func(realm string) bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.realmHolds = fn
+}
+
+// HeldRealms 当前被域级派发闸挡住的域（realm → 最近一次拦截时刻），/status 透出用。
+func (p *Pool) HeldRealms() map[string]time.Time {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if len(p.heldRealms) == 0 {
+		return nil
+	}
+	out := make(map[string]time.Time, len(p.heldRealms))
+	for k, v := range p.heldRealms {
+		out[k] = v
+	}
+	return out
+}
+
+// realmHeldLocked 域级派发闸判定（调用方已持 p.mu）。realm 为空 = 不过滤（老语义）。
+// 命中时记录时刻供 /status 展示——「选号返回 nil」的成因里多了一类，运维要能区分
+// 「池子空了」与「网关自己把域停了」（同 noSelect 的可观测性口径）。
+func (p *Pool) realmHeldLocked(realm string, now time.Time) bool {
+	if p.realmHolds == nil || realm == "" || !p.realmHolds(realm) {
+		return false
+	}
+	if p.heldRealms == nil {
+		p.heldRealms = map[string]time.Time{}
+	}
+	p.heldRealms[realm] = now
+	return true
 }
 
 // SetBreaker 注入熔断器参数（main 从 config 解析后调用）。非正值保留原值（用默认）。

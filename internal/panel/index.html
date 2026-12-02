@@ -1116,6 +1116,27 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
         </div>
       </div>
 
+      <!-- 派发暂停：账号池回答「哪些号不能用」，这张表回答「网关为什么整域不派发」。
+           两类闸同源展示（401 失效潮 / 11140 风控连坐），数据来自 /panel/api/overview
+           的 holds（无暂停时为 null，整卡隐藏）。「恢复派发」只清网关侧暂停，
+           不动任何账号的禁用/冷却——那各自在账号行有入口。 -->
+      <div class="box" id="holdsBox" hidden>
+        <header>
+          <h3>派发暂停 <span class="hint">整域暂时不向上游发请求（连坐保护）</span></h3>
+          <span class="grow"></span>
+          <span class="note" id="holdsNote"></span>
+        </header>
+        <div class="tbl-wrap">
+        <table class="acc">
+          <thead><tr>
+            <th>域</th><th>类型</th><th class="num">连续触发</th><th>解除时间</th>
+            <th class="num">剩余</th><th class="c-acts"></th>
+          </tr></thead>
+          <tbody id="holdsBody"></tbody>
+        </table>
+        </div>
+      </div>
+
       <!-- 模型锁池：账号池回答「哪些号不能用」，这张表回答「哪些模型不能用、还要锁多久」。
            数据来自 /panel/api/overview 的 model_locks（与 /status 同源，无锁时为 null）。 -->
       <div class="box">
@@ -1797,6 +1818,17 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
                 <input name="models_aliases" placeholder="claude-opus-4=glm-5.2, gpt-5=global:gpt-5.4">
                 <span class="hint">逗号分隔的「客户端名=真实模型名」；真实名可带 cn:/global: 前缀跨域指向；响应回显客户端原发名；目标仍受黑名单约束，保存即热生效</span></label>
             </div>
+
+            <div class="hr"></div>
+            <div class="grid2">
+              <label class="fld"><span class="lb">11140 连坐暂停时长</span>
+                <input name="restriction_hold_seconds" type="number" min="0" placeholder="1800">
+                <span class="hint">秒；0 = 只停手不暂停整域；保存即热生效</span></label>
+            </div>
+            <div class="switch"><span class="lb">401 失效潮连坐（网关 401 经 refresh 求证为真失效 → 暂停该域派发 1h，连续触发翻倍至 4h）</span>
+              <input type="checkbox" name="auth_hold_enabled"></div>
+            <div class="switch"><span class="lb">11140 风控连坐（多号被上游限制 → 暂停该域派发）</span>
+              <input type="checkbox" name="restriction_hold_enabled"></div>
 
             <div class="hr"></div>
             <div class="grid2">

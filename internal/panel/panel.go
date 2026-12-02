@@ -91,6 +91,22 @@ type Config struct {
 	// 面板据它在限流提示里标注「已路由至 X」—— 否则用户看到「v4.1 限流」
 	// 会以为服务断了，实际请求已被自动改道到等价模型继续服务。
 	ModelFallback func() map[string]string
+
+	// Holds 域级派发暂停（401 失效潮 / 11140 风控连坐）的查询与手动恢复。
+	// 由 main 注入 handler 的实现；nil 时该卡片隐藏、恢复接口返回 501。
+	Holds       func() []HoldView
+	ReleaseHold func(realm, kind string) bool
+}
+
+// HoldView 面板「派发暂停」卡片的一行（形状与 server.HoldView 一致；面板不 import
+// server——server 反过来持有 panel handler，同包会成环）。
+type HoldView struct {
+	Realm        string `json:"realm"`
+	Kind         string `json:"kind"` // gateway401 / restriction
+	Label        string `json:"label"`
+	Until        string `json:"until"`
+	RemainingSec int    `json:"remaining_sec"`
+	Streak       int    `json:"streak"`
 }
 
 // Panel 管理面板 handler。挂载方式：外层 mux Handle("/panel/", panel)，
@@ -167,6 +183,14 @@ type Panel struct {
 	campaignCache   campaignCacheEntry
 	// taskLive 实时任务快照与「同一时刻只跑一轮」的闸门（tasklive.go）。
 	taskLive liveCache
+}
+
+// SetHolds 注入域级派发暂停的查询与手动恢复（main 装配期调用；nil = 功能关闭）。
+// 用 setter 而不是构造参数：main 里 panel.New 先于 server.NewHandler（面板要作为
+// handler 的依赖注入），而这两个回调由 handler 提供——装配顺序决定的，不是设计选择。
+func (p *Panel) SetHolds(view func() []HoldView, release func(realm, kind string) bool) {
+	p.cfg.Holds = view
+	p.cfg.ReleaseHold = release
 }
 
 // SetGrowthConcurrency 设置排程轮次的账号间并发（1-4；<=0 视为默认 1）。面板保存配置时热改。
@@ -260,6 +284,9 @@ func (p *Panel) routes() {
 	p.mux.HandleFunc("GET /panel/theme.js", p.themeScript)
 	p.mux.HandleFunc("GET /panel/app.js", p.appScript)
 	p.mux.HandleFunc("GET /panel/api/overview", p.overview)
+	// 域级派发暂停（401 失效潮 / 11140 风控连坐）的手动恢复：暂停期内该域请求
+	// 快速失败，运维确认风险过去后从这里恢复，不必等退避到期。
+	p.mux.HandleFunc("POST /panel/api/holds/release", p.releaseHold)
 	// 账号目录热重载（issue #199）：脚本/编排服务的确定性入口；后台轮询走同一实现。
 	p.mux.HandleFunc("POST /panel/api/accounts/reload", p.reloadAccounts)
 	p.proxyRoutes()
@@ -432,7 +459,49 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 		"balance_refreshed_at": p.balanceRefreshedAt(),
 		// 账号目录热重载（issue #199）：面板显示「上次重载时间/结果摘要」。
 		"reload": p.reloadSnapshot(),
+		// 域级派发暂停（401 失效潮 / 11140 风控连坐）：无暂停时为 null。
+		"holds": p.holdsSnapshot(),
 	})
+}
+
+// holdsSnapshot 当前生效的域级派发暂停；未注入或没有生效中的暂停时返回 nil。
+func (p *Panel) holdsSnapshot() []HoldView {
+	if p.cfg.Holds == nil {
+		return nil
+	}
+	return p.cfg.Holds()
+}
+
+// releaseHold 手动解除某域某类派发暂停（POST /panel/api/holds/release，JSON
+// {"realm":"cn","kind":"gateway401"}；kind 省略 = 两类都解）。
+// 只清网关侧的暂停状态，不碰账号池里任何账号的禁用/冷却——那些各自有既有入口。
+func (p *Panel) releaseHold(w http.ResponseWriter, r *http.Request) {
+	if p.cfg.ReleaseHold == nil {
+		writeErr(w, http.StatusNotImplemented, "holds not configured")
+		return
+	}
+	var req struct {
+		Realm string `json:"realm"`
+		Kind  string `json:"kind"`
+	}
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json: "+err.Error())
+		return
+	}
+	// 白名单：未知 realm/kind 一律 400（默认拒绝），不静默当成「全解」。
+	if req.Realm != "cn" && req.Realm != "global" {
+		writeErr(w, http.StatusBadRequest, `realm must be "cn" or "global"`)
+		return
+	}
+	switch req.Kind {
+	case "", "all", "gateway401", "restriction":
+	default:
+		writeErr(w, http.StatusBadRequest, `kind must be "gateway401", "restriction" or "all"`)
+		return
+	}
+	released := p.cfg.ReleaseHold(req.Realm, req.Kind)
+	log.Printf("panel: release hold realm=%s kind=%q released=%v", req.Realm, req.Kind, released)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "released": released})
 }
 
 // reloadSnapshot 热重载状态（面板展示用）。无轮询时 interval_sec=0，前端据此

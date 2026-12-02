@@ -58,3 +58,10 @@ server.exe
 
 # Local build artifacts (local-45/build.sh 的产物，不进仓库)
 /local-45/dist/
+
+# 代理/浏览器自动化产物（Playwright MCP 快照与 console 日志）。
+# 快照会把页面上的表单值原样写进 yml——含面板「API 密钥」输入框的明文 key，
+# 提交即泄密（2026-12-02 安全审查命中）。这类文件只用于本地排查，永不入库。
+.playwright-mcp/
+# OMC 编排运行态（session id / transcript 绝对路径 / 成本 / cwd），同样不入库。
+.omc/

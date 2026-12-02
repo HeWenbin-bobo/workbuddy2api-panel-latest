@@ -751,6 +751,31 @@ function renderModelLocks(rows) {
   }).join(''));
 }
 
+// renderHolds 派发暂停（401 失效潮 / 11140 风控连坐）：整域停派的现状与手动恢复。
+// 后端只返回生效中的暂停（无暂停为 null），这里据 rows 显隐整张卡片。
+function renderHolds(rows) {
+  const box = $('holdsBox');
+  if (!box) return;
+  const list = Array.isArray(rows) ? rows : [];
+  box.hidden = !list.length;
+  $('holdsNote').textContent = list.length ? list.length + ' 个域暂停派发' : '';
+  if (!list.length) return;
+  setHTML($('holdsBody'), list.map(r => {
+    const kind = r.kind === 'restriction' ? 'bad' : 'warn';
+    const label = esc(r.label || r.kind || '—');
+    const until = r.until && !/^0001-/.test(r.until) ? fmtLocalDateTime(r.until) : '—';
+    const streak = r.streak > 1 ? r.streak + ' 次' : '1 次';
+    return '<tr>' +
+      '<td>' + (r.realm === 'global' ? '国际版' : '国内版') + '</td>' +
+      '<td><span class="tag ' + kind + '">' + label + '</span></td>' +
+      '<td class="num">' + streak + '</td>' +
+      '<td class="num">' + esc(until) + '</td>' +
+      '<td class="num">' + dur(r.remaining_sec || 0) + '</td>' +
+      '<td class="acts"><button class="xs" data-hrealm="' + esc(r.realm) + '" data-hkind="' + esc(r.kind) + '" title="确认风险已过去后恢复该域派发；只清网关侧暂停，不动账号状态">恢复派发</button></td>' +
+      '</tr>';
+  }).join(''));
+}
+
 function displayVersion(version) {
   const value = String(version || 'dev').replace(/^v/, '');
   return value === 'dev' ? 'dev' : 'v' + value;
@@ -967,6 +992,9 @@ async function loadOverview(quiet) {
       renderAccounts(d.accounts || []);
       renderModelLocks(d.model_locks);
     }
+    // 派发暂停（401 失效潮 / 11140 连坐）：每次刷新都渲染——剩余时间在走，
+    // 与账号表不同，内容每次都在变，不能进上面的指纹跳过。
+    renderHolds(d.holds);
     // 到期提醒随首页统计一起刷新：只用响应里已有的最早到期快照，零上游请求。
     renderExpirySnapshot(d);
   } catch (e) {
@@ -1033,6 +1061,26 @@ $('accBody').addEventListener('click', async ev => {
     loadOverview(true);
   }
 });
+
+// 派发暂停行的「恢复派发」：只清网关侧暂停（账号的禁用/冷却各自有入口）。
+// 确认框写清后果——暂停期内该域请求是快速失败，恢复后立刻重新打上游。
+if ($('holdsBody')) {
+  $('holdsBody').addEventListener('click', async ev => {
+    const b = ev.target.closest('button[data-hrealm]');
+    if (!b) return;
+    const realm = b.dataset.hrealm, kind = b.dataset.hkind;
+    const what = realm === 'global' ? '国际版' : '国内版';
+    if (!confirm('确认恢复「' + what + '」派发？\n\n' +
+      '· 只清网关侧的连坐暂停，不改变任何账号的禁用/冷却状态\n' +
+      '· 若失效潮/风控扫荡仍在，恢复后请求会立刻再次撞上并重新触发暂停（计数从 1 重新起算）')) return;
+    b.disabled = true;
+    try {
+      const r = await api('holds/release', { method: 'POST', body: JSON.stringify({ realm, kind }) });
+      toast(r.released ? '已恢复「' + what + '」派发' : '该域当前没有生效中的暂停', r.released ? 'ok' : 'warn');
+    } catch (e) { toast(e.message, 'err'); }
+    finally { b.disabled = false; loadOverview(true); }
+  });
+}
 
 $('btnCheckinAll').onclick = async () => {
   try { await api('checkin_all', { method: 'POST' }); toast('全部签到已开始，结果见日志', 'ok'); }
@@ -1979,6 +2027,10 @@ const CFG_MAP = {
   ttl: ['session_sticky', 'ttl'],
   timeout_seconds: ['upstream', 'timeout_seconds'], header_timeout_seconds: ['upstream', 'header_timeout_seconds'],
   idle_timeout_seconds: ['upstream', 'idle_timeout_seconds'], user_agent: ['upstream', 'user_agent'],
+  // 两道域级连坐闸：开关独立（默认开）、11140 时长可调；保存即热生效。
+  auth_hold_enabled: ['upstream', 'auth_hold_enabled'],
+  restriction_hold_enabled: ['upstream', 'restriction_hold_enabled'],
+  restriction_hold_seconds: ['upstream', 'restriction_hold_seconds'],
   prompt_mode: ['prompt', 'mode'], prompt_file: ['prompt', 'file'],
   keep_recent_rounds: ['prompt', 'keep_recent_rounds'],
   sanitize_blacklist_fingerprints: ['features', 'sanitize_blacklist_fingerprints'],

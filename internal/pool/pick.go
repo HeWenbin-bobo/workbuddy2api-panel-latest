@@ -47,6 +47,11 @@ func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
+	// 域级派发闸（SetRealmHold）：token 失效潮 / 11140 连坐期间该域整个停派。
+	// 放在最前——此时拿任何号去打上游都是白送一次失败（甚至把号送进风控/计死）。
+	if p.realmHeldLocked(realm, now) {
+		return nil
+	}
 	realmOK := func(e *entry) bool { return realm == "" || e.a.Realm() == realm }
 	// 不健康 / 在途占满 / 保留积分停牌：都不接单（判据统一在 Pool.selectable；
 	// reqModel 非空时用 healthyForModel 口径）。
