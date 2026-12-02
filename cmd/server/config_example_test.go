@@ -57,4 +57,15 @@ func TestConfigExampleIsValid(t *testing.T) {
 	if !c.Features.ThreeDAutoToken {
 		t.Error("features.three_d_auto_token 示例值应为 true（自动签发默认开启）")
 	}
+	// 两道域级连坐闸：默认开启且示例必须显式可见，否则用户不知道有这两个开关
+	// （面板「上游与高级」里有独立勾选框）。
+	if c.Upstream.AuthHoldEnabled == nil || !*c.Upstream.AuthHoldEnabled {
+		t.Error("upstream.auth_hold_enabled 示例值应为 true（401 失效潮连坐默认开启）")
+	}
+	if c.Upstream.RestrictionHoldEnabled == nil || !*c.Upstream.RestrictionHoldEnabled {
+		t.Error("upstream.restriction_hold_enabled 示例值应为 true（11140 风控连坐默认开启）")
+	}
+	if c.Upstream.RestrictionHoldSeconds != 1800 {
+		t.Errorf("upstream.restriction_hold_seconds 示例值应为 1800，得到 %d", c.Upstream.RestrictionHoldSeconds)
+	}
 }

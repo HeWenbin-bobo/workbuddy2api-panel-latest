@@ -147,13 +147,48 @@ func (g *restrictionGate) remaining(realm string) time.Duration {
 	return 0
 }
 
+// snapshot 当前生效中的暂停（面板展示用）。
+func (g *restrictionGate) snapshot(now time.Time) []HoldView {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	var out []HoldView
+	for realm, st := range g.m {
+		if now.Before(st.until) {
+			out = append(out, newHoldView(realm, "restriction", "11140 风控连坐", st.until, st.streak, now))
+		}
+	}
+	return out
+}
+
+// release 手动恢复派发（面板按钮）：清暂停、清连续计数、清窗口内已命中的号——
+// 运维确认扫荡已过去后，下一波应从 30 秒重新起算，而不是接着上一波的倍数。
+// 返回是否确实解除了一条生效中的暂停。
+func (g *restrictionGate) release(realm string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	st := g.m[realm]
+	if st == nil {
+		return false
+	}
+	active := time.Now().Before(st.until)
+	st.until = time.Time{}
+	st.last = time.Time{}
+	st.streak = 0
+	st.hits = map[string]time.Time{}
+	return active
+}
+
 // noteRestriction 账号处置之后调用：本次失败若是 11140 账号限制（任一形态），计入所属域的
 // 连坐判定并返回 true，调用方据此停止换号——换下一个号等于把它也送进风控。
 func (h *Handler) noteRestriction(acct *auth.Auth, kind upstream.ErrKind, body string) bool {
 	if kind != upstream.ErrAccountFault || !upstream.IsAccountRestriction(body) {
 		return false
 	}
-	h.restrict.note(acct.Realm(), acct.UID, h.cfg.RestrictionHold, h.realmHealthy(acct.Realm()))
+	// 命中即停手不受开关影响（那是止损，不是暂停）；开关只控制「是否暂停整域派发」。
+	_, restrictHold, span := h.holdsEnabled()
+	if restrictHold {
+		h.restrict.note(acct.Realm(), acct.UID, span, h.realmHealthy(acct.Realm()))
+	}
 	return true
 }
 

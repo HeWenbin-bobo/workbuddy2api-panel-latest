@@ -312,8 +312,17 @@ type Config struct {
 		// 上游把「账号存在异常行为」判在设备/出口上：一个请求顺着换号打下去会把
 		// 一串账号送进风控。命中 11140 网关一律就地停手（不换号）；同一 15 分钟窗
 		// 内出现 2 个不同账号被限制时，再全池暂停这么久（期间 503 + Retry-After）。
-		// 0 = 关掉全池暂停，只保留「命中即停手」。改动需重启进程。
+		// 0 = 关掉全池暂停，只保留「命中即停手」。面板可改，保存后热生效。
 		RestrictionHoldSeconds int `json:"restriction_hold_seconds"`
+		// RestrictionHoldEnabled 11140 风控连坐总开关（默认 true）。false = 只保留
+		// 「命中即停手」、不暂停整域派发——与 RestrictionHoldSeconds=0 等效，但语义
+		// 更直白（面板上是独立开关，不必把时长清成 0）。*bool：JSON 缺键 = 默认开启，
+		// 老配置零回归。面板可改，保存后热生效。
+		RestrictionHoldEnabled *bool `json:"restriction_hold_enabled"`
+		// AuthHoldEnabled 网关 401 失效潮连坐总开关（默认 true）。false = 只按号
+		// 累计 session dead，不暂停整域派发。见 internal/server/hold401.go。
+		// *bool：JSON 缺键 = 默认开启。面板可改，保存后热生效。
+		AuthHoldEnabled *bool `json:"auth_hold_enabled"`
 	} `json:"upstream"`
 
 	Features struct {
@@ -1108,6 +1117,15 @@ func (c *Config) normalize() error {
 	// 11140 连坐暂停时长：0 = 关闭（只保留命中即停手），负值无意义。
 	if c.Upstream.RestrictionHoldSeconds < 0 {
 		return fmt.Errorf("upstream.restriction_hold_seconds: 负值 %d 无意义（0 = 关闭）", c.Upstream.RestrictionHoldSeconds)
+	}
+	// 两道域级连坐闸的总开关：缺键 = 开启（老配置零回归）。
+	if c.Upstream.RestrictionHoldEnabled == nil {
+		v := true
+		c.Upstream.RestrictionHoldEnabled = &v
+	}
+	if c.Upstream.AuthHoldEnabled == nil {
+		v := true
+		c.Upstream.AuthHoldEnabled = &v
 	}
 	if c.SoftRateDur, err = time.ParseDuration(c.Cooldown.SoftRate); err != nil {
 		return fmt.Errorf("cooldown.soft_rate: %w", err)

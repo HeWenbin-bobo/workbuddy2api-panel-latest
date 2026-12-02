@@ -31,9 +31,9 @@
 
 ### 核心包（internal/）
 
-- `internal/server` — HTTP 服务与路由（OpenAI / Anthropic 兼容端点）。含 MCP 端点 `mcp.go`（`POST /mcp`，JSON-RPC 2.0 纯 POST，工具复用网关自己的 handler）、3D 端点 `three_d.go`、风控连坐 `restrict.go`、首帧保活 `headkeepalive.go`
+- `internal/server` — HTTP 服务与路由（OpenAI / Anthropic 兼容端点）。含 MCP 端点 `mcp.go`（`POST /mcp`，JSON-RPC 2.0 纯 POST，工具复用网关自己的 handler）、3D 端点 `three_d.go`、11140 风控连坐 `restrict.go`、401 失效潮连坐 `hold401.go`（`HoldView` / `HoldsSnapshot` / `ReleaseHold` / `SetHolds` 都在这两个文件里）、首帧保活 `headkeepalive.go`
 - `internal/upstream` — 上游 API 适配、连接复用、TLS 指纹（`testdata/` 有钉行为的测试）。`three_d*.go`（3D + TC3 签名与临时云凭证签发）、`campaign.go`（运营活动）、`sse_frame_split.go`（逐帧拆分）、`checkin_receipt.go`（签到回执）
-- `internal/pool` — 账号池轮转、熔断与冷却、会话粘性。`SetBreaker(threshold, cooldown, cooldownMax)` 注入熔断参数（非正值保留默认）；`model_cooldowns` 持久化到 `state.json` 跨重启。**`transition.go` 是账号状态机唯一权威（见「账号风控语义」）；`modelrules.go` 是模型规则（deny 优先于 allow 与自动冷却）**
+- `internal/pool` — 账号池轮转、熔断与冷却、会话粘性。`SetBreaker(threshold, cooldown, cooldownMax)` 注入熔断参数（非正值保留默认）；`model_cooldowns` 持久化到 `state.json` 跨重启。**`transition.go` 是账号状态机唯一权威（见「账号风控语义」）；`modelrules.go` 是模型规则（deny 优先于 allow 与自动冷却）**。`SetRealmHold(fn)` 注入域级派发闸（`realmHeldLocked` 在 `pick` / `PickByUIDForModel` 最前面判，命中即返回 nil）——新增端点只要走这两个选号入口就自动受闸，不必各自接线
 - `internal/panel` — Web 管理面板（账号、配置、签到/成长任务入口、锁池表与降级标注）。`reload.go`（账号目录热重载，七道护栏）、`tasklive.go`（实时任务卡）、`modelrules.go`、`campaign.go`、`app.js`（前端逻辑全在这里，Go 编译器不检查它）
 - `internal/scheduler` — 定时签到 / 活跃 / 旅行 / 保活。`checkin_retry.go`（补签退避）、`windowprobe.go`（额度窗口探针）
 - `internal/auth` / `internal/httpauth` — 鉴权（面板路由「默认拒绝」，见踩坑 4）
@@ -87,6 +87,9 @@
 - 凭据只放本机 `config.json`（不入库的那份）或运行时环境变量，绝不入库或打印（含日志：API Key、Cookie、refresh token 一律不落日志）；构建产物、`__pycache__/`、运行状态默认不入库。`config.example.json` 里只放占位符，改了字段要同步它并有测试钉住（`cmd/server/config_example_test.go`）。
 - 报告与脱敏：对外展示/落盘的报告只记状态、数量、哈希与通过结果，不复制 token、Cookie、账号密码等原值。
 - 配置派生值在运行时计算，不持久化；新增配置项须同步 `config.example.json`、面板设置项与文档，并核对 面板 UI → 配置 → 后端消费的完整传递链（同族踩坑 2）。
+- **布尔配置项默认开启时用 `*bool` + 缺键归一，不要用裸 `bool`**（2026-12-02）：裸 `bool` 的零值是 `false`，JSON 缺键就会把「默认开启」的功能静默关掉，老配置升级即回归。范式见 `upstream.auth_hold_enabled` / `restriction_hold_enabled`：字段声明 `*bool`，`normalize()` 里 `if x == nil { v := true; x = &v }`，消费侧 `derefBool(x, true)`。`config.example.json` 里必须显式写出 `true` 并由 `config_example_test.go` 钉住——否则用户既不知道有开关，也不知道默认值。
+- **「保存即热生效」要真的热，别默认进重启清单**：能热更的配置在 `saveConfig` 里调对应的 setter（如 `gw.SetHolds`），并确认 `restartRequiredFields` **没有**列它；保存响应里的 `restart_required:[]` 是验收证据。并发读写的开关/时长用 `atomic` 存（`Handler.SetHolds` 范式），不要靠 `livecfg` 快照硬塞——消费点少时原子字段更直接，但要给「未装配」路径留兜底（`holdsEnabled` 在未调用 setter 时返回默认全开 + `Config` 里的值，保证裸用/测试零回归）。
+- **开关类改动要在每个消费点都判一次，而不只在入口判**：本轮两道闸的开关在 `HoldsActive`（选号闸）、`chatCompletions` 前置检查、错误处置入口三处都读。只判一处会让「面板关掉了但残留暂停仍拦请求」或「关掉了仍暂停」这类半生效状态出现。
 - 异步/定时任务（签到、保活、成长任务）失败必须写日志且对用户可见；外部调用必须有超时，非幂等提交不得盲目自动重试，应先核查是否已执行及产物状态。
 - **原子写盘**：状态/配置写 JSON 一律走 `safefile.Write`（tmp + fsync + rename），失败保留 `.bak` 供追溯；不要直接 `os.WriteFile` 覆盖关键状态。
 - **瞬时故障重试必须带退避，且退避等待前先 clear 停止信号**：通用重试间隔不能是固定几秒，要指数退避；等待循环前必须清残留 stop 信号，否则退避立即失效（同族：pool 熔断冷却的 `cooldownMax` 上限与 scheduler 的间隔）。
@@ -122,6 +125,12 @@
 只按 code 判会把限流转成账号终态；只按「已被限制」这类泛化措辞判会把模型级限制误当设备级扫荡。**新增错误分支时必须确认 code 与文案两个条件都成立。**
 
 **风控连坐保护**（`internal/server/restrict.go`）：11140 判在上游的设备/出口上而不是单账号上，所以命中后**就地停手不换号**，并在同域窗口内多账号被限时暂停该域派发。阈值随池子规模缩放（`max(2, 本域可用号数/10)`），暂停从 30 秒起指数退避、封顶 `min(10min, upstream.restriction_hold_seconds)`，平静 30 分钟清零。**固定阈值 2 曾导致 340 个号的池上 0.6% 账号出事让 100% 请求失败（4,036 条 503），不要退回固定常量。**
+
+**401 失效潮保护**（`internal/server/hold401.go`）：网关 401 经 `VerifySessionByRefresh` 求证为**真失效**后，本域**首个死号即暂停该域派发 1 小时**（其余号一个都不再消费——轮转只会把整池一个个送进 401、各自累计 session dead 直至全禁）。暂停到期后、平静窗口（`hold401Calm`，1 小时）内**另一个号**也 401 → 翻倍（1h → 2h → 4h 封顶）；同一个号反复 401 不重复触发（那是它自己的 session dead 计数该管的）；本域可用号 ≤1 不触发。距上次暂停结束超过平静窗口没有新号 401 → 计数清零。
+
+两道闸都经 `pool.SetRealmHold` 在**选号处**统一拦截（`pick` / `PickByUIDForModel`），所有端点（chat / images / search / fetch / videos / 3D / embeddings）与粘性路径天然全覆盖；命中时该域请求快速失败（`503 realm_auth_hold` / `account_restricted_hold` + `Retry-After`）。生效中的暂停经 `GET /status` 的 `holds`、`GET /panel/api/overview` 的 `holds` 透出，面板「派发暂停」卡片可**手动恢复派发**（`POST /panel/api/holds/release`，只清网关侧暂停、不动账号状态）。
+
+**两道闸各有独立开关，默认都开启**（`upstream.auth_hold_enabled` / `upstream.restriction_hold_enabled`，`*bool`，JSON 缺键 = 开启）；11140 的暂停时长 `upstream.restriction_hold_seconds` 也可在面板「上游与高级」里改。三者保存后**热生效**（`Handler.SetHolds`，原子读，不进重启清单）。关掉 11140 连坐只关「暂停整域派发」——**命中即停手始终生效**（那是止损，不是暂停）。暂停状态本身不持久化，重启清零（与 11140 一致）。
 
 **自动 vs 人工恢复的边界**：冷却/熔断/降权靠到期；12153 会话失效需连续 3 次才禁用（中间任何一次 refresh 成功即 `ClearSessionDead` 清零，防误杀）；余额耗尽只解冻 `CoolHard` 到次日 04:00 等签到，**不碰**软限流与模型级冷却（余额恢复不是限流解除的证据）。`disabled` 只能 `POST /panel/api/accounts/{uid}/revive` 或重新登录。
 
@@ -165,6 +174,11 @@ AutoBot（`scripts/autobot.py` + `AutoBot.yml` + `.github/workflows/autobot.yml`
 - **用 Docker 跑测试必须装 node，否则前端测试会被静默跳过**：`internal/panel` 有 50 处 `exec.LookPath("node")` 兜底 `t.Skip`，`golang` 官方镜像里**没有 node**，所以裸跑 `go test ./...` 会输出 `ok ... 32s`（退出码 0）却跳过 **60 个测试**（48 个 `TestAppJS*` 前端渲染用例）。先 `apt-get install -y nodejs` 再跑，SKIP 数应降到 1（只剩需要旧版源码的 `TestUpgBinaryUpgradeSmoke`）。
 - **验证要在 Docker 里做、不要把测试脚本落到本机**：脚本走 stdin 传给容器（`docker run -i ... node - <<'EOF'`），源码目录用 `:ro` 只读挂载，产物留在容器 `/tmp`。Windows 下 Git Bash 会把容器内路径 `/src` 改写成 `C:/Program Files/Git/src`，**必须加 `MSYS_NO_PATHCONV=1`**。
 - **面板前端渲染不能靠 grep HTML 判断**：`app.js` 里的列表/表格是 JS 动态渲染，静态 HTML 里根本没有那些文本。要看渲染结果就真实执行 `app.js`（在容器里用 node + `vm` 切出目标函数跑），或起服务真正打开页面。
+- **Docker 里能做的验证不止 build/test，还包括起真实二进制做端到端冒烟**（2026-12-02 补）：`golang:1.26` 容器里 `go build -o /tmp/wb ./cmd/server` 后直接跑，配 `-p <宿主机端口>:7863` 暴露给宿主机，就能用 curl / Playwright 打真实 HTTP。要点：
+  - 服务默认只绑 `127.0.0.1`，容器内要改 `WB2A_LISTEN=0.0.0.0:7863`（**不是** `LISTEN`——环境变量名以 `cmd/server/config.go` 的 `os.Getenv` 为准，猜错会静默回落配置文件值）。
+  - 配置不存在时会**自动生成并写入随机 `api_key`**；脚本里要读回该值再带 `Authorization: Bearer`，否则全是 `invalid_api_key`。
+  - 关容器用 `docker rm -f <name>`，冒烟容器命名固定（如 `wb-smoke`）便于清理。
+- **真实浏览器验证用 Playwright，但产物要立刻清掉**：MCP 会把快照/console 日志写到 `.playwright-mcp/`，**快照含页面表单明文**（踩坑 13）。验证完 `rm -rf .playwright-mcp`，该目录已在 `.gitignore`。面板 key 存 `localStorage['wb2api.key']`，注入后重载页面即可免登录。
 - 面板行为改动要实际起服务、开页面做真实渲染冒烟；改判定函数必须对应改 UI 展示，两侧口径一致（见「面板与引擎判据同源」）。
 - 定时任务/签到类改动：核对「企业版 / API Key 账号不签到」之类账号类型分支。
 - 网络/代理层改动（`internal/upstream` / `internal/proxypool`）优先用真实连接写钉行为的测试（参考 `internal/upstream/testdata` 的做法：用真实 TLS 连接钉死 Connection 头不破坏连接复用）。
@@ -199,7 +213,7 @@ git push origin "v$VERSION"
 
 ## 踩过的坑（Bug 教训，勿重蹈）
 
-> 编号是历史交叉引用的稳定标识，不因整理而重排。新增教训从当前最大编号 +1 开始（当前下一条为 11）。按函数名、提交号或错误文本全文检索。
+> 编号是历史交叉引用的稳定标识，不因整理而重排。新增教训从当前最大编号 +1 开始（当前下一条为 13）。按函数名、提交号或错误文本全文检索。
 >
 > **分段索引**：1～3 判据同源 / 账号分支｜4～6 鉴权 / 兜底 / 幂等｜7 网络与代理｜8 AutoBot｜9～10 验收假绿（依赖缺失 / ok 不等于做成）。
 
@@ -222,6 +236,12 @@ git push origin "v$VERSION"
 9. **无 node 环境下前端测试静默跳过，验收报「全绿」其实是假的**（2026-11-18 合上游 177 个提交时踩到）：用 `golang:1.26` 镜像裸跑 `go test ./...`，输出 30 个包全 `ok`、退出码 0，但 `internal/panel` 里有 **60 个测试被 `t.Skip` 跳过**（其中 48 个是 `TestAppJS*` 系列，靠 `exec.LookPath("node")` 兜底）。装 node 后 SKIP 从 60 降到 1，`internal/panel` 耗时从 32.7s 涨到 38.7s——多出来的 6 秒才是真实执行 JS 的时间。**「测试全绿」必须同时看 SKIP 数，不能只看 ok/退出码；验收环境缺依赖时的 t.Skip 兜底会把「没跑」伪装成「通过」，与踩坑 8 的假绿同族。**
 
 10. **账号文件名不匹配 `workbuddy*.json` 时热重载静默不生效**（同上轮实测）：验证账号目录热重载（`accounts.reload_*`，issue #199）时用 `a.json` / `b.json` 造号，`POST /panel/api/accounts/reload` 每次都返回 `ok:true` 且 `skipped:false`，但 `files:0`、池子一个号都没加载——`auth.LoadDirReport` 里是 `filepath.Match("workbuddy*.json", ...)`，别的名字连候选都进不去。**「接口返回 ok」不等于「事情做成了」：判成功要看结果字段（`files` / `added` / `pool`），不看 `ok` 和 HTTP 200（同族踩坑 8 的假绿）。**
+
+11. **`break` 只跳出 `switch`，不终止轮转循环**（2026-12-02 加 401 失效潮暂停时踩到）：在 `applyErrorPolicy` 的 `case upstream.ErrSessionDead` 里写 `break` 想「本请求不再换号」，实际只跳出 `switch kind`，调用方 `chatCompletions` 的 `for i < MaxRotate` 照常 `continue`，下一个号立刻被选中。**「在错误处置函数里终止轮转」这个念头本身是错的——处置函数拿不到循环控制权。** 正确做法是把「该域已暂停」变成选号侧的事实：`pool.SetRealmHold` 注入判断，`pick` / `PickByUIDForModel` 返回 nil，轮转自然拿不到号而结束（顺带覆盖 images / search / fetch / videos / 3D / embeddings 全部端点）。同族：WAF IP 级拦截用的是 `break` 但它在轮转循环体内，所以有效——**先确认自己写在哪个函数里**。
+
+12. **修改 `if` 块内的代码时缩进漂移会把语句挪出/挪进作用域，编译器不报错**（同一轮）：给网关 401 分支加代码时，`h.cfg.Pool.Disable(uid, "上游 12153 session dead...")` 被多缩进了一层，从 `case ErrSessionDead` 的作用域掉进了 `if IsGatewayUnauthorized(...)` 块内——12153 带 JSON 信封，永远进不了那个 `if`，于是「一次即禁」静默失效，`TestChatSessionDeadDisables` 变红。**大段 `Edit` 后必须看 `git diff` 的缩进变化，不能只看「编译过了」；失败测试先怀疑「语句被挪了位置」而不是「逻辑写错了」。** 定位手法：`git clone` 一份干净 HEAD 跑同一个测试，确认是不是自己引入的（本轮就是这样排除掉 `internal/auth` 那个既有的时间夹具失败的）。
+
+13. **Playwright 快照会把页面表单值原样写进 yml，含明文密钥**（2026-12-02 安全审查命中）：用 Playwright MCP 打开面板做真实渲染验证后，`.playwright-mcp/page-*.yml` 里出现了配置页「API 密钥」输入框的完整 `sk-...` 值。**浏览器自动化产物、agent 运行态（`.omc/`）一律不入库**，已在 `.gitignore` 里显式忽略并写明原因；做过浏览器验证后要检查有没有生成这类目录。同族纪律见「报告与脱敏」：对外产物只记状态与哈希，不复制原值。
 
 ## 用户偏好
 

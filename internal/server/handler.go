@@ -252,7 +252,12 @@ type Handler struct {
 	// 激活期轮转遇 WAF 403 直接终止（不放大请求量）。进程内状态、重启清零。
 	wafIP wafIPGate
 	// restrict 11140 风控连坐保护（restrict.go）：同一域、同一窗口内多个账号被限制就暂停该域派发。
-	restrict    restrictionGate
+	restrict restrictionGate
+	// hold401 网关 401 失效潮的分域连坐暂停（hold401.go）：token 被批量作废时暂停该域派发。
+	hold401 hold401Gate
+	// holdCfg 两道域级连坐闸的开关与时长（面板可改、保存后热生效，原子读）。
+	// 用 atomic 而非 livecfg 快照：消费点只有这几个状态机，且 SetHolds 是唯一写入口。
+	holdCfg holdSettings
 	taskMu      sync.Mutex
 	taskRunning map[string]bool
 	// videos 视频任务台账：上游任务只对提交它的账号可见，查询必须回到同一账号；
@@ -457,6 +462,9 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 			"global": countsMapFrom(h.cfg.Pool.CountsDetailedForRealm("global")),
 		},
 		"sticky_sessions": sticky,
+		// holds 当前生效的域级派发暂停（401 失效潮 / 11140 风控连坐）：外部监控据此
+		// 区分「池子空了」与「网关自己把域停了」——两者的处置完全不同。
+		"holds": h.HoldsSnapshot(),
 		// credits 顶层积分汇总：把「可用量」直接摊到接口根部，外部集成（如面板/费用
 		// 插件）不必自己遍历 accounts 再求和 —— 那种做法每个消费方都要重复实现，
 		// 且极易漏掉「禁用号的 credits 已是 0、credits_raw 是快照」的语义差别。
@@ -1175,15 +1183,33 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	// 11140 风控连坐暂停（restrict.go）：本域同一窗口里已经有多个账号被上游判「异常行为」，
 	// 说明这轮扫荡是冲设备/出口来的。此时再拿账号去试只会扩大损失，直接快速失败。
-	if d := h.restrict.remaining(realm); d > 0 {
-		secs := int(d.Seconds() + 0.999)
-		w.Header().Set("Retry-After", strconv.Itoa(secs))
-		writeOpenAIErrorHint(w, http.StatusServiceUnavailable, "account_restricted_hold",
-			fmt.Sprintf("upstream restricted several accounts recently (403 / code 11140); dispatch paused for %ds to avoid further bans — do not rotate accounts or retry in a loop", secs),
-			"wait for the restriction hold to expire or appeal to WorkBuddy; rotating accounts during a restriction wave gets more of them banned")
-		st.status = http.StatusServiceUnavailable
-		st.outcome = reqlog.OutcomeHTTPError
-		return
+	authHold, restrictHold, _ := h.holdsEnabled()
+	if restrictHold {
+		if d := h.restrict.remaining(realm); d > 0 {
+			secs := int(d.Seconds() + 0.999)
+			w.Header().Set("Retry-After", strconv.Itoa(secs))
+			writeOpenAIErrorHint(w, http.StatusServiceUnavailable, "account_restricted_hold",
+				fmt.Sprintf("upstream restricted several accounts recently (403 / code 11140); dispatch paused for %ds to avoid further bans — do not rotate accounts or retry in a loop", secs),
+				"wait for the restriction hold to expire or appeal to WorkBuddy; rotating accounts during a restriction wave gets more of them banned")
+			st.status = http.StatusServiceUnavailable
+			st.outcome = reqlog.OutcomeHTTPError
+			return
+		}
+	}
+
+	// 网关 401 失效潮暂停（hold401.go）：本域有账号的 token 已被 refresh 求证为真失效，
+	// 继续轮转只会把其余号一个个送进 401、各自累计 session dead 直至整池禁用。
+	if authHold {
+		if d := h.hold401.remaining(realm); d > 0 {
+			secs := int(d.Seconds() + 0.999)
+			w.Header().Set("Retry-After", strconv.Itoa(secs))
+			writeOpenAIErrorHint(w, http.StatusServiceUnavailable, "realm_auth_hold",
+				fmt.Sprintf("accounts in this realm were rejected by the upstream gateway (401) and their sessions are confirmed dead; dispatch paused for %ds to avoid burning through the rest of the pool — re-login the affected accounts, then resume from the panel", secs),
+				"this is a realm-wide auth hold: re-login the affected accounts and click 恢复派发 in the panel, or wait for the hold to expire")
+			st.status = http.StatusServiceUnavailable
+			st.outcome = reqlog.OutcomeHTTPError
+			return
+		}
 	}
 
 	tried := map[string]bool{}
@@ -2772,16 +2798,22 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 						logfmt.Label(uid, ""))
 					return
 				}
-				// VerifyDead：落到下面的计死逻辑。
+				// 失效潮连坐（hold401.go）：token 已被 refresh 求证为真失效。按域记一次——
+				// 首个死号即暂停该域派发 1h，池的选号闸（SetRealmHold）随后会让本请求的
+				// 下一次换号直接拿不到号而终止，不再把其余号一个个送进 401。
+				// 总开关关闭时只累计 session dead、不暂停整域。
+				if authHold, _, _ := h.holdsEnabled(); authHold {
+					h.hold401.note(acct.Realm(), uid, h.realmHealthy(acct.Realm()))
+				}
+				// reason 带上「次数 + 已 refresh 验证」两个事实：面板只显示这一行，
+				// 运维要能一眼判断是「刚发生」还是「反复出现」，以及「是否已排除网关抖动」。
+				if h.cfg.Pool.NoteSessionDeadWith(uid, fmt.Sprintf(
+					"网关 401 × %d 且 refresh 验证失败（token 已确认失效）", pool.SessionDeadThreshold())) {
+					log.Printf("WARN: [server] 账号 %s 连续 %d 次网关 401 且 refresh 失败（token 确实失效）→ 禁用，需重新登录",
+						logfmt.Label(uid, ""), pool.SessionDeadThreshold())
+				}
+				return
 			}
-			// reason 带上「次数 + 已 refresh 验证」两个事实：面板只显示这一行，
-			// 运维要能一眼判断是「刚发生」还是「反复出现」，以及「是否已排除网关抖动」。
-			if h.cfg.Pool.NoteSessionDeadWith(uid, fmt.Sprintf(
-				"网关 401 × %d 且 refresh 验证失败（token 已确认失效）", pool.SessionDeadThreshold())) {
-				log.Printf("WARN: [server] 账号 %s 连续 %d 次网关 401 且 refresh 失败（token 确实失效）→ 禁用，需重新登录",
-					logfmt.Label(uid, ""), pool.SessionDeadThreshold())
-			}
-			return
 		}
 		h.cfg.Pool.Disable(uid, "上游 12153 session dead（业务码明说登录态失效，需重新登录）")
 	case upstream.ErrNotFound:
