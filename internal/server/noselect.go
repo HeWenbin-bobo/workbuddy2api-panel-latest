@@ -52,7 +52,12 @@ func (h *Handler) logNoSelectable(realm, model string, status int, code string, 
 	noSelectMu.Unlock()
 
 	tail := fmt.Sprintf("本请求回 %d %s", status, code)
-	if why.RulesBlocked > 0 && why.RulesBlocked == why.Total-why.Disabled-why.Paused-why.Tried {
+	// 域级派发闸优先于一切按号归因：闸落下时所有号都「健康但选不中」，
+	// 继续报 healthy>0 会把运维引向「在途/保底/冷却」这些错误方向
+	// （2026-11-13 那天 4,036 条 503 正是连坐暂停造成的，日志却什么都没说）。
+	if why.RealmHeld {
+		tail += "（本域正被域级派发闸停派：401 失效潮 / 11140 风控连坐，见面板「派发暂停」）"
+	} else if why.RulesBlocked > 0 && why.RulesBlocked == why.Total-why.Disabled-why.Paused-why.Tried {
 		tail += "（可选账号全被 model_rules 拒绝，不是池子故障）"
 	} else if why.Healthy > 0 {
 		tail += "；healthy>0 说明是全被在途/积分保底/保留积分/冷却挡住"

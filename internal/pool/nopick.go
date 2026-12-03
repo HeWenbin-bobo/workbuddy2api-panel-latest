@@ -23,12 +23,20 @@ type NoPick struct {
 	Reserve      int // 保留积分停牌（pool.reserve_credits，默认 10）
 	Floor        int // 积分保底（pool.credit_floor，默认 0 = 关闭）
 	Tried        int // 本次请求已试过（MaxRotate 轮转）
+	// RealmHeld 本域正被域级派发闸停派（401 失效潮 / 11140 连坐，见 pool.SetRealmHold）。
+	// 单独成项的原因：它是**整域**停派，不是某个号的状态——不列出来时 healthy>0 会把
+	// 归因引向「在途/保底/冷却」，运维会去查错方向（2026-11-13 事故的翻版）。
+	RealmHeld bool
 }
 
 // String 紧凑单行，供日志与 503 的 gateway_hint 直接引用。
 func (n NoPick) String() string {
-	return fmt.Sprintf("total=%d healthy=%d cooling=%d rules_blocked=%d paused=%d disabled=%d in_flight_full=%d reserve=%d floor=%d tried=%d",
+	s := fmt.Sprintf("total=%d healthy=%d cooling=%d rules_blocked=%d paused=%d disabled=%d in_flight_full=%d reserve=%d floor=%d tried=%d",
 		n.Total, n.Healthy, n.Cooling, n.RulesBlocked, n.Paused, n.Disabled, n.InFlightFull, n.Reserve, n.Floor, n.Tried)
+	if n.RealmHeld {
+		s += " realm_held=true"
+	}
+	return s
 }
 
 // NoPickForRealm 复刻 pick 的排除顺序给账号归类。tried 为 nil 时不计轮转。
@@ -36,11 +44,15 @@ func (n NoPick) String() string {
 // 判据顺序必须与 pick 一致，否则「选不到」与「归到哪一类」会自相矛盾：
 // disabled/paused → 在途占满 → 保留积分 → 规则拒绝 → 健康（模型感知）→ 积分保底 → 可选。
 // 规则单列出来是因为它与冷却的处置完全相反：冷却会自愈，规则不会，且规则是运维自己的意图。
+//
+// 域级派发闸（SetRealmHold）在 pick 里排在最前，这里同样先判：闸落下时所有号都
+// 「健康但选不中」，若继续按号归类就会把 healthy 报成非 0，日志归因失真。
 func (p *Pool) NoPickForRealm(model, realm string, tried map[string]bool) NoPick {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	now := time.Now()
 	var n NoPick
+	n.RealmHeld = p.realmHolds != nil && realm != "" && p.realmHolds(realm)
 	for uid, e := range p.byUID {
 		if realm != "" && e.a.Realm() != realm {
 			continue
