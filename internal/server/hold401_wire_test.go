@@ -9,6 +9,7 @@ import (
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
 )
+
 // 首个 refresh 判死的 401 触发域暂停后：本请求不再换号（calls==1），
 // 后续请求在选号处被闸住（不打上游），手动恢复后重新放行。
 func TestGateway401WavePausesRealmAndReleaseResumes(t *testing.T) {

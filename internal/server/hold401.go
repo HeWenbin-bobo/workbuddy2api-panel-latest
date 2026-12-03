@@ -82,7 +82,7 @@ type hold401Gate struct {
 // healthy 是本域当前可用号数：≤1 时没有「其余账号」可保护，不触发。
 //
 // 同一 uid 在本波内重复命中只记录、不增计数；暂停期内新号命中记入本波但不翻倍
-//（其它未受闸的端点仍可能打到上游）；到期后平静窗口内的新号才翻倍。
+// （其它未受闸的端点仍可能打到上游）；到期后平静窗口内的新号才翻倍。
 func (g *hold401Gate) note(realm, uid string, healthy int) time.Duration {
 	if healthy <= 1 {
 		return 0
@@ -173,10 +173,10 @@ func (g *hold401Gate) snapshot(now time.Time) []HoldView {
 // holdSettings 两道域级连坐闸的开关与时长（面板保存后热生效）。
 // 零值 = 全开 + 配置时长（与缺省行为一致）。
 type holdSettings struct {
-	authHold      atomic.Bool   // 401 失效潮连坐总开关
-	restrictHold  atomic.Bool   // 11140 风控连坐总开关
-	restrictSpan  atomic.Int64  // 11140 暂停时长上限（纳秒）
-	authHoldReady atomic.Bool   // authHold 是否已初始化（零值 Bool 是 false，需区分）
+	authHold      atomic.Bool  // 401 失效潮连坐总开关
+	restrictHold  atomic.Bool  // 11140 风控连坐总开关
+	restrictSpan  atomic.Int64 // 11140 暂停时长上限（纳秒）
+	authHoldReady atomic.Bool  // authHold 是否已初始化（零值 Bool 是 false，需区分）
 }
 
 // SetHolds 更新两道闸的开关与时长（main 启动装配与面板保存后各调一次）。
