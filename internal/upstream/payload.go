@@ -279,15 +279,25 @@ func trimHistory(obj map[string]any, keep int) {
 	obj["messages"] = append(kept, msgs[cut:]...)
 }
 
-// translateMaxCompletionTokens 把 OpenAI 别名 max_completion_tokens 翻译为上游
-// 认的 max_tokens（吸收上游 PR #116）。规则：显式 max_tokens 优先（别名只删）；
+// translateMaxCompletionTokens 把 OpenAI 别名 max_completion_tokens / max_output_tokens
+// 翻译为上游认的 max_tokens（吸收上游 PR #116）。规则：显式 max_tokens 优先（别名只删）；
 // 别名非正数值（0/null/负数）不翻译（0/null 语义是「未设置」，负数是非法值，
 // 翻译等于把垃圾搬进 max_tokens）；非数值别名（字符串等畸形）不翻译（原样
 // 透传由上游报 11101 参数错）。两域同口径：CN /v2 与 global /console 是同一套
 // API，翻译不分 realm。
+//
+// max_output_tokens 是 Responses 协议的键（2026-12-03 协议审查 H1）：responsesToChat
+// 已在转换层做了一次映射，这里是第二道保险——任何仍带着它的出站 body（直连
+// /v1/chat/completions 的客户端、或上游新增的别名入口）都不会把它当噪音送上去。
 func translateMaxCompletionTokens(obj map[string]any) {
 	alias, has := obj["max_completion_tokens"]
 	delete(obj, "max_completion_tokens") // 无论翻译与否，别名一律删（减少 body 体积与排障噪音）
+	if mot, ok := obj["max_output_tokens"]; ok {
+		delete(obj, "max_output_tokens")
+		if !has {
+			alias, has = mot, true // 后者只在没有 max_completion_tokens 时顶上
+		}
+	}
 	if !has {
 		return
 	}

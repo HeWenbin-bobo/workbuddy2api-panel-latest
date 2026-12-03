@@ -3519,15 +3519,44 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_, _ = w.Write(raw)
 }
 
+// openAIErrorType 按 HTTP 状态码映射 OpenAI 的 error.type 枚举。
+//
+// 为什么不能恒为 "api_error"（2026-12-03 协议审查 M2）：按 error.type 分支的
+// SDK（而不只看状态码）会识别不到 invalid_request_error，典型表现是把请求级
+// 400 当成「服务端坏了」而盲目重试。
+//
+// 刻意**不映射** 429：本仓的 429 有三种语义完全不同的来源——账号限流、渠道排队
+// （upstream_busy，见 writeUpstreamBusyError 的测试：不能伪装成 rate_limit_error，
+// 否则客户端按限流语义自动重试只会加剧排队）、积分耗尽（insufficient_quota）。
+// 它们各自有专门的错误出口，此处一律维持 api_error；只有「真·全池限流」那条
+// 路径在终态分支里显式写 rate_limit_error。
+// code 保持原样（它才是本仓的细分标识），这里只修 type 这一层。
+func openAIErrorType(status int) string {
+	switch {
+	case status == http.StatusBadRequest, status == http.StatusUnprocessableEntity,
+		status == http.StatusRequestEntityTooLarge:
+		return "invalid_request_error"
+	case status == http.StatusUnauthorized:
+		return "authentication_error"
+	case status == http.StatusForbidden:
+		return "permission_error"
+	case status == http.StatusNotFound:
+		return "not_found_error"
+	default:
+		return "api_error" // 429 细分语义见上；5xx 与本地调度失败
+	}
+}
+
 func writeOpenAIError(w http.ResponseWriter, status int, code, msg string) {
+	typ := openAIErrorType(status)
 	if k, ok := w.(*sseCommitWriter); ok && k.Committed() {
-		k.writeErrorFrame(status, "api_error", code, msg, "")
+		k.writeErrorFrame(status, typ, code, msg, "")
 		return
 	}
 	writeJSON(w, status, map[string]any{
 		"error": map[string]any{
 			"message": msg,
-			"type":    "api_error",
+			"type":    typ,
 			"code":    code,
 		},
 	})
@@ -3544,8 +3573,9 @@ const wafCooldownBase = 60 * time.Second
 // error.gateway_hint（hint 为空串时不带字段——未覆盖形态不编造）。
 // message 仍是上游原文透传（hint 只做并列补充，绝不替换/包装 message）。
 func writeOpenAIErrorHint(w http.ResponseWriter, status int, code, msg, hint string) {
+	typ := openAIErrorType(status)
 	if k, ok := w.(*sseCommitWriter); ok && k.Committed() {
-		k.writeErrorFrame(status, "api_error", code, msg, hint)
+		k.writeErrorFrame(status, typ, code, msg, hint)
 		return
 	}
 	if hint == "" {
@@ -3555,7 +3585,7 @@ func writeOpenAIErrorHint(w http.ResponseWriter, status int, code, msg, hint str
 	writeJSON(w, status, map[string]any{
 		"error": map[string]any{
 			"message":      msg,
-			"type":         "api_error",
+			"type":         typ,
 			"code":         code,
 			"gateway_hint": hint,
 		},

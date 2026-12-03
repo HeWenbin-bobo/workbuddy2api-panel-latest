@@ -1349,3 +1349,30 @@ func TestStreamWithoutMarkupRepairIsUnchanged(t *testing.T) {
 		t.Fatalf("未声明 tools 时输出被改动\nbase=%s\ngot =%s", base.Body.String(), disabled.Body.String())
 	}
 }
+
+// TestNormalizeFrameMessageShape 上游发 choices[].message 整条帧时必须归一到 delta。
+//
+// 2026-12-03 协议审查 H2：normalizeFrame 原先只读 delta，message 形态的帧被剥成
+// delta:{} —— 正文/思考/工具调用静默消失，客户端看到「空回答 + normal finish」。
+// 三个协议（chat / Responses / Anthropic）共用本函数，所以三处一起丢。
+func TestNormalizeFrameMessageShape(t *testing.T) {
+	in := map[string]any{"id": "x", "choices": []any{
+		map[string]any{"index": 0, "message": map[string]any{
+			"role": "assistant", "content": "整条正文", "reasoning_content": "思考",
+		}, "finish_reason": "stop"},
+	}}
+	got := normalizeFrame(in)
+	b, _ := json.Marshal(got)
+	want := `{"choices":[{"delta":{"content":"整条正文","reasoning_content":"思考","role":"assistant"},"finish_reason":"stop","index":0}],"id":"x","object":"chat.completion.chunk","usage":null}`
+	if string(b) != want {
+		t.Fatalf("message 形态未归一到 delta:\n got=%s\nwant=%s", b, want)
+	}
+	// 已有 delta 时不得被 message 覆盖（正常形态零回归）。
+	in2 := map[string]any{"id": "x", "choices": []any{
+		map[string]any{"index": 0, "delta": map[string]any{"content": "d"}, "message": map[string]any{"content": "m"}},
+	}}
+	b2, _ := json.Marshal(normalizeFrame(in2))
+	if !strings.Contains(string(b2), `"content":"d"`) {
+		t.Fatalf("delta 优先，不该被 message 覆盖: %s", b2)
+	}
+}

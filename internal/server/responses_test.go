@@ -52,8 +52,15 @@ func TestResponsesToChat(t *testing.T) {
 	if obj["reasoning_effort"] != "medium" {
 		t.Fatalf("reasoning_effort=%v", obj["reasoning_effort"])
 	}
-	if obj["max_output_tokens"] != float64(128) {
-		t.Fatalf("max_output_tokens=%v", obj["max_output_tokens"])
+	// H1（2026-12-03 协议审查）：max_output_tokens 必须翻译成 chat 的 max_tokens，
+	// 不能原样透传——上游只认 max_tokens，透传等于客户端的输出上限完全失效
+	// （随后 injectCatalogMaxTokens 会按目录补 32k/128k）。原测试断言的是
+	// 「原键保留」，恰好把这个缺口钉成了预期。
+	if _, ok := obj["max_output_tokens"]; ok {
+		t.Fatalf("max_output_tokens 不应原样透传给上游: %v", obj["max_output_tokens"])
+	}
+	if obj["max_tokens"] != float64(128) {
+		t.Fatalf("max_tokens=%v want 128（由 max_output_tokens 翻译而来）", obj["max_tokens"])
 	}
 	tools, _ := obj["tools"].([]any)
 	if len(tools) != 1 {

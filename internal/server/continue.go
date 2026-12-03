@@ -461,6 +461,17 @@ func (r *continueReader) frame(payload string) {
 	}
 	if r.finish != "" {
 		// finish 已见：后续帧全部入 tail（续写成功则丢弃；否则原样回放）。
+		//
+		// 但同帧可能**既带可见正文又带 finish_reason**（2026-12-03 协议审查 H3）：
+		// 上游把「最后一段正文 + finish_reason=length」合在一帧下发时，整帧进 tail
+		// 意味着这段正文客户端永远收不到（续写成功时 tail 被丢弃），而 r.text 里
+		// 已经写了它 —— 续写前缀有、客户端可见输出没有，接缝处出现不可见断句。
+		// 处置：把本帧拆成「纯 delta 帧（立即下发）」+「纯 finish 帧（入 tail）」。
+		if deltaNonEmpty && r.seg > 0 {
+			if split, ok := stripFinishForEmit(payload); ok {
+				r.emit(split)
+			}
+		}
 		r.tail = append(r.tail, payload)
 		return
 	}
@@ -472,6 +483,41 @@ func (r *continueReader) frame(payload string) {
 		return
 	}
 	r.emit(payload)
+}
+
+// stripFinishForEmit 把一帧里的 finish_reason 去掉（只保留可见 delta），
+// 供「正文与 finish 同帧」时先下发正文用。ok=false 表示没有可下发的可见内容。
+//
+// 对应协议审查 H3：不去掉 finish_reason 的话，客户端会认为本段已结束，
+// 而网关其实还要续写；所以下发的这一帧必须是「无终态」的纯 delta 帧。
+func stripFinishForEmit(payload string) (string, bool) {
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(payload), &obj); err != nil {
+		return "", false
+	}
+	chs, ok := obj["choices"].([]any)
+	if !ok || len(chs) == 0 {
+		return "", false
+	}
+	anyDelta := false
+	for _, ci := range chs {
+		c, ok := ci.(map[string]any)
+		if !ok {
+			continue
+		}
+		delete(c, "finish_reason")
+		if d, ok := c["delta"].(map[string]any); ok && len(d) > 0 {
+			anyDelta = true
+		}
+	}
+	if !anyDelta {
+		return "", false
+	}
+	raw, err := json.Marshal(obj)
+	if err != nil {
+		return "", false
+	}
+	return string(raw), true
 }
 
 // noteSegmentUsage 记下当前段的 usage 快照（每段重置），供 starvedByThinking 判

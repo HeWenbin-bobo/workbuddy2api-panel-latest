@@ -300,6 +300,12 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 			calls = dropTruncatedToolCalls(calls)
 		}
 		if len(calls) > 0 {
+			// 非流式形态不带 index（2026-12-03 协议审查 M4）：index 是**流式 delta**
+			// 的拼接序号，chat.completion.message.tool_calls 的规范里没有它；同仓
+			// dsml.go 的修复层也写明「严格校验的客户端会挑刺」。流式路径保留，这里删。
+			for _, c := range calls {
+				delete(c, "index")
+			}
 			message["tool_calls"] = calls
 		}
 	}
@@ -495,6 +501,31 @@ func streamErrorPayload(code int, msg, payload string) string {
 	return string(raw)
 }
 
+// withDeltaFromMessage 把一个只有 message 的 choice 改写成带 delta 的等价形态。
+//
+// 为什么需要（2026-12-03 协议审查 H2）：OpenAI 流式规范用 choices[].delta，但实测
+// 上游（以及本仓 Aggregate / Anthropic 适配器分别单独兼容过的）会出现
+// choices[].message 整条帧。三个协议共用 normalizeFrame，漏读 message 就等于
+// 在 chat / Responses / Anthropic 三处同时丢正文。字段映射与 Aggregate 的
+// mergeMessageFields 同口径：role / content / reasoning_content / refusal /
+// tool_calls / function_call。
+//
+// 不修改入参：返回浅拷贝，调用方继续用 c 的原字段（finish_reason 等）。
+func withDeltaFromMessage(c, m map[string]any) map[string]any {
+	d := map[string]any{}
+	for _, k := range []string{"role", "content", "reasoning_content", "refusal", "tool_calls", "function_call"} {
+		if v, ok := m[k]; ok {
+			d[k] = v
+		}
+	}
+	cp := make(map[string]any, len(c)+1)
+	for k, v := range c {
+		cp[k] = v
+	}
+	cp["delta"] = d
+	return cp
+}
+
 // normalizeFrame 以 OpenAI 流式规范白名单重建帧：仅保留标准字段，
 // 剔除上游噪声（finish_reason:"" → null、空 content/refusal、空 tool_calls 列表、
 // 空占位 function_call、顶层未知字段），空 delta 键一律省略，
@@ -522,6 +553,16 @@ func normalizeFrame(obj map[string]any) map[string]any {
 			nc := map[string]any{}
 			if idx, ok := c["index"]; ok {
 				nc["index"] = idx
+			}
+			// message → delta 归一（2026-12-03 协议审查 H2）：部分上游（含本仓
+			// Aggregate 与 Anthropic 适配器都单独兼容过的形态）在流式帧里发的是
+			// `choices[].message` 而不是 `delta`。此前这里只读 delta，整帧被剥成
+			// delta:{} —— 正文/思考/工具调用静默消失，客户端看到「空回答 + normal
+			// finish」。三个协议共用本函数，所以三处一起丢。
+			if _, hasDelta := c["delta"]; !hasDelta {
+				if m, ok := c["message"].(map[string]any); ok {
+					c = withDeltaFromMessage(c, m)
+				}
 			}
 			delta := map[string]any{}
 			if d, ok := c["delta"].(map[string]any); ok {

@@ -36,6 +36,16 @@ func (h *Handler) responses(w http.ResponseWriter, r *http.Request) {
 		h.writeBodyError(w, berr, false)
 		return
 	}
+	// previous_response_id 必须显式拒绝，不能静默当新会话（2026-12-03 协议审查 M6）。
+	// 使用该参数的客户端（OpenAI Agents SDK / store=true 的调用方）只发**增量** input，
+	// 网关无状态直接丢弃引用 → 模型看不到上一轮，答非所问且客户端毫无察觉。
+	// Codex 每轮带全量 input，不受影响；显式 400 让其余客户端能立刻发现并改配置。
+	if hasNonEmptyKey(body, "previous_response_id") {
+		writeOpenAIErrorHint(w, http.StatusBadRequest, "previous_response_id_unsupported",
+			"this gateway is stateless: previous_response_id is not supported. Send the full conversation in `input` instead.",
+			"set store=false and include the complete history each turn; conversation_id / prompt_cache_key are accepted for sticky routing")
+		return
+	}
 	chat, meta, srv, err := responsesToChat(body)
 	if err != nil {
 		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", err.Error())
@@ -123,6 +133,17 @@ func responsesToChat(src []byte) ([]byte, *responsesMeta, []serverSearchTool, er
 	if _, ok := out["tool_choice"]; ok {
 		meta.toolChoiceSet = true
 	}
+	// max_output_tokens → max_tokens（2026-12-03 协议审查 H1）。
+	// Responses 协议的输出上限键叫 max_output_tokens，而 chat 上游只认 max_tokens：
+	// 原样透传时上游忽略它，随后 injectCatalogMaxTokens 按目录补上 32k/128k，
+	// 客户端要的 4096 完全失效（成本与 finish_reason=length 判定双双失真）。
+	// 显式 max_tokens 优先（客户端同时给了两个键时以 chat 语义为准）。
+	if v, ok := obj["max_output_tokens"]; ok && v != nil {
+		if _, explicit := out["max_tokens"]; !explicit {
+			out["max_tokens"] = v
+		}
+		delete(out, "max_output_tokens") // 上游不认这个键，留着只是噪音
+	}
 	// tool_choice 也要与出站工具名对齐：重名改名过的工具，客户端仍按原名点名。
 	if v, ok := out["tool_choice"]; ok {
 		out["tool_choice"] = meta.flatToolChoice(v)
@@ -145,6 +166,23 @@ func responsesToChat(src []byte) ([]byte, *responsesMeta, []serverSearchTool, er
 		return nil, nil, nil, err
 	}
 	return b, meta, srv, nil
+}
+
+// hasNonEmptyKey 报告 JSON 对象里 key 是否存在且非空串/非 null。
+// 只用于「这个参数有没有被客户端实际使用」这类前置判断（不看具体值）。
+func hasNonEmptyKey(raw []byte, key string) bool {
+	var obj map[string]any
+	if json.Unmarshal(raw, &obj) != nil {
+		return false
+	}
+	v, ok := obj[key]
+	if !ok || v == nil {
+		return false
+	}
+	if s, isStr := v.(string); isStr {
+		return s != ""
+	}
+	return true
 }
 
 // splitHostedTools 分离 Responses 的托管工具（web_search / image_generation），返回
