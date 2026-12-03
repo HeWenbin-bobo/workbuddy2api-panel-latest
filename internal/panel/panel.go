@@ -398,6 +398,17 @@ var publicPanelPaths = map[string]struct{}{
 	"/panel/app.js":   {},
 }
 
+// panelBodyLimit 面板 API 请求体上限。
+//
+// 为什么在这里统一包（2026-12-03 审查）：panel 有 10+ 个 POST 处理器是裸
+// `json.NewDecoder(r.Body).Decode`，没有上限——持有密钥者（或弱密钥场景下的
+// 匿名者）并发 POST 巨型 JSON 就能把进程内存打爆。逐条补太容易漏，且
+// proxies.go / model_hidden.go 等少数几处已经加过，说明是遗漏而非设计。
+//
+// 1 MiB 足够：面板最大的请求体是「导入账号」的 JSON（几十个号约几十 KB），
+// 真正的大文件走 multipart 上传接口（accounts/add 走 OAuth，不走这里）。
+const panelBodyLimit = 1 << 20
+
 // ServeHTTP 统一入口：先写安全响应头再分发，保证页面、静态资源、API
 // 与 401 错误响应全都带上（API 也可能在浏览器里被直接打开）。
 //
@@ -409,6 +420,10 @@ func (p *Panel) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// 密钥经 livecfg 快照读取：面板里改了 api_key，下一个请求即用新值。
 		writeErr(w, http.StatusUnauthorized, "invalid_api_key")
 		return
+	}
+	// 统一请求体上限：GET/HEAD 无体，跳过；其余一律限制（见 panelBodyLimit）。
+	if r.Body != nil && r.Method != http.MethodGet && r.Method != http.MethodHead {
+		r.Body = http.MaxBytesReader(w, r.Body, panelBodyLimit)
 	}
 	p.mux.ServeHTTP(w, r)
 }

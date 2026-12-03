@@ -46,6 +46,102 @@ import (
 var appVersion = "dev"
 var appRepository = "misakano7545/workbuddy2api-panel"
 
+// redactConfigSecrets 把配置里的秘密字段替换成脱敏占位符，供面板「配置」页回显。
+//
+// 为什么需要（2026-12-03 安全审查 M2）：面板与网关共用同一把 api_key，任何网关
+// 调用方都能 GET /panel/api/config，而该接口原本把整份配置原样 JSON 回去——包括
+// Redis 口令、告警 webhook secret、设备 token、3D 临时云凭证。前端只把 api_key
+// 渲染成密码框，其余秘密是明文。
+//
+// 只脱敏「回显」：落盘仍走原始文件，保存时前端回传的占位符由
+// restoreRedactedSecrets 换回真实值，因此「没改就不动」。
+const redactedPlaceholder = "***redacted***"
+
+// redactConfigSecrets 就地脱敏（仅用于面板回显，调用方拿到的是 Load 的独立副本）。
+func redactConfigSecrets(c *Config) {
+	if c == nil {
+		return
+	}
+	// api_key 保持原值：面板需要一个可编辑的值，且前端用密码框渲染；
+	// 它同时是面板自身的登录凭据，脱敏会让「改 key」这个操作无法回显。
+	if c.Upstash.Token != "" {
+		c.Upstash.Token = redactedPlaceholder
+	}
+	if c.Alerting.Secret != "" {
+		c.Alerting.Secret = redactedPlaceholder
+	}
+	if c.Upstream.DeviceToken != "" {
+		c.Upstream.DeviceToken = redactedPlaceholder
+	}
+	for k, v := range c.Features.ThreeDTempTokens {
+		if v != "" {
+			c.Features.ThreeDTempTokens[k] = redactedPlaceholder
+		}
+	}
+}
+
+// restoreRedactedSecrets 把前端回传的占位符换回磁盘上的真实值。
+// 语义：前端没改该字段 → 回传占位符 → 保留原值；前端填了新值 → 用新值；
+// 前端清空 → 尊重清空（写空串）。这样「脱敏回显」不会让保存静默抹掉秘密。
+func restoreRedactedSecrets(incoming *Config, onDisk *Config) {
+	if incoming == nil || onDisk == nil {
+		return
+	}
+	keep := func(got, old string) string {
+		if got == redactedPlaceholder {
+			return old
+		}
+		return got
+	}
+	incoming.Upstash.Token = keep(incoming.Upstash.Token, onDisk.Upstash.Token)
+	incoming.Alerting.Secret = keep(incoming.Alerting.Secret, onDisk.Alerting.Secret)
+	incoming.Upstream.DeviceToken = keep(incoming.Upstream.DeviceToken, onDisk.Upstream.DeviceToken)
+	for k, v := range incoming.Features.ThreeDTempTokens {
+		if v == redactedPlaceholder {
+			incoming.Features.ThreeDTempTokens[k] = onDisk.Features.ThreeDTempTokens[k]
+		}
+	}
+}
+
+// restoreRedactedInMap 把还原后的秘密值写回待落盘的原始 map。
+//
+// 为什么单独一个函数：saveConfig 落盘的是 mergeConfigMaps 产出的 map，而不是
+// newCfg——只在结构体上还原会让「文件里仍是占位符」，重启即真丢秘密。
+func restoreRedactedInMap(merged map[string]any, cfg *Config) {
+	if merged == nil || cfg == nil {
+		return
+	}
+	set := func(section, key, val string) {
+		if val == "" {
+			return
+		}
+		m, ok := merged[section].(map[string]any)
+		if !ok {
+			return
+		}
+		if cur, _ := m[key].(string); cur != redactedPlaceholder {
+			return // 前端填了新值（或本就没有占位符），以提交值为准
+		}
+		m[key] = val
+	}
+	set("upstash", "token", cfg.Upstash.Token)
+	set("alerting", "secret", cfg.Alerting.Secret)
+	set("upstream", "device_token", cfg.Upstream.DeviceToken)
+	// 3D 临时凭证表：逐键回填仍是占位符的条目。
+	if fm, ok := merged["features"].(map[string]any); ok {
+		if tm, ok := fm["three_d_temp_tokens"].(map[string]any); ok {
+			for k, v := range tm {
+				if s, _ := v.(string); s != redactedPlaceholder {
+					continue
+				}
+				if real, ok := cfg.Features.ThreeDTempTokens[k]; ok {
+					tm[k] = real
+				}
+			}
+		}
+	}
+}
+
 // insecureKeyWarning 空 api_key = 完全不鉴权（httpauth.VerifyBearer 对空 key 恒放
 // 行），样例占位符 test_key = 人尽皆知的弱密钥；叠加非回环监听（显式配成
 // "0.0.0.0:7863" 或 ":7863"）等于把网关与面板 API 暴露给整个内网/公网。返回非空告警文本供启动日志
@@ -505,7 +601,12 @@ func main() {
 		ProbeFile:  stateSibling(cfg.StateFile, "output_probes.json"),
 		ConfigPath: *cfgPath,
 		LoadConfig: func() (any, error) {
-			return Load(*cfgPath)
+			cfg, err := Load(*cfgPath)
+			if err != nil {
+				return nil, err
+			}
+			redactConfigSecrets(cfg)
+			return cfg, nil
 		},
 		SaveConfig: func(raw []byte) ([]string, error) {
 			configSaveMu.Lock()
@@ -772,7 +873,19 @@ func main() {
 	}()
 
 	if warn := insecureKeyWarning(cfg.Listen, cfg.APIKey); warn != "" {
-		log.Printf("WARN: %s", warn)
+		// 不再只打 WARN 继续跑：示例配置（api_key=test_key）+ 官方 compose
+		// （WB2A_LISTEN=0.0.0.0:7863）叠加，就是「照文档部署 → 任意人能登录面板 →
+		// 导出整池 refresh token / 改配置 / 装更新」的现成接管路径。
+		// 想在内网这么跑，显式设 WB2A_ALLOW_INSECURE_LISTEN=1 自担风险。
+		if os.Getenv("WB2A_ALLOW_INSECURE_LISTEN") == "1" {
+			log.Printf("WARN: %s（已由 WB2A_ALLOW_INSECURE_LISTEN=1 显式放行）", warn)
+		} else {
+			p.Flush()
+			log.Fatalf("拒绝启动：%s\n"+
+				"  修法二选一：① 配置里设一个随机 api_key（或删掉该键让程序首次启动自动生成）；\n"+
+				"              ② 把 listen 改回 127.0.0.1:7863，只在反代后面暴露。\n"+
+				"  确需如此部署：设环境变量 WB2A_ALLOW_INSECURE_LISTEN=1。", warn)
+		}
 	}
 	log.Print(listenBanner(cfg.Listen, loadedFrom, cfg.APIKey))
 	panelURL := "http://127.0.0.1" + panelListenPath(cfg.Listen) + "/panel/"
@@ -1022,6 +1135,13 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	if err != nil {
 		return nil, err
 	}
+	// 脱敏回显的逆操作：前端把占位符原样传回来 = 没改该字段，换回磁盘上的真实值。
+	// 必须在 mergeConfigMaps 之后、normalize 之前做——否则占位符会被当成真值写盘，
+	// 表现为「保存一次配置，Redis 口令/告警 secret 就被覆盖成 ***redacted***」。
+	restoreRedactedSecrets(newCfg, previous)
+	// 落盘用的是 merged（原始 map），不是 newCfg——必须把还原后的秘密写回 merged，
+	// 否则文件里存的仍是占位符，下次启动就真丢了。三个秘密字段逐个回填。
+	restoreRedactedInMap(merged, newCfg)
 	// 环境变量覆盖与启动同优先级：保存路径同样应用（否则 env 托管字段会被文件值
 	// 抢班——面板显示 env 值、运行却按文件值）。移植上游 PR #104。
 	applyEnv(newCfg)
