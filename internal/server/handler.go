@@ -2825,6 +2825,23 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 用 400 + 明确的 code 把不可重试的性质讲清楚。（吸收上游 44d6e04）
 			code = "model_unavailable"
 			status = http.StatusBadRequest
+		default:
+			// 上游 404 按 404 透传（2026-12-03 协议审查 M3，范围经三次测试反馈收窄）。
+			//
+			// ErrNotFound 的语义是「这个路径/资源在上游不存在」——换号必然同样失败，
+			// 客户端按 404 处理（不重试、不中断任务）才对。此前它落进默认的 503
+			// no_healthy_account（「服务端过载，可重试」），客户端于是对着必然失败的
+			// 请求反复重试。
+			//
+			// **刻意只接管 404**，其余 4xx 保持既有口径（各有契约钉住）：
+			//   - ErrSessionDead（12153）：服务端不可用语义，503（TestChatSessionDeadDisables）；
+			//   - ErrClient 兜底（裸 400 / 未知业务码）：历史上刻意保持 503，避免把
+			//     「不知道哪坏了」伪装成「你的请求有问题」（TestChatHTTP4xxClientDoesNotPenalize）；
+			//   - ErrAccountFault：11140 家族由上游 5xx/禁用语义承接。
+			if ue.Status == http.StatusNotFound && ue.Kind == upstream.ErrNotFound {
+				status = http.StatusNotFound
+				code = "upstream_not_found"
+			}
 		}
 		if s := strings.TrimSpace(ue.Msg); s != "" {
 			// 上游原文优先：透传 code/msg/requestId，不拼接本地前缀。
