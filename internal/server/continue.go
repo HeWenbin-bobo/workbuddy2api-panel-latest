@@ -466,10 +466,22 @@ func (r *continueReader) frame(payload string) {
 		// 上游把「最后一段正文 + finish_reason=length」合在一帧下发时，整帧进 tail
 		// 意味着这段正文客户端永远收不到（续写成功时 tail 被丢弃），而 r.text 里
 		// 已经写了它 —— 续写前缀有、客户端可见输出没有，接缝处出现不可见断句。
-		// 处置：把本帧拆成「纯 delta 帧（立即下发）」+「纯 finish 帧（入 tail）」。
-		if deltaNonEmpty && r.seg > 0 {
+		//
+		// 处置：拆成「纯 delta 帧（立即下发）」+「纯 finish 帧（入 tail）」。
+		//
+		// 两个曾经踩过的坑（业务逻辑审查 H-1 / H-2）：
+		//   H-1 早先这里被 `r.seg > 0` 门控 —— 首段（seg==0，即绝大多数「一次就
+		//       截断」的请求）根本不拆，同帧正文照样丢。门控已去掉：每段都同样处理。
+		//   H-2 早先把**原始整帧**入 tail —— 已下发的正文/工具参数在续写失败回放时
+		//       会重复一遍（工具参数重复 = 客户端拼出残 JSON）。现在只把**去掉可见
+		//       delta 的终态帧**入 tail；拆分失败（无可见内容）时整帧照旧入 tail。
+		if deltaNonEmpty {
 			if split, ok := stripFinishForEmit(payload); ok {
 				r.emit(split)
+				if finishOnly, ok2 := finishOnlyFrame(payload); ok2 {
+					r.tail = append(r.tail, finishOnly)
+				}
+				return
 			}
 		}
 		r.tail = append(r.tail, payload)
@@ -511,6 +523,47 @@ func stripFinishForEmit(payload string) (string, bool) {
 		}
 	}
 	if !anyDelta {
+		return "", false
+	}
+	raw, err := json.Marshal(obj)
+	if err != nil {
+		return "", false
+	}
+	return string(raw), true
+}
+
+// finishOnlyFrame 把一帧里的**可见 delta** 去掉，只保留终态（finish_reason /
+// usage / 顶层元数据）。与 stripFinishForEmit 配对使用：
+//   - stripFinishForEmit 负责「立即下发的纯 delta 帧」（去 finish）；
+//   - 本函数负责「进 tail 的终态帧」（去 delta）。
+//
+// 为什么必须拆干净（业务逻辑审查 H-2）：只把 delta 帧发出去、又把原始整帧塞进
+// tail，续写失败回放时同一段正文会再出现一次；工具参数分片重复更糟——客户端
+// 把半截 JSON 拼两遍，直接变残 JSON。反过来若 tail 里什么都不留，客户端就看不到
+// finish_reason=length，不知道答案被截断了。
+//
+// ok=false 表示本帧没有可提取的终态（理论上不会发生：调用方已先确认 finish 非空）。
+func finishOnlyFrame(payload string) (string, bool) {
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(payload), &obj); err != nil {
+		return "", false
+	}
+	chs, ok := obj["choices"].([]any)
+	if !ok || len(chs) == 0 {
+		return "", false
+	}
+	anyFinish := false
+	for _, ci := range chs {
+		c, ok := ci.(map[string]any)
+		if !ok {
+			continue
+		}
+		if _, has := c["finish_reason"]; has {
+			anyFinish = true
+		}
+		delete(c, "delta") // 可见内容已单独下发
+	}
+	if !anyFinish {
 		return "", false
 	}
 	raw, err := json.Marshal(obj)

@@ -1272,9 +1272,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// 白/黑名单过滤不因来源而放松 —— 链上指到禁用模型就当该环不成立，继续走老表，
 		// 而不是把用户硬送到一个不许用的模型上。
 		if tr := h.cfg.ModelLimits; tr != nil {
-			if to := tr.NextChainTarget(realm, bareModel, chainTried); to != "" && to != curModel &&
-				h.allowedModel(realm, to) && !h.hiddenModel(realm, to) {
-				return to
+			if to := tr.NextChainTarget(realm, bareModel, chainTried); to != "" && to != curModel {
+				// 同 H-4：下游判据（allowedModel / hiddenModel / 冷却键）一律以裸名为准。
+				if _, toBare := resolveModel(to); toBare != "" {
+					to = toBare
+				}
+				if h.allowedModel(realm, to) && !h.hiddenModel(realm, to) {
+					return to
+				}
 			}
 		}
 		// 二、退回 pool.model_fallback 表（老机制，语义不变）。
@@ -1296,6 +1301,18 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if to == "" {
 			to = m[curModel]
 		}
+		// 目标统一解析成**裸名**（2026-12-03 业务逻辑审查 H-4）：配置允许写
+		// "cn:x"/"global:x"（文档与面板都承诺），但下游所有判据都以裸名为准——
+		//   - allowedModel / hiddenModel 内部拼 realm+":"+bare，传 "cn:x" 会得到
+		//     "cn:cn:x"，白名单内的目标被拒、黑名单里的目标被放行；
+		//   - 6004 冷却记在 curModel 名下，而选号侧 healthyForModel 用裸名查，
+		//     带前缀的冷却读不到 → 下一次同类请求再打一次上游。
+		// 解析后只留裸名；跨域目标另行处理（见 setOutboundModel 的 realm 切换）。
+		toRealm, toBare := resolveModel(to)
+		if toBare != "" {
+			to = toBare
+			_ = toRealm // 域见下：仅在 setOutboundModel 里按目标域切换
+		}
 		if to == "" || to == curModel || tried[to] || !h.allowedModel(realm, to) || h.hiddenModel(realm, to) {
 			return ""
 		}
@@ -1307,6 +1324,24 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	setOutboundModel := func(to string) bool {
 		if to == "" || to == curModel {
 			return false
+		}
+		// 跨域目标显式拒绝（2026-12-03 业务逻辑审查 H-5）：本函数只换模型名，不换
+		// realm —— 选号仍按原域过滤、出站仍用账号自己的 chatBase。若目标是显式带
+		// "global:" 前缀而当前在 cn 域（或反之），请求会带着该域的模型名打到 **原域**
+		// 主机上，静默发错地方。宁可判这次降级不成立，也不要制造一个「看起来配上了、
+		// 实际打错主机」的配置。
+		//
+		// 只对**显式前缀**判：裸名是「本域通用」的写法（resolveModel 会给它推一个默认域，
+		// 但那是补全而非客户端意图），一律照常使用。
+		if strings.HasPrefix(to, "cn:") || strings.HasPrefix(to, "global:") {
+			if forRealm, bare := resolveModel(to); bare != "" {
+				if forRealm != realm {
+					log.Printf("WARN: [server] model_fallback 目标 %q 属于 %s 域，而当前请求在 %s 域——跨域降级未实现，跳过本次降级",
+						to, forRealm, realm)
+					return false
+				}
+				to = bare
+			}
 		}
 		curModel = to
 		// 出站 body 重写：上游必须收到等价模型名。与上方 models.aliases 同一手法

@@ -299,13 +299,24 @@ func (p *Pool) NoteSuccess(uid string) {
 // （ReenableIfCredits/SetCreditsDetailed 以 authoritative 余额重置），扣减只是
 // 两次签到之间的内插估计；credit=0（免费请求）不动余额。
 func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int) {
-	if uid == "" || model == "" || tokens <= 0 || math.IsNaN(credit) || math.IsInf(credit, 0) || credit < 0 {
+	if uid == "" || model == "" || math.IsNaN(credit) || math.IsInf(credit, 0) || credit < 0 {
 		return
 	}
-	// 单价按每千 token 归一，消除请求长度差异。
-	per1k := credit / float64(tokens) * 1000
-	if math.IsInf(per1k, 0) {
-		per1k = math.MaxFloat64
+	// tokens=0 的形态（2026-12-03 业务逻辑审查 H-6）：3D 生成按次计费、没有 token
+	// 口径，但**真实扣了积分**。早先这里 `tokens <= 0` 直接 return，于是 3D 的扣费
+	// 既不入成本台账、也不扣余额 —— 余额内插永不收敛（选号权重虚高、积分保底
+	// 判据失灵），成本视图也缺 3D 档。现在：扣余额照常，单价折算（per1k）跳过。
+	// 负数是非法值，仍然拒绝（与 NaN/Inf 同待遇）。
+	if tokens < 0 {
+		return
+	}
+	// 单价按每千 token 归一，消除请求长度差异；无 token 口径时单价无意义，置 0。
+	per1k := 0.0
+	if tokens > 0 {
+		per1k = credit / float64(tokens) * 1000
+		if math.IsInf(per1k, 0) {
+			per1k = math.MaxFloat64
+		}
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
