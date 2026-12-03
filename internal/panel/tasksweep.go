@@ -41,7 +41,7 @@ func (p *Panel) RunTaskSweepNow() (int, string) {
 		claimed += cl
 		if err != nil {
 			failed++
-			log.Printf("WARN: 补领清扫 %s: %v", logfmt.Label(a.UID, a.Nickname), err)
+			log.Printf("WARN: 补领清扫 %s: %v", logfmt.Label(a.UID, a.NicknameValue()), err)
 		}
 	}
 	return swept, fmt.Sprintf("清扫 %d 个账号（跳过 %d）· 接受 %d · 领奖 %d · 出错 %d",
@@ -54,7 +54,7 @@ func (p *Panel) RunTaskSweepNow() (int, string) {
 // completed 随后被整体回滚（见 autotask.go），据此领奖会误领。领奖本身幂等（重复领
 // 上游返回 already_claimed → 0 分 0 能），所以逐条失败只记 WARN 不中断，宁可多试一轮。
 func (p *Panel) sweepAccount(a *auth.Auth) (accepted, claimed int, err error) {
-	label := logfmt.Label(a.UID, a.Nickname)
+	label := logfmt.Label(a.UID, a.NicknameValue())
 	tasks, err := p.cfg.Upstream.ListTasks(a)
 	if err != nil {
 		return 0, 0, err

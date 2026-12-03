@@ -76,12 +76,36 @@ if (btnNav && navScrim) {
 addEventListener('keydown', e => { if (e.key === 'Escape') navSet(false); });
 
 /* ── 请求 ─────────────────────────────────────────────────────────── */
+/* panelAPITimeoutMs 面板 API 的单次请求超时。
+ *
+ * 为什么必须有（2026-12-03 审查）：api() 原先没有超时，反代/上游挂住时 Promise
+ * 永不 settle，调用方的 `finally { btn.disabled = false }` 不执行 —— 按钮永久变灰。
+ * 组内批量还是 300 次串行 await，一次卡住整批停摆且无进度、无取消。
+ * 30s 覆盖正常接口（配置保存含落盘 fsync 也在秒级）；长任务走各自接口不受影响。 */
+const panelAPITimeoutMs = 30000;
+
 async function api(path, opts = {}) {
   const h = Object.assign({}, opts.headers || {});
   const k = localStorage.getItem(LS_KEY);
   if (k) h['Authorization'] = 'Bearer ' + k;
   if (opts.body) h['Content-Type'] = 'application/json';
-  const r = await fetch('/panel/api/' + path, Object.assign({}, opts, { headers: h }));
+  // 调用方已自带 signal 时尊重它（不叠加）；否则加一个超时信号。
+  const init = Object.assign({}, opts, { headers: h });
+  if (!init.signal && typeof AbortSignal !== 'undefined' && AbortSignal.timeout) {
+    init.signal = AbortSignal.timeout(panelAPITimeoutMs);
+  }
+  let r;
+  try {
+    r = await fetch('/panel/api/' + path, init);
+  } catch (e) {
+    // AbortError/TimeoutError 的原始文案（"signal timed out"）对运维没意义。
+    if (e && (e.name === 'TimeoutError' || e.name === 'AbortError')) {
+      const t = new Error('请求超时（' + (panelAPITimeoutMs / 1000) + 's）：' + path + '，服务可能无响应');
+      t.status = 0;
+      throw t;
+    }
+    throw e;
+  }
   // status 挂到错误上：调用方靠它区分「可重试的抖动」与「重试无意义的终态」
   // （登录轮询据此决定继续等 OAuth 还是提示重新发起）。
   if (r.status === 401) { openKey(); const e = new Error('密钥无效或未填写'); e.status = 401; throw e; }
@@ -542,7 +566,10 @@ function syncGroupFilter() {
 
 function renderAccounts(list) {
   lastAccountsList = Array.isArray(list) ? list : [];
-  if (document.activeElement?.matches?.('[data-proxy-uid]')) return;
+  // 返回是否真的重绘了表格：调用方据此决定要不要推进 overviewSig。
+  // 早退（焦点在行内代理下拉上）时若仍推进指纹，这一轮的数据变化就永远丢了
+  // ——下一轮载荷相同、指纹相同，再也不会重绘（2026-12-03 审查实测）。
+  if (document.activeElement?.matches?.('[data-proxy-uid]')) return false;
   const tb = $('accBody');
   const total = lastAccountsList.length;
   const globalCnt = lastAccountsList.filter(s => s.realm === 'global').length;
@@ -720,6 +747,7 @@ function renderAccounts(list) {
       ].filter(html => html !== null).map(html => html || '<span class="slot" aria-hidden="true"></span>').join('') +
       '</div></td></tr>';
   }).join(''));
+  return true;
 }
 
 // renderModelLocks 模型锁池：哪些模型不能用、锁了几个号、还要锁多久。后端已按
@@ -745,7 +773,9 @@ function renderModelLocks(rows) {
     return;
   }
   setHTML(tb, list.map(r => {
-    const [cls, label] = ML_STATE[r.state] || ['', r.state || '—'];
+    // 兜底分支的 r.state 来自后端快照：当前是固定枚举（不可利用），但若将来后端
+    // 把上游文案透进 state，未转义就是 XSS。防御纵深，统一走 esc()。
+    const [cls, label] = ML_STATE[r.state] || ['', esc(r.state || '—')];
     const unlock = r.unlock_at && !/^0001-/.test(r.unlock_at) ? fmtLocalDateTime(r.unlock_at) : '—';
     const fully = r.fully_unlock_at && !/^0001-/.test(r.fully_unlock_at) ? fmtLocalDateTime(r.fully_unlock_at) : '—';
     // 「锁了但请求照样能过」是这张表最容易误读的地方：配了降级路由表时，该模型
@@ -1010,11 +1040,14 @@ async function loadOverview(quiet) {
     const up = Math.floor(d.uptime_sec);
     $('subMeta').textContent = '运行 ' + (up >= 86400 ? Math.floor(up / 86400) + ' 天 ' : '') + Math.floor(up % 86400 / 3600) + ' 时 ' + Math.floor(up % 3600 / 60) + ' 分';
     // 只在载荷真变了才重建两张表（见 overviewSig 注释）。
+    // 指纹只在**真的重绘之后**才推进：renderAccounts 会因焦点在行内代理下拉上早退
+    // 并返回 false；此时若已推进 overviewSig，这一轮的数据变化就永远丢了
+    // （下一轮载荷相同 → 不再重绘）。返回值约定：显式 false = 没画，其余 = 画了。
     const sig = JSON.stringify([d.accounts || [], d.model_locks || []]);
     if (sig !== overviewSig) {
-      overviewSig = sig;
-      renderAccounts(d.accounts || []);
+      const painted = renderAccounts(d.accounts || []);
       renderModelLocks(d.model_locks);
+      if (painted !== false) overviewSig = sig;
     }
     // 派发暂停（401 失效潮 / 11140 连坐）：每次刷新都渲染——剩余时间在走，
     // 与账号表不同，内容每次都在变，不能进上面的指纹跳过。
@@ -2025,26 +2058,38 @@ function fmtBytes(bytes) {
   return (n / 1024 / 1024).toFixed(1) + ' MB';
 }
 /* 运行日志导出：落盘文件按区间打包成 ZIP。
- * 用 location.href 直接触发下载而不是 fetch+blob——落盘包可能几十 MB，
- * blob 会把整包读进内存再复制一份；href 让浏览器原生流式落盘。
- * 失败（落盘未启用 / 区间无数据）时后端回 JSON 错误，浏览器会把它当文件下载，
- * 所以先 HEAD 一次拿状态码，非 2xx 就读回错误文案弹出来。 */
+ *
+ * 2026-12-03 修复：原实现用裸 fetch + location.href，两者都不带 Authorization，
+ * 而面板鉴权是默认拒绝（仅 /panel/、theme.js、app.js 免鉴权）——api_key 非空时
+ * 这个功能 100% 不可用（HEAD 恒 401 → 弹「导出失败：invalid_api_key」）。
+ * 改为与「账号导出」同款：带 Bearer 的 fetch + blob 下载。
+ * 内存顾虑：落盘包可能几十 MB，blob 会把整包读进内存——可接受（导出是低频人工操作），
+ * 真正需要大包时后端应改签一次性下载 token。 */
 $('btnLogExport').onclick = async () => {
   const days = $('logExportDays').value || '3';
   const url = '/panel/api/logs/export?days=' + encodeURIComponent(days);
+  const btn = $('btnLogExport');
+  if (btn) btn.disabled = true;
   try {
-    const resp = await fetch(url, {method: 'HEAD'});
-    if (!resp.ok) {
-      // HEAD 不带 body，再 GET 一次拿文案（数据量很小：只有一个错误 JSON）。
-      const detail = await fetch(url).then(r => r.text()).catch(() => '');
-      let msg = 'HTTP ' + resp.status;
-      try { msg = JSON.parse(detail).error || msg; } catch (e) { }
-      alert('导出失败：' + msg);
-      return;
+    const h = {};
+    const k = localStorage.getItem(LS_KEY);
+    if (k) h['Authorization'] = 'Bearer ' + k;
+    const r = await fetch(url, { headers: h });
+    if (!r.ok) {
+      const d = await r.json().catch(() => ({}));
+      throw new Error(d.error || ('HTTP ' + r.status));
     }
-    location.href = url;
+    const blobURL = URL.createObjectURL(await r.blob());
+    const a = document.createElement('a');
+    a.href = blobURL;
+    a.download = 'wb2api-logs-' + days + 'd.zip';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(blobURL), 10000);
+    toast('已导出日志包', 'ok');
   } catch (e) {
-    alert('导出失败：' + e);
+    toast('导出失败：' + e.message, 'err');
+  } finally {
+    if (btn) btn.disabled = false;
   }
 };
 
@@ -2565,9 +2610,12 @@ $('btnImportCommit').onclick = async () => {
   } catch (e) {
     $('importErr').hidden = false;
     $('importErr').textContent = '导入失败：' + e.message;
+  } finally {
+    // 成功路径也必须复位：原来只在 catch 里 disabled=false，成功后按钮 hidden
+    // 但仍是 disabled，下次打开弹窗（openAdd 只改 hidden）看得见却点不动。
     btn.disabled = false;
+    $('importFile').value = '';
   }
-  $('importFile').value = '';
 };
 
 // 预览区：先给一句人话结论（新增/覆盖/跳过），再列具体条目问题。
@@ -3247,7 +3295,9 @@ function taskProgressLabel(value) {
 function qrowHTML(it) {
   const title = it.title || GROWTH_TITLES[it.code] || it.desc || it.code;
   const dotCls = it.status === 'scan' ? 'wait' : it.status === 'running' ? 'run' : it.status === 'error' ? 'err' : it.status === 'skipped' ? 'skip' : it.status === 'done' ? 'done' : 'wait';
-  const stWord = it.status === 'scan' ? '待执行' : (ST_WORDS[it.status] || it.status);
+  // stWord 的兜底分支直接透传 it.status（来自上游任务 JSON），必须转义——
+  // 其余字段（code/title/progress/message）都已 esc，只有这一处漏了。
+  const stWord = it.status === 'scan' ? '待执行' : esc(ST_WORDS[it.status] || it.status || '');
   const progress = taskProgressLabel(it.prog);
   return '<div class="qrow" title="' + esc(it.message || '') + '">' +
     '<span class="code">' + esc(it.code) + '</span>' +
@@ -4965,6 +5015,8 @@ async function saveRemarkForm() {
 if ($('btnRemarks')) $('btnRemarks').onclick = () => openRemarks('');
 if ($('btnRemarkClose')) $('btnRemarkClose').onclick = closeRemarks;
 if ($('btnRemarkClear')) $('btnRemarkClear').onclick = () => {
+  // 一次清空所有本机备注且不可撤销——这是本弹窗里唯一的破坏性操作，要确认。
+  if (!confirm('清空全部账号备注？\n\n备注只存在本机浏览器，清空后无法恢复。')) return;
   if (!storeRemarks({})) toast('清空未能写入浏览器存储，刷新后备注会回来', 'err');
   renderRemarkBody();
 };
@@ -6189,6 +6241,8 @@ $('proxyBody').addEventListener('click', async ev => {
     $('proxyName').focus();
     return;
   }
+  // 删除代理不可撤销：绑定中的代理按钮已被禁用，未绑定的也要确认一次。
+  if (action === 'remove' && !confirm('删除代理「' + item.name + '」？\n\n删除后不可恢复；已绑定它的账号会回落到分区默认出口。')) return;
   button.disabled = true;
   try {
     await api('proxies/' + encodeURIComponent(id) + (action === 'check' ? '/check' : ''), { method: action === 'check' ? 'POST' : 'DELETE' });

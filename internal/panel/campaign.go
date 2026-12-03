@@ -297,11 +297,11 @@ func (p *Panel) campaignClaim(w http.ResponseWriter, r *http.Request) {
 				// 请求被接受但没回读到 claimed_at：不报成已领，下一轮再试。
 				row.Pending = append(row.Pending, t.Code)
 				log.Printf("campaign claim: %s task=%s 已提交但未回读 claimed_at → 下轮重试",
-					logfmt.Label(a.UID, a.Nickname), t.Code)
+					logfmt.Label(a.UID, a.NicknameValue()), t.Code)
 				continue
 			}
 			row.Claimed = append(row.Claimed, t.Code)
-			log.Printf("campaign claim: %s task=%s 已领取", logfmt.Label(a.UID, a.Nickname), t.Code)
+			log.Printf("campaign claim: %s task=%s 已领取", logfmt.Label(a.UID, a.NicknameValue()), t.Code)
 		}
 		rows = append(rows, row)
 	}

@@ -344,7 +344,7 @@ func (p *Panel) listTasksSoftRate(a *auth.Auth, mp bool) ([]upstream.Task, error
 		}
 		d := softRateWait(err, attempt+1)
 		log.Printf("autotask %s: 上游软限流，等 %s 后重试（第 %d/%d 次）",
-			logfmt.Label(a.UID, a.Nickname), d.Round(time.Second), attempt+1, softRateRetries)
+			logfmt.Label(a.UID, a.NicknameValue()), d.Round(time.Second), attempt+1, softRateRetries)
 		time.Sleep(d)
 	}
 }
@@ -425,7 +425,7 @@ func (p *Panel) taskByCodeMP(a *auth.Auth, code string) (*upstream.Task, error) 
 func (p *Panel) acceptWithVerifyMP(a *auth.Auth, code string) bool {
 	for attempt := 1; attempt <= 2; attempt++ {
 		if err := p.cfg.Upstream.AcceptTasksMP(a, []string{code}); err != nil {
-			log.Printf("autotask %s %s: accept 尝试%d: %v", logfmt.Label(a.UID, a.Nickname), code, attempt, err)
+			log.Printf("autotask %s %s: accept 尝试%d: %v", logfmt.Label(a.UID, a.NicknameValue()), code, attempt, err)
 			continue
 		}
 		time.Sleep(mpActionGap)
@@ -433,7 +433,7 @@ func (p *Panel) acceptWithVerifyMP(a *auth.Auth, code string) bool {
 		if err == nil && t != nil && t.AcceptStatus != "not_accepted" && t.AcceptStatus != "" {
 			return true
 		}
-		log.Printf("autotask %s %s: accept 尝试%d 未登记生效（回读=%q）", logfmt.Label(a.UID, a.Nickname), code, attempt, acceptStatusOr(t))
+		log.Printf("autotask %s %s: accept 尝试%d 未登记生效（回读=%q）", logfmt.Label(a.UID, a.NicknameValue()), code, attempt, acceptStatusOr(t))
 	}
 	return false
 }
@@ -908,7 +908,7 @@ func (p *Panel) executeAutoTask(a *auth.Auth, act *autoAction) (out autoTaskOutc
 	if err != nil && isSoftRateErr(err) {
 		d := softRateWait(err, 1)
 		log.Printf("autotask %s: 动作 %s 撞上游软限流，等 %s 后重试一次",
-			logfmt.Label(a.UID, a.Nickname), act.TaskCode, d.Round(time.Second))
+			logfmt.Label(a.UID, a.NicknameValue()), act.TaskCode, d.Round(time.Second))
 		time.Sleep(d)
 		message, err = act.run(p, a)
 	}

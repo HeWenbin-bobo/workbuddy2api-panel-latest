@@ -2549,43 +2549,6 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
   </div>
 </div>
 
-<div id="toasts"></div>
-
-<!-- 账号备注：只写本机 localStorage，不写回服务器；账号池与用量两个视图同步显示 -->
-<div class="veil" id="remarkVeil">
-  <div class="dlg" style="width:560px">
-    <header>
-      <h3>账号备注</h3>
-      <div class="hint">备注只存在本机浏览器（localStorage: wb2api.remarks.v1），不写回后端；账号池与用量页会同时显示「备注 + 原昵称」。留空即清除该账号备注。</div>
-    </header>
-    <div class="body">
-      <div class="rm-list" id="remarkBody"></div>
-    </div>
-    <footer>
-      <button class="danger" id="btnRemarkClear">清空全部</button>
-      <span class="grow"></span>
-      <button id="btnRemarkClose">关闭</button>
-      <button class="primary" id="btnRemarkSave">保存</button>
-    </footer>
-  </div>
-</div>
-
-<!-- 开学季券码 -->
-<div class="veil" id="vcVeil">
-  <div class="dlg">
-    <header>
-      <h3>开学季 · 我的券码</h3>
-      <div class="hint">抽奖抽中的第三方券（KFC / 瑞幸 / 酷狗等），券码到店到对应app/小程序兑换。</div>
-    </header>
-    <div class="body" id="vcBody"></div>
-    <footer>
-      <span class="hint" id="vcNote"></span>
-      <span class="grow"></span>
-      <button class="xs" id="btnVcRefresh">刷新</button>
-      <button class="xs primary" id="btnVcClose">关闭</button>
-    </footer>
-  </div>
-</div>
 <!-- <<< modelrules-dlg -->
 <!-- >>> modellimits-dlg -->
 <!-- 限流编辑：一个 (域, 模型) 的配额与降级链；弹窗里可以直接预览推算结果。 -->

@@ -7,6 +7,10 @@
 package panel
 
 import (
+	"fmt"
+	"net/http/httptest"
+	"regexp"
+	"sort"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -67,5 +71,33 @@ console.log('hold config mapping passed');`
 	}
 	if out, err := exec.Command(node, path, "app.js").CombinedOutput(); err != nil {
 		t.Fatalf("node: %v\n%s", err, out)
+	}
+}
+
+// TestIndexHTMLNoDuplicateIDs HTML id 必须全局唯一。
+//
+// 为什么需要（2026-12-03 审查）：上游合并把 modelrules-dlg 区块带进来两次，
+// toasts/remarkVeil/vcVeil 等 11 个 id 重复。getElementById 只绑第一份，第二份是
+// 死 DOM；而 saveRemarkForm 用 querySelectorAll('#remarkBody input') 会同时命中两份，
+// 一旦两份都有内容就重复读写。原有测试只查「id 存在」，查不出重复。
+func TestIndexHTMLNoDuplicateIDs(t *testing.T) {
+	p := newTestPanel()
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, httptest.NewRequest("GET", "/panel/", nil))
+	body := rec.Body.String()
+
+	seen := map[string]int{}
+	for _, m := range regexp.MustCompile(`\sid="([^"]+)"`).FindAllStringSubmatch(body, -1) {
+		seen[m[1]]++
+	}
+	var dups []string
+	for id, n := range seen {
+		if n > 1 {
+			dups = append(dups, fmt.Sprintf("%s(%d)", id, n))
+		}
+	}
+	if len(dups) > 0 {
+		sort.Strings(dups)
+		t.Fatalf("index.html 存在重复 id（getElementById 只绑第一份，其余是死 DOM）: %v", dups)
 	}
 }
