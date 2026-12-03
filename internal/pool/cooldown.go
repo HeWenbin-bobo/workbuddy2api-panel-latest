@@ -621,7 +621,7 @@ func (p *Pool) recordBreakerFailureLocked(e *entry) {
 	e.retryCount++
 	e.breakerUntil = time.Now().Add(d)
 	log.Printf("WARN: [pool] 熔断触发 acct=%s until=%s（退避 %s，第 %d 轮）——账号临时出池，期间不参与选号",
-		logfmt.Label(e.a.UID, e.a.Nickname), e.breakerUntil.Format(time.RFC3339), d, e.retryCount)
+		logfmt.Label(e.a.UID, e.a.NicknameValue()), e.breakerUntil.Format(time.RFC3339), d, e.retryCount)
 }
 
 // CooldownUntilTomorrow4AM 冷却到下一个 04:00（CST：签到按上游自然日恢复）。
@@ -696,5 +696,5 @@ func (p *Pool) NoteModelQuota(uid, model string, percent int, resetAt time.Time)
 	p.dirty.Store(true)
 	// 一行 INFO：停车是主动避让，运维得能看出「这个号这个模型为什么突然不接了」。
 	log.Printf("INFO: [pool] quota window: %s model=%s %d%% used (threshold %d%%), parked until %s",
-		logfmt.Label(uid, e.a.Nickname), model, percent, p.modelQuotaSkipPercent, resetAt.Format(time.RFC3339))
+		logfmt.Label(uid, e.a.NicknameValue()), model, percent, p.modelQuotaSkipPercent, resetAt.Format(time.RFC3339))
 }

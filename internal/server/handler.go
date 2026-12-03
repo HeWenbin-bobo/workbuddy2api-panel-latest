@@ -1995,7 +1995,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead && usable {
 					h.cfg.Pool.MarkRenewDead(acct.UID)
 					log.Printf("INFO: [server] 账号 %s refresh token 已失效但 access token 仍有效，用现有 token 继续",
-						logfmt.Label(acct.UID, acct.Nickname))
+						logfmt.Label(acct.UID, acct.NicknameValue()))
 				} else {
 					lastErr = err
 					if proxypool.IsError(err) {
@@ -2014,7 +2014,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				}
 			} else if err := acct.SaveAtomicRetry(); err != nil {
 				// 刷新成功但落盘失败：下次启动会用旧 token，必须暴露
-				log.Printf("ERR: [server] chat refresh acct=%s: save auth failed: %v", logfmt.Label(acct.UID, acct.Nickname), err)
+				log.Printf("ERR: [server] chat refresh acct=%s: save auth failed: %v", logfmt.Label(acct.UID, acct.NicknameValue()), err)
 			}
 		}
 
@@ -2446,7 +2446,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				if hv.Payload == "" {
 					// 零有效帧：上游缺陷，不是账号的问题（不罚号），但换号值得一试。
 					lastErr = sErr
-					log.Printf("WARN: [server] stream acct=%s model=%s: empty upstream stream (no byte written, rotating)", logfmt.Label(acct.UID, acct.Nickname), bareModel)
+					log.Printf("WARN: [server] stream acct=%s model=%s: empty upstream stream (no byte written, rotating)", logfmt.Label(acct.UID, acct.NicknameValue()), bareModel)
 				} else {
 					// 帧内错误没有独立 HTTP 状态：末端映射只看 Kind，Status 仅作信封占位。
 					kind := frameKind
@@ -2464,7 +2464,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					// 客户端把必然失败的请求当可重试反复重发。客户端一个字节都没收到，状态码还能改。
 					if code, ok := requestErrorCodes[kind]; ok {
 						log.Printf("WARN: [server] stream acct=%s model=%s: request-level error frame before first byte kind=%s payload=%s (not rotating)",
-							logfmt.Label(acct.UID, acct.Nickname), bareModel, kind, logfmt.Truncate(hv.Payload, 200))
+							logfmt.Label(acct.UID, acct.NicknameValue()), bareModel, kind, logfmt.Truncate(hv.Payload, 200))
 						writeOpenAIErrorHint(w, http.StatusBadRequest, code, hv.Payload,
 							h.hintOf(kind, hv.Payload, bareModel, reqHasImage, nil))
 						st.status = http.StatusBadRequest
@@ -2473,7 +2473,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					}
 					lastErr = &upstream.Error{Kind: kind, Msg: hv.Payload}
 					log.Printf("WARN: [server] stream acct=%s model=%s: upstream error frame before first byte kind=%s payload=%s (rotating)",
-						logfmt.Label(acct.UID, acct.Nickname), bareModel, kind, logfmt.Truncate(hv.Payload, 200))
+						logfmt.Label(acct.UID, acct.NicknameValue()), bareModel, kind, logfmt.Truncate(hv.Payload, 200))
 					// 11140 风控限制与 HTTP 路径同口径：就地停手，不把下一个号也送进去。
 					if h.noteRestriction(acct, kind, hv.Payload) {
 						break
@@ -2495,7 +2495,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// 502 观测没有意义）。
 				st.status = http.StatusBadGateway
 				st.outcome = reqlog.OutcomeStreamError
-				log.Printf("WARN: [server] stream acct=%s model=%s: empty upstream stream (200+0 frames)", logfmt.Label(acct.UID, acct.Nickname), bareModel)
+				log.Printf("WARN: [server] stream acct=%s model=%s: empty upstream stream (200+0 frames)", logfmt.Label(acct.UID, acct.NicknameValue()), bareModel)
 			case sErr != nil:
 				st.outcome = reqlog.OutcomeInterrupted
 			case stats.SawErrorFrame():
@@ -2532,18 +2532,18 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				// 修复命中：上游本来会把工具调用吐成正文标记，这里已还原成 tool_calls。
 				// 一行日志便于运维确认「这次不再空转」并统计发生率。
 				log.Printf("INFO: [server] stream acct=%s model=%s: repaired %d native tool call(s) from assistant text (tool names known=%d)",
-					logfmt.Label(acct.UID, acct.Nickname), bareModel, n, len(declaredTools))
+					logfmt.Label(acct.UID, acct.NicknameValue()), bareModel, n, len(declaredTools))
 			} else if m := repair.Seen(); m > 0 {
 				// 识别到标记却没还原：判定没过（工具名不合规 / 块内夹带正文 / 参数畸形）。
 				// 单独一行，排障时能一眼区分「没识别到」与「识别到但拒绝」。
 				log.Printf("WARN: [server] stream acct=%s model=%s: saw %d native tool call block(s) but repaired none (tool names known=%d)",
-					logfmt.Label(acct.UID, acct.Nickname), bareModel, m, len(declaredTools))
+					logfmt.Label(acct.UID, acct.NicknameValue()), bareModel, m, len(declaredTools))
 			} else if n := repair.Orphan(); n > 0 {
 				// 正文里有 invoke 头却没有外层 calls 包裹：DeepSeek 系在长上下文下会漏写包裹，
 				// 本仓库的修复器以包裹为锚，这种形态一律透出成正文（客户端不会执行）。
 				// 只报不转：发生率没量到之前，加转换分支是纯风险。见到这条就说明该修了。
 				log.Printf("WARN: [server] stream acct=%s model=%s: 透出 %d 处缺 calls 包裹的 invoke 块（工具调用漏成正文）",
-					logfmt.Label(acct.UID, acct.Nickname), bareModel, n)
+					logfmt.Label(acct.UID, acct.NicknameValue()), bareModel, n)
 			}
 			// issue #44：声明了 tools 却拿到 finish_reason=stop 且全流零 tool_calls ——
 			// 上游把这个形态当正常收尾，客户端据此认为回合完成、工具一次没跑，用户
@@ -2563,7 +2563,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				ct, hasCT := stats.Tokens()
 				th, hasTh := stats.Thinking()
 				log.Printf("INFO: [server] stream acct=%s model=%s: finish_reason=stop with zero tool_calls despite %d declared tool(s) (tok=%d think=%d hasTok=%v hasThink=%v 本轮无工具调用，正常收尾)",
-					logfmt.Label(acct.UID, acct.Nickname), bareModel, len(declaredTools), ct, th, hasCT, hasTh)
+					logfmt.Label(acct.UID, acct.NicknameValue()), bareModel, len(declaredTools), ct, th, hasCT, hasTh)
 			}
 			// 正文截断留痕：finish_reason=length 表示上游在输出额度处切断了这一轮。
 			// 此前 reqlog 不记 finish_reason、日志也没有任何 length 行，「回答写到一半
@@ -2574,7 +2574,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				ct, hasCT := stats.Tokens()
 				th, hasTh := stats.Thinking()
 				log.Printf("WARN: [server] stream acct=%s model=%s: finish_reason=length 正文截断（tok=%d think=%d hasTok=%v hasThink=%v 客户端限额=%v）——输出额度用尽，上游在此处切断",
-					logfmt.Label(acct.UID, acct.Nickname), bareModel, ct, th, hasCT, hasTh, bodyHasOutputLimit(body))
+					logfmt.Label(acct.UID, acct.NicknameValue()), bareModel, ct, th, hasCT, hasTh, bodyHasOutputLimit(body))
 			}
 			st.ttfb = stats.TTFB()
 			// usage 缺失时保留 chatStat.toks 的 -1 哨兵（观测缺失 → 显示 "-"），
@@ -2621,7 +2621,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 文案保留 err 原文（含 "context canceled"），错误汇总按「客户端中断/info」归类。
 			if cerr := r.Context().Err(); cerr != nil {
 				log.Printf("WARN: [server] sync acct=%s model=%s: 调用方断开（%v），上游输出已丢弃（CDN 回源超时常见于 EdgeOne 默认 15s）",
-					logfmt.Label(acct.UID, acct.Nickname), bareModel, cerr)
+					logfmt.Label(acct.UID, acct.NicknameValue()), bareModel, cerr)
 				st.status = 499
 				st.outcome = reqlog.OutcomeInterrupted
 				return
@@ -2629,7 +2629,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 上游流解析失败：客户端还没看到任何输出，回 502 并告知原因。
 			// 与流式空流那条 WARN 对称——此前这条只写响应不落日志，运维侧只能看到
 			// 一行 sync 502，无从判断是上游空体还是别的（同一失败在流式路径有 WARN）。
-			log.Printf("WARN: [server] sync acct=%s model=%s: upstream parse failed: %v", logfmt.Label(acct.UID, acct.Nickname), bareModel, err)
+			log.Printf("WARN: [server] sync acct=%s model=%s: upstream parse failed: %v", logfmt.Label(acct.UID, acct.NicknameValue()), bareModel, err)
 			writeOpenAIError(w, http.StatusBadGateway, "upstream_parse", err.Error())
 			st.status = http.StatusBadGateway
 			st.outcome = reqlog.OutcomeHTTPError
@@ -2653,18 +2653,18 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 						}
 						resp = resp2
 						log.Printf("INFO: [starved] non-stream acct=%s model=%s: 预算被思考吃光（正文 0B）→ 同额度关思考重发成功",
-							logfmt.Label(acct.UID, acct.Nickname), bareModel)
+							logfmt.Label(acct.UID, acct.NicknameValue()), bareModel)
 					} else {
 						rc2.Close()
 						log.Printf("WARN: [starved] non-stream acct=%s model=%s: 重发聚合失败: %v",
-							logfmt.Label(acct.UID, acct.Nickname), bareModel, e3)
+							logfmt.Label(acct.UID, acct.NicknameValue()), bareModel, e3)
 					}
 				} else {
 					if rc2 != nil {
 						rc2.Close()
 					}
 					log.Printf("WARN: [starved] non-stream acct=%s model=%s: 关思考重发失败（status=%d err=%v）→ 保留原截断响应",
-						logfmt.Label(acct.UID, acct.Nickname), bareModel, st2, e2)
+						logfmt.Label(acct.UID, acct.NicknameValue()), bareModel, st2, e2)
 				}
 			}
 		}
@@ -2685,16 +2685,16 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 							}
 							resp = resp2
 							log.Printf("INFO: [browser-complete] non-stream acct=%s model=%s: 检测到独立浏览器完成控制标记 → 续写一次真正任务",
-								logfmt.Label(acct.UID, acct.Nickname), bareModel)
+								logfmt.Label(acct.UID, acct.NicknameValue()), bareModel)
 						} else {
 							rc2.Close()
 							log.Printf("WARN: [browser-complete] non-stream acct=%s model=%s: 续写聚合失败: %v",
-								logfmt.Label(acct.UID, acct.Nickname), bareModel, e3)
+								logfmt.Label(acct.UID, acct.NicknameValue()), bareModel, e3)
 						}
 					} else if rc2 != nil {
 						rc2.Close()
 						log.Printf("WARN: [browser-complete] non-stream acct=%s model=%s: 续写请求失败（status=%d err=%v）→ 保留原始响应",
-							logfmt.Label(acct.UID, acct.Nickname), bareModel, st2, e2)
+							logfmt.Label(acct.UID, acct.NicknameValue()), bareModel, st2, e2)
 					}
 				}
 			}

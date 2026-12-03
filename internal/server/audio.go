@@ -151,7 +151,7 @@ func (h *Handler) speech(w http.ResponseWriter, r *http.Request) {
 		if err == nil {
 			if len(pcm) == 0 {
 				st.status, st.outcome = http.StatusBadGateway, reqlog.OutcomeHTTPError
-				log.Printf("speech %s: 上游返回空音频", logfmt.Label(a.UID, a.Nickname))
+				log.Printf("speech %s: 上游返回空音频", logfmt.Label(a.UID, a.NicknameValue()))
 				writeOpenAIError(w, http.StatusBadGateway, "upstream_error", "upstream returned no audio")
 				return
 			}
@@ -185,7 +185,7 @@ func (h *Handler) speech(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		log.Printf("speech %s realm=%s attempt=%d: %v", logfmt.Label(a.UID, a.Nickname), realm, attempt+1, err)
+		log.Printf("speech %s realm=%s attempt=%d: %v", logfmt.Label(a.UID, a.NicknameValue()), realm, attempt+1, err)
 	}
 	st.status, st.outcome = writeAudioFailure(w, "speech", realm, tried, lastErr), reqlog.OutcomeHTTPError
 }
@@ -296,7 +296,7 @@ func (h *Handler) transcriptions(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		log.Printf("transcriptions %s realm=%s attempt=%d: %v", logfmt.Label(a.UID, a.Nickname), realm, attempt+1, err)
+		log.Printf("transcriptions %s realm=%s attempt=%d: %v", logfmt.Label(a.UID, a.NicknameValue()), realm, attempt+1, err)
 	}
 	st.status, st.outcome = writeAudioFailure(w, "transcriptions", realm, tried, lastErr), reqlog.OutcomeHTTPError
 }

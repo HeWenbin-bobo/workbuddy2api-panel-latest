@@ -521,7 +521,7 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 			}
-			log.Printf("videos %s model=%s attempt=%d: %v", logfmt.Label(a.UID, a.Nickname), bare, attempt+1, err)
+			log.Printf("videos %s model=%s attempt=%d: %v", logfmt.Label(a.UID, a.NicknameValue()), bare, attempt+1, err)
 			continue
 		}
 
@@ -529,7 +529,7 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
 		if taskID == "" {
 			// 上游 200 但没给任务 id：这不是「成功」，别让客户端拿着空 id 去轮询。
 			lastErr = fmt.Errorf("上游提交回执缺少任务 id：%s", clipText(string(data), 200))
-			log.Printf("videos %s model=%s: %v", logfmt.Label(a.UID, a.Nickname), bare, lastErr)
+			log.Printf("videos %s model=%s: %v", logfmt.Label(a.UID, a.NicknameValue()), bare, lastErr)
 			continue
 		}
 		st.status, st.outcome = http.StatusOK, "success"
@@ -540,7 +540,7 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
 		}
 		h.videoLedger.noteState(taskID, seed)
 		log.Printf("videos %s model=%s: 任务已提交 task=%s status=%s 用时=%s",
-			logfmt.Label(a.UID, a.Nickname), bare, taskID, taskStatus, time.Since(start).Round(time.Millisecond))
+			logfmt.Label(a.UID, a.NicknameValue()), bare, taskID, taskStatus, time.Since(start).Round(time.Millisecond))
 
 		if !waitSet || syncWait <= 0 {
 			// 缺省路径：任务号先给出去，客户端自己 GET /v1/videos/{id} 轮询（见 videoWait 的说明）。

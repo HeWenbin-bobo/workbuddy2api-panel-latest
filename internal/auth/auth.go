@@ -104,6 +104,34 @@ func (a *Auth) RefreshTokenValue() string {
 	return a.RefreshToken
 }
 
+// NicknameValue 加锁读取 Nickname。
+//
+// 为什么需要（2026-12-03 数据竞争实测）：SetNickname（pool/cooldown.go，运维点
+// 「刷新余额」触发）与 AdoptNewer（热重载接管更新文件）都在 a.mu 下写 Nickname，
+// 而 pool.Status()/日志在**只持 p.mu** 时直读字段——两层锁没对齐，string 的
+// (ptr,len) 可能撕裂。所有跨 goroutine 读一律走本访问器。
+func (a *Auth) NicknameValue() string {
+	if a == nil {
+		return ""
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.Nickname
+}
+
+// ExpiresAtValue 加锁读取 access token 到期时刻（Unix 秒，<=0 = 未知）。
+//
+// 同 NicknameValue：RefreshToken 的 applyRefresh 在 a.mu 下改写 ExpiresAt，
+// pool 的 status/accessExpiry 若直读字段就是数据竞争。
+func (a *Auth) ExpiresAtValue() int64 {
+	if a == nil {
+		return 0
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.ExpiresAt
+}
+
 // globalEnabled 全局开关：global realm 是否路由（D5 双保险）。
 // 默认开启（与 config global.enabled 缺省 true 一致）：Realm() 正常按显式 realm/
 // domain 判定 global/cn。显式 SetGlobalEnabled(false)（config "enabled": false）关闭
@@ -218,9 +246,20 @@ func (a *Auth) IsGlobal() bool { return a.Realm() == "global" }
 // 不受影响的能力：选号派发、保活（token 刷新）、额度查询（企业额度改走
 // /v2/billing/meter/get-enterprise-user-usage，见 upstream.enterpriseResource）。
 //
-// 直读字段（EnterpriseID 自 Parse 后不再改写，与 upstream 读取方式一致），
-// 无需加锁——Realm() 加锁是因为 realm/Domain 会被 RefreshToken 在锁内改写。
-func (a *Auth) IsEnterprise() bool { return strings.TrimSpace(a.EnterpriseID) != "" }
+// IsEnterprise 报告账号是否企业版（EnterpriseID 非空）。
+//
+// 注意：EnterpriseID **会被** AdoptNewer 在 a.mu 下改写（热重载接管更新文件时），
+// 此前注释声称「自 Parse 后不再改写」是错的（2026-12-03 数据竞争审查发现）。
+// 跨 goroutine 调用本身是安全的（这里走加锁读取），但不要在 pool 的 p.mu 锁内
+// 直读 a.EnterpriseID 字段。
+func (a *Auth) IsEnterprise() bool {
+	if a == nil {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return strings.TrimSpace(a.EnterpriseID) != ""
+}
 
 // apiTokenPrefixes 静态 API Key 的前缀集合：ck_（CodeBuddy 控制台签发）与
 // pt_（官方 CLI @tencent-ai/codebuddy-code 另有该前缀）。

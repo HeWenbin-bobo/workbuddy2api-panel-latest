@@ -306,7 +306,7 @@ func (h *Handler) search(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		log.Printf("search %s realm=%s attempt=%d: %v", logfmt.Label(a.UID, a.Nickname), realm, attempt+1, err)
+		log.Printf("search %s realm=%s attempt=%d: %v", logfmt.Label(a.UID, a.NicknameValue()), realm, attempt+1, err)
 	}
 
 	status, code := http.StatusBadGateway, "upstream_error"

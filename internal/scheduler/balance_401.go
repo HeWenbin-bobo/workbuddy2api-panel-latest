@@ -32,7 +32,7 @@ func (s *Scheduler) noteBalanceAuthFailure(a *auth.Auth, uid string, probeErr er
 	if a.RefreshTokenValue() == "" {
 		return
 	}
-	label := logfmt.Label(uid, a.Nickname)
+	label := logfmt.Label(uid, a.NicknameValue())
 	// 退避只记「refresh 成功」：真死号每轮 refresh 都回 12153 且不轮换 RT，必须每轮都
 	// 试，连续计数才能按预期在阈值内判死；把失败也记进退避会让死号永远停在 1/阈。
 	if !s.allowAuthHeal(uid) {

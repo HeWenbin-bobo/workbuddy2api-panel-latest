@@ -140,7 +140,7 @@ func (h *Handler) fetchInRealm(w http.ResponseWriter, r *http.Request, target, r
 			out, perr := normalizeFetchResponse(data, target)
 			if perr != nil {
 				// 上游 200 但形状不对：改写成 502，别把半成品当成功透传。
-				log.Printf("fetch %s realm=%s: 上游响应不可用: %v", logfmt.Label(a.UID, a.Nickname), realm, perr)
+				log.Printf("fetch %s realm=%s: 上游响应不可用: %v", logfmt.Label(a.UID, a.NicknameValue()), realm, perr)
 				writeOpenAIError(w, http.StatusBadGateway, "upstream_error", perr.Error())
 				return nil, true
 			}
@@ -171,7 +171,7 @@ func (h *Handler) fetchInRealm(w http.ResponseWriter, r *http.Request, target, r
 				return nil, true
 			}
 		}
-		log.Printf("fetch %s realm=%s attempt=%d: %v", logfmt.Label(a.UID, a.Nickname), realm, attempt+1, ferr)
+		log.Printf("fetch %s realm=%s attempt=%d: %v", logfmt.Label(a.UID, a.NicknameValue()), realm, attempt+1, ferr)
 	}
 	if lastErr == nil {
 		// 一个号都没选到（本域无账号，或 ServableForRealm 与 pick 之间账号恰好

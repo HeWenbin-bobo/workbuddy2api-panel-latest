@@ -480,10 +480,10 @@ func (r *continueReader) tryNarrationRetry() bool {
 		// 本段 usage 快照归零：下一段的思考/正文构成单独计量。
 		r.segCompletion, r.segThink = 0, 0
 		log.Printf("[narration] acct=%s model=%s seg=%d 正文停在预告句（%dB）→ 续写剩余内容  尾部=%q",
-			logfmt.Label(r.acct.UID, r.acct.Nickname), bareModelOf(r.body), r.seg, r.text.Len(),
+			logfmt.Label(r.acct.UID, r.acct.NicknameValue()), bareModelOf(r.body), r.seg, r.text.Len(),
 			trimForLog(tailOf(r.text.String(), 60), 60))
 	}, func(status int, terr error) {
 		log.Printf("WARN: [narration] acct=%s seg=%d 续写请求失败（status=%d err=%v）→ 按原样收尾",
-			logfmt.Label(r.acct.UID, r.acct.Nickname), r.seg+1, status, terr)
+			logfmt.Label(r.acct.UID, r.acct.NicknameValue()), r.seg+1, status, terr)
 	})
 }

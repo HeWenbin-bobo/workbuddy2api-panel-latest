@@ -48,7 +48,7 @@ func (r *continueReader) logRescueSkip() {
 	// limit_set/budget_raised 回答「输出预算是不是显式设的」：前者是客户端自己带的额度，
 	// 后者是网关把额度抬到了档位下限（生效上限不是客户端写的数）。
 	log.Printf("[rescue] acct=%s model=%s finish=%q text=%dB prompt=%s limit_set=%v budget_raised=%v why=%s",
-		logfmt.Label(r.acct.UID, r.acct.Nickname), bareModelOf(r.body), r.finish, r.text.Len(),
+		logfmt.Label(r.acct.UID, r.acct.NicknameValue()), bareModelOf(r.body), r.finish, r.text.Len(),
 		prompt, r.limitSet, r.budgetWasRaised(), strings.Join(r.rescueWhy, " "))
 }
 

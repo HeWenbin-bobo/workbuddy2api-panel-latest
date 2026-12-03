@@ -189,7 +189,7 @@ func (h *Handler) embeddings(w http.ResponseWriter, r *http.Request) {
 			out, nerr := normalizeEmbeddingsResponse(data, len(inputs))
 			if nerr != nil {
 				// 形状不对是上游的问题，但换号大概率一样：直接 502，不烧池。
-				log.Printf("embeddings %s: 响应形状异常: %v", logfmt.Label(a.UID, a.Nickname), nerr)
+				log.Printf("embeddings %s: 响应形状异常: %v", logfmt.Label(a.UID, a.NicknameValue()), nerr)
 				writeOpenAIError(w, http.StatusBadGateway, "upstream_error", nerr.Error())
 				return
 			}
@@ -239,7 +239,7 @@ func (h *Handler) embeddings(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		log.Printf("embeddings %s realm=%s attempt=%d: %v", logfmt.Label(a.UID, a.Nickname), realm, attempt+1, err)
+		log.Printf("embeddings %s realm=%s attempt=%d: %v", logfmt.Label(a.UID, a.NicknameValue()), realm, attempt+1, err)
 	}
 
 	status, code := http.StatusBadGateway, "upstream_error"

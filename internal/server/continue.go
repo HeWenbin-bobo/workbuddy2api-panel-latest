@@ -376,7 +376,7 @@ func (r *continueReader) frame(payload string) {
 	// 一次盲重试去撞同一个已被拦的账号。按显式失败处理：如实透传 + 终止续写。
 	if code, msg, ok := upstream.StreamErrorFrame(obj); ok {
 		log.Printf("WARN: [continue] acct=%s 流内失败帧 code=%d msg=%q → 按显式失败终止（不续写）",
-			logfmt.Label(r.acct.UID, r.acct.Nickname), code, msg)
+			logfmt.Label(r.acct.UID, r.acct.NicknameValue()), code, msg)
 		r.errSeen = true
 		r.emit(payload)
 		return
@@ -742,19 +742,19 @@ func (r *continueReader) decideNext(sawDone bool, from int) {
 				r.segCompletion, r.segThink = 0, 0
 			}, func(status int, terr error) {
 				log.Printf("WARN: [continue] acct=%s seg=%d 续写失败（status=%d err=%v）→ 降级为截断终态",
-					logfmt.Label(r.acct.UID, r.acct.Nickname), r.seg+1, status, terr)
+					logfmt.Label(r.acct.UID, r.acct.NicknameValue()), r.seg+1, status, terr)
 			}) {
 				return
 			}
 		} else {
 			log.Printf("WARN: [continue] acct=%s 续写请求体构造失败: %v",
-				logfmt.Label(r.acct.UID, r.acct.Nickname), err)
+				logfmt.Label(r.acct.UID, r.acct.NicknameValue()), err)
 		}
 	} else if r.continueCapped {
 		// 撞的是网关自己的累计输出上限，不是上游故障——写清楚，免得排障时
 		// 把它当成「又在半句处断了」。
 		log.Printf("INFO: [continue] acct=%s 累计输出 %d token 已达上限 %d → 停止续写，按截断收尾",
-			logfmt.Label(r.acct.UID, r.acct.Nickname), int(r.totalOutput()), int(r.outputCap()))
+			logfmt.Label(r.acct.UID, r.acct.NicknameValue()), int(r.totalOutput()), int(r.outputCap()))
 	}
 	r.logRescueSkip()
 	r.finishStream(sawDone)
@@ -778,10 +778,10 @@ func (r *continueReader) finishStream(sawDone bool) {
 		// 连接已经没人读了，补帧没意义。真正的上游断流才降级为截断终态。
 		if r.clientGone() {
 			log.Printf("INFO: [continue] acct=%s 客户端先断开，段随之结束（非上游故障，不补截断终态）",
-				logfmt.Label(r.acct.UID, r.acct.Nickname))
+				logfmt.Label(r.acct.UID, r.acct.NicknameValue()))
 		} else {
 			log.Printf("WARN: [continue] acct=%s 段无 finish 结束（疑似上游断流，按截断终态降级）",
-				logfmt.Label(r.acct.UID, r.acct.Nickname))
+				logfmt.Label(r.acct.UID, r.acct.NicknameValue()))
 			// 有真实输出才补终态：零输出段不能补——否则 StreamHint 的 validEvents 从 0
 			// 变 1，空流本该收敛的 502 观测会被伪装成「有内容的 200」。
 			if r.text.Len() > 0 || r.reason.Len() > 0 || r.toolSeen {
@@ -810,7 +810,7 @@ func (r *continueReader) finishStream(sawDone bool) {
 	// 线上实测命中率能到请求量的三成，必须能算清楚收益再决定判据要不要收。
 	if r.narrationTries > 0 {
 		log.Printf("[narration] acct=%s model=%s 结果：共 %d 段，工具调用=%v，正文合计=%dB",
-			logfmt.Label(r.acct.UID, r.acct.Nickname), bareModelOf(r.body), r.seg+1, r.toolSeen, r.text.Len())
+			logfmt.Label(r.acct.UID, r.acct.NicknameValue()), bareModelOf(r.body), r.seg+1, r.toolSeen, r.text.Len())
 	}
 	r.done = true
 }

@@ -250,11 +250,11 @@ func (r *continueReader) tryToolOnlyRescue() bool {
 		r.toolCallBuf, r.toolCallNames, r.toolCallArgs = nil, nil, nil
 		r.segCompletion, r.segThink = 0, 0
 		log.Printf("[toolonly] acct=%s model=%s seg=%d 正文只有 %dB 就收尾（末条是工具结果）→ 试续一次，只采纳工具调用",
-			logfmt.Label(r.acct.UID, r.acct.Nickname), bareModelOf(r.body), r.seg, r.text.Len())
+			logfmt.Label(r.acct.UID, r.acct.NicknameValue()), bareModelOf(r.body), r.seg, r.text.Len())
 	}, func(status int, terr error) {
 		r.origFinish, r.origTail = "", nil
 		log.Printf("WARN: [toolonly] acct=%s seg=%d 续写请求失败（status=%d err=%v）→ 按原样收尾",
-			logfmt.Label(r.acct.UID, r.acct.Nickname), r.seg+1, status, terr)
+			logfmt.Label(r.acct.UID, r.acct.NicknameValue()), r.seg+1, status, terr)
 	})
 }
 
@@ -353,7 +353,7 @@ func (r *continueReader) settleToolOnly(sawDone bool) bool {
 		r.finish, r.tail = r.origFinish, r.origTail
 		r.origFinish, r.origTail = "", nil
 		log.Printf("[toolonly] acct=%s model=%s seg=%d %s → 丢弃，按原样收尾",
-			logfmt.Label(r.acct.UID, r.acct.Nickname), bareModelOf(r.body), r.seg, reason)
+			logfmt.Label(r.acct.UID, r.acct.NicknameValue()), bareModelOf(r.body), r.seg, reason)
 		return true
 	}
 	// 采纳：缓存的工具调用帧（含本段终态帧）按原顺序补发，之后照常收尾。
@@ -364,7 +364,7 @@ func (r *continueReader) settleToolOnly(sawDone bool) bool {
 	r.tail = nil // 终态帧已随 buf 发出
 	r.origFinish, r.origTail = "", nil
 	log.Printf("[toolonly] acct=%s model=%s seg=%d 续写段拿到工具调用 → 采纳",
-		logfmt.Label(r.acct.UID, r.acct.Nickname), bareModelOf(r.body), r.seg)
+		logfmt.Label(r.acct.UID, r.acct.NicknameValue()), bareModelOf(r.body), r.seg)
 	return false
 }
 

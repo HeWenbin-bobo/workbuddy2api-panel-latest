@@ -44,7 +44,7 @@ func (p *Pool) NoteFailures(uid string) {
 	e.degradeUntil = time.Now().Add(p.degradeDurationLocked())
 	p.dirty.Store(true)
 	log.Printf("WARN: [pool] 连败降权触发 acct=%s until=%s（连续失败达阈，临时出池）",
-		logfmt.Label(e.a.UID, e.a.Nickname), e.degradeUntil.Format(time.RFC3339))
+		logfmt.Label(e.a.UID, e.a.NicknameValue()), e.degradeUntil.Format(time.RFC3339))
 }
 
 // degradeDurationLocked 返回降权时长（当前实现为固定 degradeCooldown，钳到

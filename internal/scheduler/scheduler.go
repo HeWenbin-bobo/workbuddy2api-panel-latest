@@ -777,7 +777,7 @@ func (s *Scheduler) runActivity(ctx context.Context, spread bool) {
 		// （issue #51）；ReportChatActivity 把它写进 conversationId / parentConversationId。
 		cid := session.NewConversationID()
 		if err := s.cfg.Upstream.ReportChatActivity(a, cid, ""); err != nil {
-			log.Printf("WARN: activity %s: %v", logfmt.Label(a.UID, a.Nickname), err)
+			log.Printf("WARN: activity %s: %v", logfmt.Label(a.UID, a.NicknameValue()), err)
 		} else {
 			s.checkActivityStreak(a) // 上报成功 → 回读 streak 自检
 		}
@@ -802,14 +802,14 @@ func (s *Scheduler) runActivity(ctx context.Context, spread bool) {
 func (s *Scheduler) checkActivityStreak(a *auth.Auth) bool {
 	days, err := s.cfg.Upstream.GrowthStreak(a)
 	if err != nil {
-		log.Printf("WARN: activity %s: streak check failed (report OK): %v", logfmt.Label(a.UID, a.Nickname), err)
+		log.Printf("WARN: activity %s: streak check failed (report OK): %v", logfmt.Label(a.UID, a.NicknameValue()), err)
 		return true
 	}
 	if days == 0 {
-		log.Printf("WARN: activity %s: report OK but streak.days=0 (silent drop?)", logfmt.Label(a.UID, a.Nickname))
+		log.Printf("WARN: activity %s: report OK but streak.days=0 (silent drop?)", logfmt.Label(a.UID, a.NicknameValue()))
 		return true
 	}
-	log.Printf("activity %s: streak days=%d", logfmt.Label(a.UID, a.Nickname), days)
+	log.Printf("activity %s: streak days=%d", logfmt.Label(a.UID, a.NicknameValue()), days)
 	return false
 }
 
@@ -931,7 +931,7 @@ func (s *Scheduler) RunBalanceRefreshNow() {
 			}
 			remain, total, expiring, earliestAt, earliestRemaining, buckets, err := s.cfg.Upstream.UserResourceSnapshot(a, expiringSoon)
 			if err != nil {
-				log.Printf("WARN: balance %s: %v", logfmt.Label(uid, a.Nickname), err)
+				log.Printf("WARN: balance %s: %v", logfmt.Label(uid, a.NicknameValue()), err)
 				s.noteBalanceAuthFailure(a, uid, err)
 				return
 			}

@@ -152,10 +152,10 @@ func (r *continueReader) tryBrowserCompleteRescue() bool {
 		r.segCompletion, r.segThink = 0, 0
 		r.browserIncomplete = false
 		log.Printf("[browser-complete] acct=%s model=%s seg=%d 检测到独立浏览器完成控制标记 → 请求模型继续真正任务",
-			logfmt.Label(r.acct.UID, r.acct.Nickname), bareModelOf(r.body), r.seg)
+			logfmt.Label(r.acct.UID, r.acct.NicknameValue()), bareModelOf(r.body), r.seg)
 	}, func(status int, terr error) {
 		log.Printf("WARN: [browser-complete] acct=%s seg=%d 续写请求失败（status=%d err=%v）→ 保留上游原始响应",
-			logfmt.Label(r.acct.UID, r.acct.Nickname), r.seg+1, status, terr)
+			logfmt.Label(r.acct.UID, r.acct.NicknameValue()), r.seg+1, status, terr)
 	})
 }
 

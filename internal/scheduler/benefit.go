@@ -21,7 +21,7 @@ import (
 // （上游 200 + 无 credit 字段），于是每个已领号每天打一行假的「🎊 新手礼包 +0c」。
 // 待领才领：无活动/已领/无额度静默，查询与领取失败 WARN（含截止，礼包也带有效期）。
 func (s *Scheduler) claimGiftQuiet(a *auth.Auth) int64 {
-	label := logfmt.Label(a.UID, a.Nickname)
+	label := logfmt.Label(a.UID, a.NicknameValue())
 	src, err := s.cfg.Upstream.GetGiftStatus(a)
 	if err != nil {
 		// 已知没有个人礼包体系的账号（企业 / 已禁用）查询失败属预期，静默——否则每天固定

@@ -36,7 +36,7 @@ var checkinRetryMinGap = 2 * time.Second
 // 抽出来是为了让「排程主循环」与「延后补签」共用同一份判据——两处各写一遍必然漂移，
 // 而漂移的表现就是补签把幂等拒绝当成失败、或者把真失败当成已签。
 func (s *Scheduler) checkinOne(a *auth.Auth, uid string) (bool, error) {
-	label := logfmt.Label(uid, a.Nickname)
+	label := logfmt.Label(uid, a.NicknameValue())
 	// 先查活动状态（只读）：本机 checkin_done 只记录我们自己发起的签到，用户从手机 /
 	// 官方客户端签过就看不到；上游 today_checked_in 才是权威事实。已签则直接记账跳过
 	// （省掉 21:00 那一轮注定被幂等拒绝的写调用），顺带把连登与活动截止落进日志；
@@ -145,13 +145,13 @@ func (s *Scheduler) checkinRetryLoop(ctx context.Context, pending []string, dela
 			switch {
 			case done:
 				log.Printf("[checkin] 补签成功 %s（第 %d 轮 / 共 %d 轮）",
-					logfmt.Label(uid, a.Nickname), round+1, len(delays))
+					logfmt.Label(uid, a.NicknameValue()), round+1, len(delays))
 			case err != nil && upstream.IsTransientBilling(err):
 				still = append(still, uid)
 			default:
 				// 非瞬时错误（业务拒绝等）：重试不会有不同结果，本轮就放弃它。
 				log.Printf("[checkin] %s 补签遇到不可重试的错误，放弃补签（%v）",
-					logfmt.Label(uid, a.Nickname), err)
+					logfmt.Label(uid, a.NicknameValue()), err)
 			}
 		}
 		pending = still

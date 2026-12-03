@@ -207,5 +207,5 @@ func probeNotMine(err error) bool {
 
 // probeAdoptLog 收养成功时的统一日志（不含任何凭证）。
 func probeAdoptLog(label, id string, a *auth.Auth) {
-	log.Printf("%s task=%q: 台账里没有，探测命中账号 %s（已收养）", label, id, logfmt.Label(a.UID, a.Nickname))
+	log.Printf("%s task=%q: 台账里没有，探测命中账号 %s（已收养）", label, id, logfmt.Label(a.UID, a.NicknameValue()))
 }

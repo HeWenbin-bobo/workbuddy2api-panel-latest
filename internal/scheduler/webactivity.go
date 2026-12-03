@@ -79,11 +79,11 @@ func (s *Scheduler) runWebActivityLeg(ctx context.Context, a *auth.Auth) {
 		return
 	}
 	if s.webActivityDoneToday(a.UID) {
-		log.Printf("web activity %s: 今天已跑完网页会话，跳过", logfmt.Label(a.UID, a.Nickname))
+		log.Printf("web activity %s: 今天已跑完网页会话，跳过", logfmt.Label(a.UID, a.NicknameValue()))
 		return
 	}
 
-	label := logfmt.Label(a.UID, a.Nickname)
+	label := logfmt.Label(a.UID, a.NicknameValue())
 	up := s.cfg.Upstream
 	lctx, cancel := context.WithTimeout(ctx, webActivityBudget)
 	defer cancel()

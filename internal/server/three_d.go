@@ -318,7 +318,7 @@ func (h *Handler) threeDGenerations(w http.ResponseWriter, r *http.Request) {
 			state.Status = "SUBMITTED"
 		}
 		h.threeDLedger.put(state.JobID, a.UID, "cn", model, state)
-		log.Printf("3d %s: 任务已提交 job=%s", logfmt.Label(a.UID, a.Nickname), state.JobID)
+		log.Printf("3d %s: 任务已提交 job=%s", logfmt.Label(a.UID, a.NicknameValue()), state.JobID)
 		if !wait {
 			writeJSON(w, http.StatusOK, h.threeDPayload(state.JobID, state, model))
 			h.recordThreeDUsage(st, a.UID, state, start)

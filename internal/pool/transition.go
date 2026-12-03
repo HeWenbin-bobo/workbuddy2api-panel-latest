@@ -64,7 +64,7 @@ func (p *Pool) disableLocked(e *entry, reason string) {
 	p.dirty.Store(true)
 	// 禁用是需人工 revive 的终态，journal 里必须留痕：否则「号没了」只能靠轮询
 	// 面板发现，事后排障连时刻与原因都查不到。
-	log.Printf("WARN: [pool] 账号被禁用 acct=%s reason=%s（revive 前不再参与选号）", logfmt.Label(e.a.UID, e.a.Nickname), reason)
+	log.Printf("WARN: [pool] 账号被禁用 acct=%s reason=%s（revive 前不再参与选号）", logfmt.Label(e.a.UID, e.a.NicknameValue()), reason)
 }
 
 // pauseLocked 暂停选号迁移：置 paused 使账号退出选号候选（healthy 判否），

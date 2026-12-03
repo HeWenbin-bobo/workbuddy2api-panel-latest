@@ -188,9 +188,9 @@ func (r *continueReader) tryStarvedRetry() bool {
 		// 收不回来；救援段关思考，把本地累积清掉，免得续写前缀里混进两轮思考。
 		r.reason.Reset()
 		log.Printf("[starved] acct=%s model=%s seg=%d %s（正文 0B）→ 同额度关思考重发",
-			logfmt.Label(r.acct.UID, r.acct.Nickname), bareModelOf(r.body), r.seg, cause)
+			logfmt.Label(r.acct.UID, r.acct.NicknameValue()), bareModelOf(r.body), r.seg, cause)
 	}, func(status int, err error) {
 		log.Printf("WARN: [starved] acct=%s seg=%d 关思考重发失败（status=%d err=%v）→ 接着判下一条（续写或按截断收尾）",
-			logfmt.Label(r.acct.UID, r.acct.Nickname), r.seg+1, status, err)
+			logfmt.Label(r.acct.UID, r.acct.NicknameValue()), r.seg+1, status, err)
 	})
 }

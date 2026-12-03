@@ -170,7 +170,7 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
 					return
 				}
 			}
-			log.Printf("images %s model=%s attempt=%d: %v", logfmt.Label(a.UID, a.Nickname), bare, attempt+1, err)
+			log.Printf("images %s model=%s attempt=%d: %v", logfmt.Label(a.UID, a.NicknameValue()), bare, attempt+1, err)
 			continue
 		}
 		lastErr = nil
@@ -286,7 +286,7 @@ func (h *Handler) imageGenerate(ctx context.Context, req map[string]any) ([]byte
 					return nil, ierr
 				}
 			}
-			log.Printf("images %s model=%s attempt=%d: %v", logfmt.Label(a.UID, a.Nickname), bare, attempt+1, ierr)
+			log.Printf("images %s model=%s attempt=%d: %v", logfmt.Label(a.UID, a.NicknameValue()), bare, attempt+1, ierr)
 			continue
 		}
 		recordImageUsage(h, st, realm, a.UID, bare, modelRate, data, req, st.start)

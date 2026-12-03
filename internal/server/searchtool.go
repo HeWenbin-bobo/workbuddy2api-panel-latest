@@ -360,7 +360,7 @@ func (h *Handler) searchText(ctx context.Context, realm, model, query string) (s
 			if errors.As(err, &ue) {
 				h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, model, ue)
 			}
-			log.Printf("WARN: [messages] web_search %s: %v", logfmt.Label(a.UID, a.Nickname), err)
+			log.Printf("WARN: [messages] web_search %s: %v", logfmt.Label(a.UID, a.NicknameValue()), err)
 			continue
 		}
 		var rs upstream.SearchResponse

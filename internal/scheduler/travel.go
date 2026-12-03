@@ -104,7 +104,7 @@ func (s *Scheduler) RunTravelNowFor(uid string) bool {
 func (s *Scheduler) travelOne(a *auth.Auth) {
 	buddy, err := s.cfg.Upstream.BuddyInfo(a)
 	if err != nil {
-		log.Printf("WARN: travel %s: buddy-info: %v", logfmt.Label(a.UID, a.Nickname), err)
+		log.Printf("WARN: travel %s: buddy-info: %v", logfmt.Label(a.UID, a.NicknameValue()), err)
 		return
 	}
 	if buddy == nil {
@@ -116,7 +116,7 @@ func (s *Scheduler) travelOne(a *auth.Auth) {
 	s.openBlindBox(a)
 	ts, err := s.cfg.Upstream.TravelStatus(a)
 	if err != nil {
-		log.Printf("WARN: travel %s: status: %v", logfmt.Label(a.UID, a.Nickname), err)
+		log.Printf("WARN: travel %s: status: %v", logfmt.Label(a.UID, a.NicknameValue()), err)
 		return
 	}
 	switch ts.State {
@@ -125,37 +125,37 @@ func (s *Scheduler) travelOne(a *auth.Auth) {
 	case travelStateIdle:
 		s.travelDepart(a, ts)
 	case travelStateTraveling:
-		log.Printf("travel %s: skip (traveling record=%d)", logfmt.Label(a.UID, a.Nickname), ts.RecordID)
+		log.Printf("travel %s: skip (traveling record=%d)", logfmt.Label(a.UID, a.NicknameValue()), ts.RecordID)
 	default:
-		log.Printf("travel %s: skip (unknown state %q)", logfmt.Label(a.UID, a.Nickname), ts.State)
+		log.Printf("travel %s: skip (unknown state %q)", logfmt.Label(a.UID, a.NicknameValue()), ts.State)
 	}
 }
 
 // travelDepart 空闲且未达当日上限时派出（每日 1 次，自然日 00:00 CST 重置）。
 func (s *Scheduler) travelDepart(a *auth.Auth, ts *upstream.TravelState) {
 	if ts.DailyLimitReached {
-		log.Printf("travel %s: skip (daily limit reached)", logfmt.Label(a.UID, a.Nickname))
+		log.Printf("travel %s: skip (daily limit reached)", logfmt.Label(a.UID, a.NicknameValue()))
 		return
 	}
 	if err := s.cfg.Upstream.TravelDepart(a, travelLocationID); err != nil {
-		log.Printf("WARN: travel %s: depart: %v", logfmt.Label(a.UID, a.Nickname), err)
+		log.Printf("WARN: travel %s: depart: %v", logfmt.Label(a.UID, a.NicknameValue()), err)
 		return
 	}
-	log.Printf("travel %s: depart ok location=%d", logfmt.Label(a.UID, a.Nickname), travelLocationID)
+	log.Printf("travel %s: depart ok location=%d", logfmt.Label(a.UID, a.NicknameValue()), travelLocationID)
 }
 
 // travelClaim 到站领奖（必须带 record_id）。
 func (s *Scheduler) travelClaim(a *auth.Auth, ts *upstream.TravelState) {
 	if ts.RecordID == 0 {
-		log.Printf("travel %s: claim skipped (arrived but no record_id)", logfmt.Label(a.UID, a.Nickname))
+		log.Printf("travel %s: claim skipped (arrived but no record_id)", logfmt.Label(a.UID, a.NicknameValue()))
 		return
 	}
 	reward, err := s.cfg.Upstream.TravelClaim(a, ts.RecordID)
 	if err != nil {
-		log.Printf("WARN: travel %s: claim record=%d: %v", logfmt.Label(a.UID, a.Nickname), ts.RecordID, err)
+		log.Printf("WARN: travel %s: claim record=%d: %v", logfmt.Label(a.UID, a.NicknameValue()), ts.RecordID, err)
 		return
 	}
-	log.Printf("travel %s: claim ok record=%d reward=%d", logfmt.Label(a.UID, a.Nickname), ts.RecordID, reward)
+	log.Printf("travel %s: claim ok record=%d reward=%d", logfmt.Label(a.UID, a.NicknameValue()), ts.RecordID, reward)
 }
 
 // travelAdopt 无猫时领养，链路：report → agreement → buddy/first。
@@ -173,23 +173,23 @@ func (s *Scheduler) travelAdopt(a *auth.Auth) {
 	// 会话 ID 用官方形态（v4 UUID）。旧值是 `wb2api-adopt-<毫秒>`——项目缩写 +
 	// 时间戳直接进上报体（issue #51）。
 	if err := s.cfg.Upstream.ReportChatActivity(a, session.NewConversationID(), ""); err != nil {
-		log.Printf("WARN: travel %s: adopt preflight report: %v", logfmt.Label(a.UID, a.Nickname), err)
+		log.Printf("WARN: travel %s: adopt preflight report: %v", logfmt.Label(a.UID, a.NicknameValue()), err)
 	} else {
 		time.Sleep(adoptReportGap) // 给上游事件处理留时间（对齐脚本实测的 1.05s 间隔口径）
 	}
 	if err := s.cfg.Upstream.BuddyAgreement(a); err != nil {
-		log.Printf("WARN: travel %s: agreement: %v", logfmt.Label(a.UID, a.Nickname), err)
+		log.Printf("WARN: travel %s: agreement: %v", logfmt.Label(a.UID, a.NicknameValue()), err)
 		return
 	}
 	err := s.cfg.Upstream.BuddyFirst(a)
 	switch {
 	case err == nil:
-		log.Printf("travel %s: adopt ok (+300 credits)", logfmt.Label(a.UID, a.Nickname))
+		log.Printf("travel %s: adopt ok (+300 credits)", logfmt.Label(a.UID, a.NicknameValue()))
 	case upstream.IsBuddyTaskIncomplete(err):
 		s.markAdoptTried(a.UID)
-		log.Printf("travel %s: adopt skipped (conversation threshold not reached, retry tomorrow)", logfmt.Label(a.UID, a.Nickname))
+		log.Printf("travel %s: adopt skipped (conversation threshold not reached, retry tomorrow)", logfmt.Label(a.UID, a.NicknameValue()))
 	default:
-		log.Printf("WARN: travel %s: adopt: %v", logfmt.Label(a.UID, a.Nickname), err)
+		log.Printf("WARN: travel %s: adopt: %v", logfmt.Label(a.UID, a.NicknameValue()), err)
 	}
 }
 
@@ -205,7 +205,7 @@ const blindBoxMaxOpens = 5
 func (s *Scheduler) openBlindBox(a *auth.Auth) {
 	q, err := s.cfg.Upstream.BuddyQuota(a)
 	if err != nil {
-		log.Printf("WARN: blindbox %s: quota: %v", logfmt.Label(a.UID, a.Nickname), err)
+		log.Printf("WARN: blindbox %s: quota: %v", logfmt.Label(a.UID, a.NicknameValue()), err)
 		return
 	}
 	if q == nil || q.Affordable <= 0 {
@@ -213,7 +213,7 @@ func (s *Scheduler) openBlindBox(a *auth.Auth) {
 		if q != nil {
 			balance = q.Balance
 		}
-		log.Printf("blindbox %s: skip (energy %d < 10)", logfmt.Label(a.UID, a.Nickname), balance)
+		log.Printf("blindbox %s: skip (energy %d < 10)", logfmt.Label(a.UID, a.NicknameValue()), balance)
 		return
 	}
 	n := q.Affordable
@@ -224,7 +224,7 @@ func (s *Scheduler) openBlindBox(a *auth.Auth) {
 	for i := 0; i < n; i++ {
 		item, err := s.cfg.Upstream.BuddyOpen(a)
 		if err != nil {
-			log.Printf("WARN: blindbox %s: open %d/%d: %v", logfmt.Label(a.UID, a.Nickname), i+1, n, err)
+			log.Printf("WARN: blindbox %s: open %d/%d: %v", logfmt.Label(a.UID, a.NicknameValue()), i+1, n, err)
 			break
 		}
 		got = append(got, item.String())
@@ -232,7 +232,7 @@ func (s *Scheduler) openBlindBox(a *auth.Auth) {
 	if len(got) == 0 {
 		return
 	}
-	log.Printf("blindbox %s: open %d/%d (%s)", logfmt.Label(a.UID, a.Nickname), len(got), n, strings.Join(got, "、"))
+	log.Printf("blindbox %s: open %d/%d (%s)", logfmt.Label(a.UID, a.NicknameValue()), len(got), n, strings.Join(got, "、"))
 }
 
 // adoptTriedToday 该账号当日是否已判定领养门槛未达。

@@ -74,10 +74,16 @@ func (p *Pool) MarkRenewDead(uid string) {
 
 // accessExpiry access token 到期时刻（零值 = 未知）。
 func accessExpiry(e *entry) time.Time {
-	if e.a == nil || e.a.ExpiresAt <= 0 {
+	if e.a == nil {
 		return time.Time{}
 	}
-	return time.Unix(e.a.ExpiresAt, 0)
+	// 必须走加锁访问器：applyRefresh 在 a.mu 下改写 ExpiresAt，而本函数在
+	// p.mu（而非 a.mu）下被调用——直读字段是数据竞争（2026-12-03 实测）。
+	at := e.a.ExpiresAtValue()
+	if at <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(at, 0)
 }
 
 // NoteSessionAlive 清零 session dead 计数（refresh 验证成功 → session 仍有效）。
@@ -565,7 +571,7 @@ func (p *Pool) PickByUIDForModel(uid, model string) *auth.Auth {
 	// （无需额外节流）；粘性续期中每个新请求一条，恰好是「余额仍在线下」的持续提醒。
 	if p.floorBlockedForRealmModel(e, model, e.a.Realm(), now) {
 		log.Printf("WARN: [pool] credit floor: sticky acct=%s model=%s credits=%d < floor=%d, unbind (paid model held out)",
-			logfmt.Label(e.a.UID, e.a.Nickname), model, e.credits, p.creditFloor)
+			logfmt.Label(e.a.UID, e.a.NicknameValue()), model, e.credits, p.creditFloor)
 		return nil
 	}
 	e.lastUsed = now
@@ -883,10 +889,10 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		ReserveBlocked:           p.reserveBlocked(e, false),
 		RateLimitedModels:        p.rateLimitedModelsLocked(e, now),
 		Realm:                    e.a.Realm(),
-		Domain:                   e.a.Domain,
+		Domain:                   e.a.DomainValue(),
 		Enterprise:               e.a.IsEnterprise(),
 		APIKey:                   e.a.IsAPIKey(),
-		Nickname:                 e.a.Nickname,
+		Nickname:                 e.a.NicknameValue(),
 		Credits:                  activeCredits(e.credits, e.disabled),
 		CreditsTotal:             activeCredits(e.creditsTotal, e.disabled),
 		CreditsRaw:               e.credits,

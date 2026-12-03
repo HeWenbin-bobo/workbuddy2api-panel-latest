@@ -39,7 +39,7 @@ func (s *Scheduler) checkinGlobal(a *auth.Auth) {
 	if !a.SupportsPersonalEndpoints() {
 		return
 	}
-	label := logfmt.Label(a.UID, a.Nickname)
+	label := logfmt.Label(a.UID, a.NicknameValue())
 	act, err := s.cfg.Upstream.GetCheckinActivityStatus(a)
 	if err != nil {
 		log.Printf("WARN: checkin %s: 国际版活动状态查询失败（不发签到请求）: %v", label, err)
