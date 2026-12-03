@@ -258,6 +258,14 @@ func (m *Manager) copyLocked() disk {
 	for k, v := range m.data.Bindings {
 		d.Bindings[k] = v
 	}
+	// Realms 必须深拷贝（2026-12-03 持久化审查 H1）：Snapshot() 会把这几个 map
+	// 交给调用方**在锁外** JSON 序列化，而 BindRealm 在持锁时原地 delete/insert
+	// 同一个 map。漏拷贝 → 面板 5 秒轮询与「改分区默认出口」并发时触发
+	// "concurrent map iteration and map write"，Go 运行时直接 fatal，recover 不住。
+	d.Realms = make(map[string]Binding, len(m.data.Realms))
+	for k, v := range m.data.Realms {
+		d.Realms[k] = v
+	}
 	return d
 }
 

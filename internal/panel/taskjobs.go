@@ -637,7 +637,17 @@ func readTaskJobs(path string) (map[string]TaskJob, error) {
 	}
 	var file taskJobFile
 	if err := json.Unmarshal(raw, &file); err != nil {
-		return nil, fmt.Errorf("decode task jobs: %w", err)
+		// 损坏不阻断启动（2026-12-03 持久化审查 M6）：task-jobs.json 只是后台任务
+		// 台账，而 state.json / usage / credithist 损坏都降级启动并留日志。此前这里
+		// 直接返回错误，main 里是 log.Fatalf —— 掉电截断这个文件就能让整个网关起不来。
+		// 口子与 usage 一致：把坏文件改名留证，以空台账启动。
+		bad := path + ".bad-" + time.Now().Format("20060102-150405")
+		if rerr := os.Rename(path, bad); rerr != nil {
+			log.Printf("WARN: [taskjobs] 台账损坏且无法改名留证（%v），以空台账启动: %v", rerr, err)
+		} else {
+			log.Printf("WARN: [taskjobs] 台账解析失败，已改名 %s 留证，以空台账启动: %v", bad, err)
+		}
+		return jobs, nil
 	}
 	for _, job := range file.Jobs {
 		if job.UID == "" || job.ID == "" {

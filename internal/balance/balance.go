@@ -24,6 +24,8 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/misakano7545/workbuddy2api-panel/internal/safefile"
 )
 
 const (
@@ -192,6 +194,19 @@ func (r *Recorder) Rollup(now time.Time) {
 
 func (r *Recorder) rollupLocked(now time.Time) {
 	cutoff := now.Add(-detailedKeep).Unix()
+	// 上限空转保护（2026-12-03 持久化审查 M4）：maxPoints 是「所有账号合计」，
+	// 而此处只折叠 detailedKeep（30 天）之前的点。每账号每 30 分钟一点 = 48/天，
+	// 30 天窗口 1440 点/账号 —— 约 139 个账号时窗口内点数就超过 20 万，
+	// rollupLocked 找不到可折叠的点，上限形同虚设，文件持续膨胀且每 30 秒全量重写。
+	// 超限时把 cutoff 内推到「最旧点所在日的次日」：宁可提前折叠近 30 天的数据，
+	// 也要让硬上限真的成立（同族：usage 的 rollup_cap 修复）。
+	if len(r.points) > maxPoints && cutoff < r.points[0].TS {
+		day := time.Unix(r.points[0].TS, 0).In(time.Local)
+		next := time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, time.Local).AddDate(0, 0, 1).Unix()
+		if next > cutoff {
+			cutoff = next
+		}
+	}
 
 	// 待折叠：超出 detailedKeep 的原始点，按 (uid, 日) 分组取当日最后一个水位，
 	// 同时把当日全部原始点按相邻差值累加出消耗/到账（折叠后没有相邻对了，
@@ -341,20 +356,31 @@ func (r *Recorder) flush(force bool) {
 	raw, err := json.Marshal(snap)
 	if err != nil {
 		log.Printf("[balance] 序列化失败: %v", err)
+		r.retryDirty()
 		return
 	}
 	if err := os.MkdirAll(filepath.Dir(r.path), 0o755); err != nil {
 		log.Printf("[balance] 建目录失败: %v", err)
+		r.retryDirty()
 		return
 	}
-	tmp := r.path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		log.Printf("[balance] 写临时文件失败: %v", err)
-		return
+	// 走 safefile（2026-12-03 持久化审查 M3）：原先 os.WriteFile(tmp)+Rename
+	// 无 fsync、无 .bak —— 掉电留下截断文件后，启动时按空历史开始，30 秒后
+	// 第一次 flush 用空数据覆盖原文件，整段历史静默丢失且无 .bak 可救。
+	if err := safefile.WriteKeep(r.path, raw, 0o600); err != nil {
+		log.Printf("[balance] 落盘失败（下轮重试）: %v", err)
+		r.retryDirty()
 	}
-	if err := os.Rename(tmp, r.path); err != nil {
-		log.Printf("[balance] 原子替换失败: %v", err)
-	}
+}
+
+// retryDirty 落盘失败时把 dirty 置回，让下一轮 flush 重试。
+//
+// 原先失败路径直接返回而 dirty 已被清掉：若之后再没有新采样（账号都停用、
+// 或只是长时间无变化），这次修改就永远不重试（同族：usage 的 noteFlushFailure）。
+func (r *Recorder) retryDirty() {
+	r.mu.Lock()
+	r.dirty = true
+	r.mu.Unlock()
 }
 
 // Save 立即落盘（关闭前调用）。

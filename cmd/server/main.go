@@ -205,7 +205,10 @@ func main() {
 			// 首次运行：目录下没有配置 → 自动落一份推荐配置（含随机 api_key）再加载。
 			// 双击 exe / 裸跑 docker 即开，无需先手工复制样例。
 			if key, werr := WriteDefault(*cfgPath); werr == nil {
-				log.Printf("config %s 不存在，已生成推荐配置（api_key=%s，记录在该文件里，可自行修改）", *cfgPath, key)
+				// api_key 不打印明文（2026-12-03 持久化审查 M10）：它同时是面板登录
+				// 凭据，完整值进 stdout / Docker 日志就等于签发一份。启动横幅早已用
+				// maskSecret，此处是遗漏。首次部署要 key 就去读配置文件。
+				log.Printf("config %s 不存在，已生成推荐配置（api_key=%s，记录在该文件里，可自行修改）", *cfgPath, maskSecret(key))
 				cfg, err = Load(*cfgPath)
 			}
 			if err != nil {
