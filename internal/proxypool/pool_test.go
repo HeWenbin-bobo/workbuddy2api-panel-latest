@@ -243,16 +243,32 @@ func TestRoutingRandomFixedDirectAndRedirect(t *testing.T) {
 	for _, id := range ids {
 		probe(t, m, id)
 	}
-	seen := map[string]bool{}
-	for range 100 {
+	// 「随机」= 从池里挑一条，**在租约期内固定**（lease.go）。所以这里不该再
+	// 断言「100 次里两条都出现」——那正是本次要修的「同一号的出口一直在漂」。
+	// 现在要断言的是：同一个 uid 的连续请求走同一条出口；不同 uid 会摊到不同节点。
+	first, err := request("u")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 20; i++ {
 		body, err := request("u")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if body != first {
+			t.Fatalf("租约期内同一账号的出口变了：%s → %s（第 %d 次）", first, body, i+1)
+		}
+	}
+	seen := map[string]bool{}
+	for i := 0; i < 20; i++ {
+		body, err := request("other-" + fmt.Sprint(i))
 		if err != nil {
 			t.Fatal(err)
 		}
 		seen[body] = true
 	}
 	if len(seen) != 2 {
-		t.Fatalf("random routes=%v", seen)
+		t.Fatalf("不同账号应摊到两条节点，实际 routes=%v", seen)
 	}
 	if err := m.Bind("fixed", Binding{Mode: "fixed", ProxyID: ids[0]}); err != nil {
 		t.Fatal(err)

@@ -165,20 +165,24 @@ func TestDistributeRealmDirectIsRespected(t *testing.T) {
 	}
 }
 
-// TestDistributeFallsBackToEnabled 一条健康节点都没有时退到「启用」集并告警：
-// 刚重启、探测还没跑完是常态，不能因此分不了。
-func TestDistributeFallsBackToEnabled(t *testing.T) {
+// TestDistributeIgnoresTransientHealth 候选集只看「启用」，不看瞬时探测健康：
+// 一次探测抖动就让整批号换出口，正是「出口在漂」要避免的。停用/删除才是运维
+// 的明确决定，那才该触发重新分配。
+func TestDistributeIgnoresTransientHealth(t *testing.T) {
 	m := testManager(t, "")
-	id := addProxy(t, m, "http://127.0.0.1:1080")
-	res, err := m.Distribute([]Target{{UID: "u1", Realm: "cn"}}, "", false)
+	a := addProxy(t, m, "http://127.0.0.1:1080")
+	b := addProxy(t, m, "http://127.0.0.1:1081")
+	healthyNode(m, a)
+	// b 没探测（pending），仍应被当作候选——重启后探测没跑完是常态。
+	res, err := m.Distribute([]Target{{UID: "u1", Realm: "cn"}, {UID: "u2", Realm: "cn"}}, "", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Assigned != 1 || len(res.Warnings) == 0 {
-		t.Fatalf("应退到启用集并给出告警：%+v", res)
+	if res.Nodes != 2 || res.Assigned != 2 {
+		t.Fatalf("pending 节点应参与分配：nodes=%d assigned=%d", res.Nodes, res.Assigned)
 	}
-	if got := m.Snapshot().Bindings["u1"].ProxyID; got != id {
-		t.Fatalf("绑定到了 %s", got)
+	if res.PerNode[a] != 1 || res.PerNode[b] != 1 {
+		t.Fatalf("两个号应各占一条：%v", res.PerNode)
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"sort"
 	"strconv"
+	"time"
 )
 
 // 本文件是「批量分配出口」：把一批账号摊到可用节点上，写成固定绑定。
@@ -36,9 +37,7 @@ type DistributeResult struct {
 
 // Distribute 把账号摊到可用节点上并写成固定绑定。
 //
-// 节点集 = 启用且探测健康的节点；一条健康的都没有时退到「启用」的节点（重启后
-// 探测还没跑完的常态），并在 Warnings 里说明——宁可先分好、探测完自然生效，
-// 也不让「刚重启」变成「分不了」。
+// 节点集 = **启用**的节点（不看瞬时探测健康，见下）。
 //
 // 分配策略「最少负载优先」：负载 = 该节点已有的固定绑定数（含本次已分配的）。
 // 节点按 ID 排序遍历，同样输入必得同样结果——重跑一次不会把整池打乱。
@@ -46,7 +45,7 @@ type DistributeResult struct {
 // 跳过规则（都要能对运维解释清楚）：
 //   - 已绑在**候选节点**上的号：一律不动。重跑分配不该打乱已经摊好的绑定——
 //     账号出口频繁变动本身就是风控眼里的信号，而「重跑一次全池换 IP」正是要避免的。
-//   - 已绑在非候选节点（已删 / 停用 / 不健康）上的号：overwrite=false 跳过，
+//   - 已绑在非候选节点（已删 / 停用）上的号：overwrite=false 跳过，
 //     overwrite=true 改写到候选节点上（这是「修复」而非「重排」）。
 //   - 显式 direct 的号：永不覆盖。那是运维明确选的「不走代理」，静默改成经代理
 //     等于把一条刻意的决定抹掉（同族：selectLocked 里 fixed 不可用时不许静默直连）。
@@ -62,25 +61,19 @@ func (m *Manager) Distribute(targets []Target, realm string, overwrite bool) (Di
 		return DistributeResult{}, errors.New("proxy pool is closed")
 	}
 
-	// 候选节点：健康优先，一条都没有则退到启用集。
-	var healthy, enabled []string
+	// 候选节点 = **启用**的节点。刻意不看探测健康：健康是**瞬时**结论，
+	// 一次探测抖动就让整批号换出口，正是「出口在漂」要避免的。停用/删除才是
+	// 运维的明确决定，那才该触发重新分配。
+	// 代价是可能把号绑到一条当下不通的节点上——但 selectLocked 对 fixed 会报
+	// 「no healthy proxy available」而不是静默直连，运维看得到、能处理；
+	// 而「探测抖动 → 悄悄换 IP」是看不见的。
+	var candidates []string
 	for _, n := range m.data.Nodes {
-		if !n.Enabled {
-			continue
-		}
-		enabled = append(enabled, n.ID)
-		if m.health[n.ID].status == "healthy" {
-			healthy = append(healthy, n.ID)
+		if n.Enabled {
+			candidates = append(candidates, n.ID)
 		}
 	}
 	res := DistributeResult{Nodes: 0, PerNode: map[string]int{}}
-	candidates := healthy
-	if len(candidates) == 0 {
-		candidates = enabled
-		if len(candidates) > 0 {
-			res.Warnings = append(res.Warnings, "没有探测为可用的节点，本次按「已启用」节点分配（探测跑完前先分好，恢复后自动生效）")
-		}
-	}
 	if len(candidates) == 0 {
 		return res, errors.New("no enabled proxy available")
 	}
@@ -158,4 +151,70 @@ func (m *Manager) Distribute(targets []Target, realm string, overwrite bool) (Di
 			"账号数多于节点数：每个节点平均承担 "+strconv.Itoa(total/len(candidates))+" 个号，做不到一号一 IP（要一对一至少需要 "+strconv.Itoa(total)+" 条出口）")
 	}
 	return res, nil
+}
+
+// autoRepairMinGap 自动修复的最小间隔：代理池/订阅会周期性变动，但每次变动
+// 都立刻重排会让绑定抖个不停——而「出口在变」正是要避免的。
+const autoRepairMinGap = 10 * time.Minute
+
+// AutoRepair 把绑在**已不存在**节点上的号迁到可用节点，返回迁移数量。
+//
+// 与 Distribute 的差别：只处理「绑定指向的节点已经不在池里」（订阅更新把旧节点
+// 换掉了、节点被删了），绝不重排已绑在现有节点上的号。停用不算「不存在」——
+// 那是运维的临时决定，可能过一会儿又启用，自动迁走等于把决定抹掉。
+//
+// 由面板的周期性检查调用（见 panel 侧），带最小间隔节流：每次调用都先看上次
+// 修复的时间，避免订阅每小时更新一次就整池迁一次。
+func (m *Manager) AutoRepair() (int, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return 0, errors.New("proxy pool is closed")
+	}
+	now := time.Now()
+	if !m.lastAutoRepair.IsZero() && now.Sub(m.lastAutoRepair) < autoRepairMinGap {
+		return 0, nil
+	}
+	exists := map[string]bool{}
+	var candidates []string
+	for _, n := range m.data.Nodes {
+		exists[n.ID] = true
+		if n.Enabled {
+			candidates = append(candidates, n.ID)
+		}
+	}
+	var orphans []string
+	for uid, b := range m.data.Bindings {
+		if b.Mode == "fixed" && !exists[b.ProxyID] {
+			orphans = append(orphans, uid)
+		}
+	}
+	if len(orphans) == 0 || len(candidates) == 0 {
+		m.lastAutoRepair = now // 没有活干也记一笔，避免每轮都扫
+		return 0, nil
+	}
+	sort.Strings(orphans)
+	sort.Strings(candidates)
+	load := map[string]int{}
+	for _, b := range m.data.Bindings {
+		if b.Mode == "fixed" {
+			load[b.ProxyID]++
+		}
+	}
+	d := m.copyLocked()
+	for _, uid := range orphans {
+		best := candidates[0]
+		for _, id := range candidates[1:] {
+			if load[id] < load[best] {
+				best = id
+			}
+		}
+		d.Bindings[uid] = Binding{Mode: "fixed", ProxyID: best}
+		load[best]++
+	}
+	if err := m.commitLocked(d); err != nil {
+		return 0, err
+	}
+	m.lastAutoRepair = now
+	return len(orphans), nil
 }

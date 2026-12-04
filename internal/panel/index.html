@@ -1367,7 +1367,10 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
             <label>超时（秒）<input id="proxyTimeout" type="number" min="1" max="300" value="10"></label>
             <label>连续失败禁用次数<input id="proxyFailures" type="number" min="1" max="100" value="3"></label>
             <label>连续成功恢复次数<input id="proxySuccesses" type="number" min="1" max="100" value="2"></label>
+            <label>随机出口租约（分钟）<input id="proxyLease" type="number" min="1" max="10080" value="30"></label>
           </div>
+          <div class="note">租约：账号行选「默认随机」时，同一账号在租约期内固定走同一条节点，到期才换一条（尽量换不同的）。
+            这是为了不让同一个号的出口在请求之间漂——风控看的是「这个账号的出口在变」。设 0 可退回每个请求重抽（不推荐）。</div>
           <button type="button" class="primary" id="proxyHealthSave">保存设置</button>
         </details>
       </div>

@@ -6185,6 +6185,7 @@ function renderProxies() {
     $('proxyTimeout').value = s.timeout_seconds;
     $('proxyFailures').value = s.failure_threshold;
     $('proxySuccesses').value = s.success_threshold;
+    $('proxyLease').value = s.lease_minutes ?? 30;
   }
 }
 async function loadProxies(quiet = false) {
@@ -6292,6 +6293,7 @@ $('proxyHealthSave').onclick = async () => {
     await api('proxies/health', { method: 'PUT', body: JSON.stringify({
       url: $('proxyHealthURL').value, interval_seconds: Number($('proxyInterval').value), timeout_seconds: Number($('proxyTimeout').value),
       failure_threshold: Number($('proxyFailures').value), success_threshold: Number($('proxySuccesses').value),
+      lease_minutes: Number($('proxyLease').value),
     }) });
     proxySettingsDirty = false;
     toast('测活设置已保存', 'ok');

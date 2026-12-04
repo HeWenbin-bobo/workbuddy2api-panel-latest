@@ -7,9 +7,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math/rand/v2"
 	"net"
 	"net/http"
+	"math/rand/v2"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -47,10 +47,18 @@ type Settings struct {
 	TimeoutSeconds   int    `json:"timeout_seconds"`
 	FailureThreshold int    `json:"failure_threshold"`
 	SuccessThreshold int    `json:"success_threshold"`
+	// LeaseMinutes 「随机」绑定的出口租约时长（分钟）：期内同一账号固定走同一条
+	// 节点，到期才换一条。
+	//
+	// 用 *int 而不是 int（与 upstream.auth_hold_enabled 同一范式）：裸 int 的
+	// 零值是 0，老配置里没有这个键就会被当成「租约 0 分钟 = 每个请求重抽」，
+	// 升级即回归到本次要修的毛病。缺键 = 默认 30 分钟，面板显式改才覆盖。
+	LeaseMinutes *int `json:"lease_minutes"`
 }
 
 func DefaultSettings() Settings {
-	return Settings{"https://www.workbuddy.cn/", 60, 10, 3, 2}
+	return Settings{URL: "https://www.workbuddy.cn/", IntervalSeconds: 60, TimeoutSeconds: 10,
+		FailureThreshold: 3, SuccessThreshold: 2, LeaseMinutes: intp(DefaultLeaseMinutes)}
 }
 
 func (s Settings) validate() error {
@@ -62,7 +70,21 @@ func (s Settings) validate() error {
 		s.FailureThreshold < 1 || s.FailureThreshold > 100 || s.SuccessThreshold < 1 || s.SuccessThreshold > 100 {
 		return errors.New("health interval must be 1-86400s, timeout 1-300s, thresholds 1-100")
 	}
+	if v := s.leaseMinutes(); v < 0 || v > 10080 {
+		return errors.New("lease_minutes must be 0-10080 (0 disables the lease)")
+	}
 	return nil
+}
+
+// intp 取 *int 的便捷构造（Settings 默认值用）。
+func intp(v int) *int { return &v }
+
+// leaseMinutes 实际生效的租约时长；缺键（老配置）返回默认 30。
+func (s Settings) leaseMinutes() int {
+	if s.LeaseMinutes == nil {
+		return DefaultLeaseMinutes
+	}
+	return *s.LeaseMinutes
 }
 
 type Binding struct {
@@ -168,6 +190,11 @@ type Manager struct {
 	exit map[string]ExitInfo
 	// exitLookupOn 是否在健康探测时查出口画像；缺省关闭（见 SetExitLookup）。
 	exitLookupOn bool
+	// leases random 绑定的出口租约（uid → 节点），见 lease.go。只存内存：
+	// 重启后重新挑，与健康状态同口径。
+	leases map[string]lease
+	// lastAutoRepair 上次自动修复（迁走绑到已删节点的号）的时刻，节流用。
+	lastAutoRepair time.Time
 }
 
 func New(path string, base *http.Transport, dialer *net.Dialer) (*Manager, error) {
@@ -182,7 +209,7 @@ func New(path string, base *http.Transport, dialer *net.Dialer) (*Manager, error
 		data:   disk{Nodes: []node{}, Bindings: map[string]Binding{}, Realms: map[string]Binding{}, Settings: DefaultSettings()},
 		health: map[string]health{}, generation: map[string]uint64{}, checking: map[string]bool{}, requested: map[string]bool{},
 		transports: map[string]*http.Transport{}, wake: make(chan struct{}, 1), slots: make(chan struct{}, 8),
-		exit: map[string]ExitInfo{},
+		exit: map[string]ExitInfo{}, leases: map[string]lease{},
 	}
 	if path != "" {
 		raw, err := safefile.Read(path, nil)
@@ -212,9 +239,24 @@ func New(path string, base *http.Transport, dialer *net.Dialer) (*Manager, error
 	if m.data.Bindings == nil {
 		m.data.Bindings = map[string]Binding{}
 	}
+	// 启动校验只拒「配置本身写坏了」（mode 拼错、fixed 却没有 proxy_id）。
+	// **fixed 指向已不存在的节点不算坏**：订阅更新会整条换掉节点（URL 变了就是
+	// 新 ID），旧绑定必然悬空——那是正常的运营常态，不是损坏。原来这里直接
+	// Fatal，于是「订阅更新后重启」会整个起不来（2026-12-04 端到端实测命中）。
+	// 悬空绑定交给 AutoRepair 迁到现有节点；迁不动（池里没节点）时该号的请求
+	// 会明确报「no healthy proxy available」，运维看得见。
 	for _, b := range m.data.Bindings {
-		if err := m.validateBindingLocked(b); err != nil {
-			return nil, err
+		if b.Mode == "fixed" && b.ProxyID == "" {
+			return nil, errors.New("stored binding is fixed but has no proxy_id")
+		}
+		if b.Mode == "random" || b.Mode == "direct" {
+			if b.ProxyID != "" {
+				return nil, errors.New("stored binding: proxy_id is only valid in fixed mode")
+			}
+			continue
+		}
+		if b.Mode != "fixed" {
+			return nil, errors.New("stored binding mode must be random, direct or fixed")
 		}
 	}
 	return m, nil
@@ -470,6 +512,7 @@ func (m *Manager) resetLocked(id string) {
 	m.generation[id]++
 	delete(m.health, id)
 	delete(m.exit, id) // 换了地址就是换了出口，旧画像不能留着
+	m.dropLease(id)    // 租约同理：节点换了地址或停用，不能再按旧租约往上打
 	if tr := m.transports[id]; tr != nil {
 		tr.CloseIdleConnections()
 		delete(m.transports, id)
@@ -559,7 +602,17 @@ func (m *Manager) BindRealm(realm string, b Binding) error {
 	} else {
 		d.Realms[realmKey(realm)] = b
 	}
-	return m.commitLocked(d)
+	if err := m.commitLocked(d); err != nil {
+		return err
+	}
+	// 分区默认出口变了，该域的租约全部作废：老租约是按旧口径挑的，
+	// 留着会让「刚改的默认出口」对已租出去的号不生效（静默半生效）。
+	for uid, l := range m.leases {
+		if l.realm == realmKey(realm) {
+			delete(m.leases, uid)
+		}
+	}
+	return nil
 }
 
 // RequestCheck queues probes on the service lifecycle, independent of browser disconnects.
@@ -598,6 +651,7 @@ func (m *Manager) Configure(s Settings) error {
 	for _, n := range d.Nodes {
 		m.resetLocked(n.ID)
 	}
+	m.leases = map[string]lease{} // 测活设置变了，重新探测前不该按旧租约继续用
 	return nil
 }
 
@@ -632,23 +686,53 @@ func (m *Manager) selectLocked(uid, realm string) (node, bool, error) {
 			return node{}, false, nil
 		}
 	}
-	var selected node
-	count := 0
-	for _, n := range m.data.Nodes {
-		if b.Mode == "fixed" && b.ProxyID != n.ID {
-			continue
+	// fixed：只认绑定节点（不可用就报错，绝不静默直连——那会把本机 IP 暴露给上游）。
+	if b.Mode == "fixed" {
+		for _, n := range m.data.Nodes {
+			if n.ID == b.ProxyID && n.Enabled && m.health[n.ID].status == "healthy" {
+				return n, true, nil
+			}
 		}
-		if n.Enabled && m.health[n.ID].status == "healthy" {
-			count++
-			if rand.IntN(count) == 0 {
-				selected = n
+		return node{}, false, &Error{ProxyID: b.ProxyID, Reason: "no healthy proxy available"}
+	}
+	// random：走出口租约（lease.go）——同一账号在租约期内固定走同一条节点，
+	// 到期才换一条。原来是每个请求重抽，同一号的出口一直在漂。
+	// lease_minutes=0 是显式回滚：退回每请求重抽。
+	if m.leaseDisabled() {
+		var selected node
+		count := 0
+		for _, n := range m.data.Nodes {
+			if n.Enabled && m.health[n.ID].status == "healthy" {
+				count++
+				if rand.IntN(count) == 0 {
+					selected = n
+				}
+			}
+		}
+		if count == 0 {
+			return node{}, false, &Error{Reason: "no healthy proxy available"}
+		}
+		return selected, true, nil
+	}
+	now := time.Now()
+	if l, ok := m.leaseLocked(uid, realm, now); ok {
+		for _, n := range m.data.Nodes {
+			if n.ID == l.proxyID {
+				return n, true, nil
 			}
 		}
 	}
-	if count == 0 {
-		return node{}, false, &Error{ProxyID: b.ProxyID, Reason: "no healthy proxy available"}
+	// 没有有效租约：租约到期轮换时尽量避开原节点，所以先取一次旧的再清掉。
+	prev := ""
+	if l, ok := m.leases[uid]; ok {
+		prev = l.proxyID
 	}
-	return selected, true, nil
+	delete(m.leases, uid)
+	n, ok := m.acquireLeaseLocked(uid, realm, now, prev)
+	if !ok {
+		return node{}, false, &Error{Reason: "no healthy proxy available"}
+	}
+	return n, true, nil
 }
 
 func (m *Manager) Close() {
