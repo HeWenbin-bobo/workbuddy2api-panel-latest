@@ -6300,6 +6300,29 @@ $('proxyHealthSave').onclick = async () => {
   finally { button.disabled = false; }
 };
 
+// 批量分配出口：把账号摊到可用节点上，写成固定绑定（见 proxypool/distribute.go）。
+// 账号清单由**后端**从账号池取，前端只传范围与是否覆盖——面板一次只渲染一页，
+// 让前端报数会把「分配」变成「只分配当前页」。
+if ($('proxyDistribute')) $('proxyDistribute').onclick = async () => {
+  const button = $('proxyDistribute'), out = $('proxyDistributeResult');
+  const realm = $('proxyDistRealm').value;
+  const overwrite = $('proxyDistOverwrite').value === '1';
+  const scope = realm === '' ? '全部账号' : (realm === 'cn' ? '仅国内版账号' : '仅国际版账号');
+  if (!confirm('把' + scope + '按「最少账号优先」摊到可用节点上？\n\n' +
+    (overwrite ? '已绑定的固定出口会被改写。' : '已绑定的账号保持不动。') +
+    '显式「直连」的账号不会被改动。')) return;
+  button.disabled = true;
+  try {
+    const d = await api('proxies/distribute', { method: 'POST', body: JSON.stringify({ realm, overwrite }) });
+    const r = d.result || {};
+    out.textContent = '已分配 ' + (r.assigned || 0) + ' 个 · 跳过 ' + (r.skipped || 0) + ' 个 · 节点 ' + (r.nodes || 0) + ' 条' +
+      (r.warnings || []).map(w => '\n注意：' + w).join('');
+    toast('已分配 ' + (r.assigned || 0) + ' 个账号', 'ok');
+    await loadProxies();
+    await loadOverview(true);
+  } catch (e) { toast('分配失败：' + e.message, 'err'); }
+  finally { button.disabled = false; }
+};
 // realm 级默认出口（issue #39 P3）：账号绑定优先于它，两者都没有才是随机池 / 直连。
 for (const [id, realm] of [['proxyRealmCn', 'cn'], ['proxyRealmGlobal', 'global']]) {
   if (!$(id)) continue;

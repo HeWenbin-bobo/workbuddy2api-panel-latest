@@ -22,11 +22,22 @@ import (
 // 节点里挑**，而不是回落直连：宁可这次登录报代理错误让用户重试，也不静默换成机房
 // IP——加号恰恰是最不该露本机地址的一步。健康状态只在内存里（重启清零），所以
 // 「刚重启、还没探测完」也走这个分支，否则重启后的第一个号就直连了。
+//
+// 同一档内按「已绑定账号数最少」挑（并列随机）：随机挑会让 10 个新号有相当概率
+// 全落在同一条出口上，而它们从此被钉在那里（绑定是持久的，批量分配也不会重排
+// 可用节点上的号）——「不同账号不同 IP」的目标会悄悄落空。按负载挑是唯一能
+// 让新号自动摊开的时机：登录那一刻还没有 uid，之后就没有「自动」可言了。
 func (m *Manager) PickForLogin() string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
 		return ""
+	}
+	load := make(map[string]int, len(m.data.Nodes))
+	for _, b := range m.data.Bindings {
+		if b.Mode == "fixed" {
+			load[b.ProxyID]++
+		}
 	}
 	healthy := make([]string, 0, len(m.data.Nodes))
 	enabled := make([]string, 0, len(m.data.Nodes))
@@ -40,12 +51,31 @@ func (m *Manager) PickForLogin() string {
 		}
 	}
 	if len(healthy) > 0 {
-		return healthy[rand.IntN(len(healthy))]
+		return leastLoaded(healthy, load)
 	}
 	if len(enabled) > 0 {
-		return enabled[rand.IntN(len(enabled))]
+		return leastLoaded(enabled, load)
 	}
 	return ""
+}
+
+// leastLoaded 在候选里挑已绑定账号最少的一条，并列随机（否则永远挑到排序第一个，
+// 一条刚恢复的节点会被瞬间压满）。
+func leastLoaded(ids []string, load map[string]int) string {
+	best := ids[0]
+	tied := 1
+	for _, id := range ids[1:] {
+		switch {
+		case load[id] < load[best]:
+			best, tied = id, 1
+		case load[id] == load[best]:
+			tied++
+			if rand.IntN(tied) == 0 {
+				best = id
+			}
+		}
+	}
+	return best
 }
 
 // NodeLabel 返回节点的可读标签（名称优先，退化为 ID 前缀），给日志与回显用。

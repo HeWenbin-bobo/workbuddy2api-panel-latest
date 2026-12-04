@@ -26,6 +26,8 @@ func (p *Panel) proxyRoutes() {
 	p.mux.HandleFunc("PUT /panel/api/proxies/health", p.proxyHealth)
 	p.mux.HandleFunc("PUT /panel/api/accounts/{uid}/proxy", p.accountProxy)
 	p.mux.HandleFunc("PUT /panel/api/proxies/realm/{realm}", p.realmProxy)
+	// 批量分配：把（一批）账号摊到可用节点上，写成固定绑定。
+	p.mux.HandleFunc("POST /panel/api/proxies/distribute", p.proxyDistribute)
 }
 
 func (p *Panel) proxyReady(w http.ResponseWriter) bool {
@@ -180,4 +182,44 @@ func (p *Panel) accountProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// proxyDistribute 批量把账号摊到可用代理节点上（POST /panel/api/proxies/distribute）。
+//
+// body：{"realm":"cn"|"global"|""（全部）,"overwrite":bool,"uids":[...]（省略 = 全部账号）}
+//
+// 账号清单以**服务端账号池**为准，不接受前端传来的「当前页」：面板默认只渲染一页，
+// 让前端报数会把「分配」变成「只分配我看得见的那 25 个」，而这类静默的半生效正是
+// 本项目最忌讳的失败形态。uids 只用于「只分配选中的这几个」。
+func (p *Panel) proxyDistribute(w http.ResponseWriter, r *http.Request) {
+	if !p.proxyReady(w) {
+		return
+	}
+	var body struct {
+		Realm     string   `json:"realm"`
+		Overwrite bool     `json:"overwrite"`
+		UIDs      []string `json:"uids"`
+	}
+	if !proxyBody(w, r, &body) {
+		return
+	}
+	p.proxyAccountMu.Lock()
+	defer p.proxyAccountMu.Unlock()
+	only := map[string]bool{}
+	for _, uid := range body.UIDs {
+		only[uid] = true
+	}
+	var targets []proxypool.Target
+	for _, s := range p.cfg.Pool.List() {
+		if len(only) > 0 && !only[s.UID] {
+			continue
+		}
+		targets = append(targets, proxypool.Target{UID: s.UID, Realm: s.Realm})
+	}
+	res, err := p.cfg.ProxyPool.Distribute(targets, body.Realm, body.Overwrite)
+	if err != nil {
+		proxyError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": res})
 }
