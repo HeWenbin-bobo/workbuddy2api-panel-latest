@@ -76,6 +76,17 @@ func (s Settings) validate() error {
 	return nil
 }
 
+// sameSettings 按值比较两份设置（Settings 含 *int，== 会比指针）。
+//
+// ⚠️ 新增 Settings 字段**必须同步本函数**：Configure 用它判「没变」就直接 return，
+// 漏一个字段的表现是「面板显示保存成功，但磁盘与运行期都没变」——静默半生效，
+// 与踩坑 2 同族。加字段时顺手在这里加一行比较。
+func sameSettings(a, b Settings) bool {
+	return a.URL == b.URL && a.IntervalSeconds == b.IntervalSeconds && a.TimeoutSeconds == b.TimeoutSeconds &&
+		a.FailureThreshold == b.FailureThreshold && a.SuccessThreshold == b.SuccessThreshold &&
+		a.leaseMinutes() == b.leaseMinutes()
+}
+
 // intp 取 *int 的便捷构造（Settings 默认值用）。
 func intp(v int) *int { return &v }
 
@@ -577,7 +588,15 @@ func (m *Manager) Bind(uid string, b Binding) error {
 	} else {
 		d.Bindings[uid] = b
 	}
-	return m.commitLocked(d)
+	if err := m.commitLocked(d); err != nil {
+		return err
+	}
+	// 改绑定等于「该号该走哪条出口」有了新答案，旧租约作废：留着会让
+	// acquireLeaseLocked 的 used 计数把一条其实没人用的节点当成「被租着」，
+	// 其它账号轮换时避开它，最长一个租约期分布偏斜（2026-12-04 审查命中）。
+	// 对 random（Unbind）同样清：它下一轮本来就要重挑。
+	delete(m.leases, uid)
+	return nil
 }
 
 func (m *Manager) Unbind(uid string) error { return m.Bind(uid, Binding{Mode: "random"}) }
@@ -641,7 +660,10 @@ func (m *Manager) Configure(s Settings) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	d := m.copyLocked()
-	if d.Settings == s {
+	// Settings 里有 *int（LeaseMinutes），不能再用 == 比较：比的是指针，
+	// 每次面板保存都会判成「变了」→ 清空全部租约 → 所有账号重挑出口。
+	// 那正好是「出口漂移」要避免的（2026-12-04 自查命中）。
+	if sameSettings(d.Settings, s) {
 		return nil
 	}
 	d.Settings = s

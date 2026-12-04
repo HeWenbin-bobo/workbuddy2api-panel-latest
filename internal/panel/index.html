@@ -1344,8 +1344,10 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
               <option value="1">修复失效绑定</option>
             </select></label>
           </div>
-          <div class="note">按「最少账号优先」把号摊到启用且可用的节点上；同一条节点承担的号越少越好。
-            已绑在可用节点上的账号重跑也不动（出口频繁变动本身就是风控信号）；
+          <div class="note">按「最少账号优先」把号摊到<b>启用</b>的节点上；同一条节点承担的号越少越好。
+            <b>不看瞬时探测健康</b>——探测抖动不会让号换出口（节点全红时分配仍会把号分给它，
+            此时请求会明确报「no healthy proxy available」而不是静默换出口）。
+            已绑在启用节点上的账号重跑也不动（出口频繁变动本身就是风控信号）；
             显式「直连」与分区默认直连一律不动。「修复失效绑定」只改绑在已删/停用节点上的号。</div>
           <button type="button" class="primary" id="proxyDistribute">开始分配</button>
           <div class="proxy-result" id="proxyDistributeResult" role="status"></div>
@@ -1367,7 +1369,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
             <label>超时（秒）<input id="proxyTimeout" type="number" min="1" max="300" value="10"></label>
             <label>连续失败禁用次数<input id="proxyFailures" type="number" min="1" max="100" value="3"></label>
             <label>连续成功恢复次数<input id="proxySuccesses" type="number" min="1" max="100" value="2"></label>
-            <label>随机出口租约（分钟）<input id="proxyLease" type="number" min="1" max="10080" value="30"></label>
+            <label>随机出口租约（分钟）<input id="proxyLease" type="number" min="0" max="10080" value="30"></label>
           </div>
           <div class="note">租约：账号行选「默认随机」时，同一账号在租约期内固定走同一条节点，到期才换一条（尽量换不同的）。
             这是为了不让同一个号的出口在请求之间漂——风控看的是「这个账号的出口在变」。设 0 可退回每个请求重抽（不推荐）。</div>

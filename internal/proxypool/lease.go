@@ -101,6 +101,7 @@ func (m *Manager) acquireLeaseLocked(uid, realm string, now time.Time, avoid str
 			}
 		}
 		if best != nil {
+			m.pruneLeasesLocked(now)
 			m.leases[uid] = lease{proxyID: best.ID, realm: realm, expires: now.Add(m.leaseDurationLocked())}
 			return *best, true
 		}
@@ -129,6 +130,10 @@ func (m *Manager) dropLease(id string) {
 }
 
 // pruneLeasesLocked 清掉过期租约，避免长期运行时 map 只增不减。
+//
+// 只在新租约登记时调用（acquireLeaseLocked 内）：那是唯一会让 map 增长的路径，
+// 挂在那里就不会漏。单独开一个定时器清理属于过度设计——过期租约本身在
+// leaseLocked 里已经不被复用，这里只是回收内存。
 func (m *Manager) pruneLeasesLocked(now time.Time) {
 	for uid, l := range m.leases {
 		if !now.Before(l.expires) {

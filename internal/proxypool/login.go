@@ -4,6 +4,7 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"strings"
+	"time"
 )
 
 // 本文件是「登录/注册这类还没有账号的出站」的出口选择。
@@ -37,6 +38,16 @@ func (m *Manager) PickForLogin() string {
 	for _, b := range m.data.Bindings {
 		if b.Mode == "fixed" {
 			load[b.ProxyID]++
+		}
+	}
+	// 租约也要算：默认模式就是「随机 + 租约」，30 个号按租约摊成 10/10/10 时
+	// 只看固定绑定会得到 0/0/0，登录挑节点等价于均匀随机——新号有 1/3 概率被
+	// 永久钉在已承载 10 个号的节点上，注释宣称的「登录是唯一能自动摊开的时机」
+	// 就只兑现了一半（2026-12-04 审查命中）。
+	now := time.Now()
+	for _, l := range m.leases {
+		if now.Before(l.expires) {
+			load[l.proxyID]++
 		}
 	}
 	healthy := make([]string, 0, len(m.data.Nodes))

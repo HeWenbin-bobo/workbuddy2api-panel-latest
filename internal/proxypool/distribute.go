@@ -2,6 +2,7 @@ package proxypool
 
 import (
 	"errors"
+	"fmt"
 	"sort"
 	"strconv"
 	"time"
@@ -130,6 +131,7 @@ func (m *Manager) Distribute(targets []Target, realm string, overwrite bool) (Di
 			}
 		}
 		d.Bindings[t.UID] = Binding{Mode: "fixed", ProxyID: best}
+		delete(m.leases, t.UID) // 分配结果压过旧租约，别让它继续占 used 计数
 		load[best]++
 		res.Assigned++
 	}
@@ -189,9 +191,16 @@ func (m *Manager) AutoRepair() (int, error) {
 			orphans = append(orphans, uid)
 		}
 	}
-	if len(orphans) == 0 || len(candidates) == 0 {
+	if len(orphans) == 0 {
 		m.lastAutoRepair = now // 没有活干也记一笔，避免每轮都扫
 		return 0, nil
+	}
+	if len(candidates) == 0 {
+		// 有孤儿但池里一条启用节点都没有：**不能静默**。运维只会看到一堆 503，
+		// 看不到「N 个绑定指向已删节点，池里没有可用节点可迁」。返回错误让调用
+		// 侧打日志（AGENTS.md：异步/定时任务失败必须写日志且对用户可见）。
+		m.lastAutoRepair = now
+		return 0, fmt.Errorf("%d 个账号的绑定指向已删除的节点，但池里没有启用的节点可迁", len(orphans))
 	}
 	sort.Strings(orphans)
 	sort.Strings(candidates)

@@ -327,3 +327,146 @@ func TestLoadRejectsCorruptBinding(t *testing.T) {
 		}
 	}
 }
+
+// TestConfigureSameSettingsKeepsLeases 面板每次保存都会 PUT 一遍完整设置；
+// Settings 含 *int 后 == 比的是指针，同一份值也会判成「变了」→ 清空全部租约
+// → 所有账号重挑出口。那正是「出口漂移」要避免的（2026-12-04 自查命中）。
+func TestConfigureSameSettingsKeepsLeases(t *testing.T) {
+	m := testManager(t, "")
+	a := addProxy(t, m, "http://127.0.0.1:1080")
+	healthyNode(m, a)
+	if _, ok, err := m.selectLocked("u1", "cn"); err != nil || !ok {
+		t.Fatal(err)
+	}
+	snap := m.Snapshot().Health
+	// 面板传来的是「同值的新对象」（新分配的 *int），不是同一个指针。
+	v := snap.leaseMinutes()
+	snap.LeaseMinutes = &v
+	if err := m.Configure(snap); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	_, stillThere := m.leases["u1"]
+	m.mu.Unlock()
+	if !stillThere {
+		t.Fatal("同值设置不该清空租约（会让所有账号重挑出口）")
+	}
+}
+
+// TestConfigureChangedSettingsClearsLeases 真改了设置才该清空。
+func TestConfigureChangedSettingsClearsLeases(t *testing.T) {
+	m := testManager(t, "")
+	a := addProxy(t, m, "http://127.0.0.1:1080")
+	healthyNode(m, a)
+	if _, ok, err := m.selectLocked("u1", "cn"); err != nil || !ok {
+		t.Fatal(err)
+	}
+	snap := m.Snapshot().Health
+	v := 5
+	snap.LeaseMinutes = &v
+	if err := m.Configure(snap); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	_, stillThere := m.leases["u1"]
+	m.mu.Unlock()
+	if stillThere {
+		t.Fatal("改了租约时长应清空旧租约（旧时长不再成立）")
+	}
+}
+
+// TestBindClearsLease 改绑定后旧租约必须作废：留着会让 used 计数把一条其实
+// 没人用的节点当成「被租着」，其它账号轮换时避开它，最长一个租约期分布偏斜。
+func TestBindClearsLease(t *testing.T) {
+	m := testManager(t, "")
+	a := addProxy(t, m, "http://127.0.0.1:1080")
+	b := addProxy(t, m, "http://127.0.0.1:1081")
+	healthyNode(m, a)
+	healthyNode(m, b)
+	if _, ok, err := m.selectLocked("u1", "cn"); err != nil || !ok {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	_, had := m.leases["u1"]
+	m.mu.Unlock()
+	if !had {
+		t.Fatal("前提：u1 应有租约")
+	}
+	if err := m.Bind("u1", Binding{Mode: "fixed", ProxyID: b}); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	_, still := m.leases["u1"]
+	m.mu.Unlock()
+	if still {
+		t.Fatal("改绑定后旧租约应作废")
+	}
+}
+
+// TestDistributeClearsLease 批量分配同样要让旧租约作废。
+func TestDistributeClearsLease(t *testing.T) {
+	m := testManager(t, "")
+	a := addProxy(t, m, "http://127.0.0.1:1080")
+	healthyNode(m, a)
+	if _, ok, err := m.selectLocked("u1", "cn"); err != nil || !ok {
+		t.Fatal(err)
+	}
+	if _, err := m.Distribute([]Target{{UID: "u1", Realm: "cn"}}, "", false); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	_, still := m.leases["u1"]
+	m.mu.Unlock()
+	if still {
+		t.Fatal("分配后旧租约应作废")
+	}
+}
+
+// TestPickForLoginCountsLeases 登录按负载挑节点时租约也要算：默认模式就是
+// 「随机 + 租约」，只看固定绑定会得到全 0，新号有 1/3 概率被永久钉在已满载的节点上。
+func TestPickForLoginCountsLeases(t *testing.T) {
+	m := testManager(t, "")
+	a := addProxy(t, m, "http://127.0.0.1:1080")
+	b := addProxy(t, m, "http://127.0.0.1:1081")
+	healthyNode(m, a)
+	healthyNode(m, b)
+	// a 上压 5 条有效租约，b 空载；30 次挑节点一次都不该挑 a。
+	m.mu.Lock()
+	for i := 0; i < 5; i++ {
+		m.leases[string(rune('x'+i))] = lease{proxyID: a, realm: "cn", expires: time.Now().Add(time.Hour)}
+	}
+	m.mu.Unlock()
+	for i := 0; i < 30; i++ {
+		if got := m.PickForLogin(); got == a {
+			t.Fatalf("a 已承载 5 条租约、b 空载，第 %d 次仍挑到 a", i+1)
+		}
+	}
+}
+
+// TestAutoRepairReportsOrphansWithoutCandidates 有孤儿但池里没有启用节点时
+// 必须返回可记录的信号，不能静默返回 0——运维只会看到 503，看不到原因。
+func TestAutoRepairReportsOrphansWithoutCandidates(t *testing.T) {
+	m := testManager(t, "")
+	old := addProxy(t, m, "http://127.0.0.1:1080")
+	other := addProxy(t, m, "http://127.0.0.1:1081")
+	off := false
+	if err := m.Update(other, Input{Enabled: &off}); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	m.data.Bindings["u1"] = Binding{Mode: "fixed", ProxyID: old}
+	m.mu.Unlock()
+	if err := m.Unbind("u1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Delete(old); err != nil {
+		t.Fatal(err)
+	}
+	m.mu.Lock()
+	m.data.Bindings["u1"] = Binding{Mode: "fixed", ProxyID: old}
+	m.mu.Unlock()
+	n, err := m.AutoRepair()
+	if err == nil {
+		t.Fatalf("有孤儿但无启用节点时应报错让调用侧记日志，实际 n=%d err=nil", n)
+	}
+}
