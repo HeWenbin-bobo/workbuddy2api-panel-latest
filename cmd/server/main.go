@@ -759,6 +759,24 @@ func main() {
 		defer close(proxyDone)
 		proxies.Run(proxyCtx)
 	}()
+	// 自动修复：订阅更新会把旧节点换掉，绑在已删节点上的号会自动迁到现有节点。
+	// 节流在 AutoRepair 内部（最小间隔 10 分钟），这里只需按测活节奏轮询。
+	go func() {
+		t := time.NewTicker(time.Minute)
+		defer t.Stop()
+		for {
+			select {
+			case <-proxyCtx.Done():
+				return
+			case <-t.C:
+				if n, err := proxies.AutoRepair(); err != nil {
+					log.Printf("[proxypool] 自动修复绑定失败：%v", err)
+				} else if n > 0 {
+					log.Printf("[proxypool] 订阅/节点变动：%d 个账号的绑定已迁到现有节点", n)
+				}
+			}
+		}
+	}()
 	defer func() { stopProxies(); <-proxyDone }()
 	updateManager.SetRestart(stop)
 	go updateManager.Run(ctx)

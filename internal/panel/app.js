@@ -6185,6 +6185,7 @@ function renderProxies() {
     $('proxyTimeout').value = s.timeout_seconds;
     $('proxyFailures').value = s.failure_threshold;
     $('proxySuccesses').value = s.success_threshold;
+    $('proxyLease').value = s.lease_minutes ?? 30;
   }
 }
 async function loadProxies(quiet = false) {
@@ -6292,6 +6293,9 @@ $('proxyHealthSave').onclick = async () => {
     await api('proxies/health', { method: 'PUT', body: JSON.stringify({
       url: $('proxyHealthURL').value, interval_seconds: Number($('proxyInterval').value), timeout_seconds: Number($('proxyTimeout').value),
       failure_threshold: Number($('proxyFailures').value), success_threshold: Number($('proxySuccesses').value),
+      // 清空输入框时 Number('') = 0，而后端把 0 当「关闭租约」——那正是本次
+      // 要修的回归，且现场只有输入框里一个 0 作证据。空值按默认 30 处理。
+      lease_minutes: $('proxyLease').value === '' ? 30 : Number($('proxyLease').value),
     }) });
     proxySettingsDirty = false;
     toast('测活设置已保存', 'ok');
@@ -6300,6 +6304,36 @@ $('proxyHealthSave').onclick = async () => {
   finally { button.disabled = false; }
 };
 
+// 批量分配出口：把账号摊到**启用**的节点上，写成固定绑定（见 proxypool/distribute.go）。
+// 账号清单由**后端**从账号池取，前端只传范围与是否覆盖——面板一次只渲染一页，
+// 让前端报数会把「分配」变成「只分配当前页」。
+if ($('proxyDistribute')) $('proxyDistribute').onclick = async () => {
+  const button = $('proxyDistribute'), out = $('proxyDistributeResult');
+  const realm = $('proxyDistRealm').value;
+  const overwrite = $('proxyDistOverwrite').value === '1';
+  const scope = realm === '' ? '全部账号' : (realm === 'cn' ? '仅国内版账号' : '仅国际版账号');
+  // 文案必须与 Distribute 的实际行为逐条对上（AGENTS.md 踩坑 1/3：界面说 A、执行做 B
+  // 是本项目零容忍的失败形态）。三件事要说清：候选集只看「启用」不看探测健康、
+  // overwrite 只修复失效绑定、直连不动。
+  const NL = String.fromCharCode(10);
+  if (!confirm('把' + scope + '按「最少账号优先」摊到启用的节点上？' + NL + NL +
+    '候选是「启用」的节点，不看瞬时探测健康——探测抖动不会让号换出口。' + NL +
+    (overwrite
+      ? '只修复绑在已删/停用节点上的号；绑在启用节点上的号不会被动。'
+      : '已有绑定的账号全部保持不动，只分配还没绑定的。') +
+    NL + '显式「直连」与分区默认直连不会被改动。')) return;
+  button.disabled = true;
+  try {
+    const d = await api('proxies/distribute', { method: 'POST', body: JSON.stringify({ realm, overwrite }) });
+    const r = d.result || {};
+    out.textContent = '已分配 ' + (r.assigned || 0) + ' 个 · 跳过 ' + (r.skipped || 0) + ' 个 · 节点 ' + (r.nodes || 0) + ' 条' +
+      (r.warnings || []).map(w => '\n注意：' + w).join('');
+    toast('已分配 ' + (r.assigned || 0) + ' 个账号', 'ok');
+    await loadProxies();
+    await loadOverview(true);
+  } catch (e) { toast('分配失败：' + e.message, 'err'); }
+  finally { button.disabled = false; }
+};
 // realm 级默认出口（issue #39 P3）：账号绑定优先于它，两者都没有才是随机池 / 直连。
 for (const [id, realm] of [['proxyRealmCn', 'cn'], ['proxyRealmGlobal', 'global']]) {
   if (!$(id)) continue;

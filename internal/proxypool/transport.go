@@ -407,6 +407,7 @@ func (m *Manager) Probe(ctx context.Context, id string) error {
 		if h.failures >= settings.FailureThreshold {
 			h.status = "unhealthy"
 			tr.CloseIdleConnections()
+			m.dropLease(id) // 节点挂了，指着它的租约立刻失效，下一个请求重新挑
 		}
 	}
 	m.health[id] = h

@@ -101,3 +101,46 @@ func TestProxyAPIRejectsOversizedBody(t *testing.T) {
 		t.Fatalf("oversized request: %d", rec.Code)
 	}
 }
+
+// TestProxyDistributeEndpoint 批量分配接口：账号清单以服务端池为准，前端只传范围。
+func TestProxyDistributeEndpoint(t *testing.T) {
+	manager, err := proxypool.New(filepath.Join(t.TempDir(), "proxy-pool.json"), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+	accounts := pool.New("")
+	accounts.Add(&auth.Auth{UID: "u1", AccessToken: "t1"})
+	accounts.Add(&auth.Auth{UID: "u2", AccessToken: "t2"})
+	p := New(Config{Pool: accounts, ProxyPool: manager, APIKey: "panel-key"})
+	call := func(method, path, body string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, "/panel/api/"+path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer panel-key")
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, req)
+		return rec
+	}
+	imported := call("POST", "proxies", `{"lines":"http://127.0.0.1:1080\nhttp://127.0.0.1:1081"}`)
+	if imported.Code != 200 {
+		t.Fatalf("import: %d %s", imported.Code, imported.Body.String())
+	}
+	got := call("POST", "proxies/distribute", `{"realm":"","overwrite":false}`)
+	if got.Code != 200 {
+		t.Fatalf("distribute: %d %s", got.Code, got.Body.String())
+	}
+	if n := len(manager.Snapshot().Bindings); n != 2 {
+		t.Fatalf("应给池里两个号都分配，实际 %d 条绑定", n)
+	}
+	// 空池报错要显式（400），不能 200 + 静默 0。
+	empty, _ := proxypool.New("", nil, nil)
+	empty.Close()
+	p2 := New(Config{Pool: accounts, ProxyPool: empty, APIKey: "panel-key"})
+	req := httptest.NewRequest("POST", "/panel/api/proxies/distribute", strings.NewReader(`{}`))
+	req.Header.Set("Authorization", "Bearer panel-key")
+	rec := httptest.NewRecorder()
+	p2.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("无可用节点应 400，实际 %d", rec.Code)
+	}
+}
