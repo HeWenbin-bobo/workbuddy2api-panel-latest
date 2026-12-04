@@ -14,7 +14,7 @@
 | 改冷却 / 熔断 / 封禁判据 | 「账号风控语义」+ `internal/pool/transition.go`（状态机唯一权威） |
 | 查历史缺陷教训 | 「踩过的坑」按编号/函数/错误文本检索，编号不因整理重排 |
 
-> **当前基线**：Go 1.26.10，全部包跑 `go build ./...` + `go test ./...`（421 个 `*_test.go` 遍布 cmd 与 internal 各包）。执行事实以当前代码为准；历史记录用于追溯，不用旧结果替代本轮验收。
+> **当前基线**：Go 1.26.10，全部包跑 `go build ./...` + `go test ./...`（487 个 `*_test.go` 遍布 cmd 与 internal 各包）。执行事实以当前代码为准；历史记录用于追溯，不用旧结果替代本轮验收。
 
 ## 上游边界（红线）
 
@@ -39,7 +39,10 @@
 - `internal/auth` / `internal/httpauth` — 鉴权（面板路由「默认拒绝」，见踩坑 4）
 - `internal/session` — 会话粘性路由：同一会话（conversationId / metadata 键）尽量绑定同一账号，支持从 Redis 恢复绑定（fast-path RLock / 双段分配 / TTL / 持久化）
 - `internal/livecfg` — 热配置
-- `internal/proxypool` — 代理池（全停用时应回落直连，见踩坑 5）
+- `internal/proxypool` — 代理池。查表顺序 **账号绑定 > realm 默认 > 随机池 > 直连**（`selectLocked`）；全停用时回落直连（见踩坑 5）。
+  - `lease.go` — **账号级出口租约**：`random` 绑定的号在 `lease_minutes`（缺键 = 30 分钟）内固定走同一条节点，到期按「被租账号数最少」重挑并尽量避开原节点。节点停用/删除/探测失败/分区默认改动都会立刻失效指向它的租约。租约只存内存，重启重挑。
+  - `distribute.go` — **批量分配出口**（`Distribute`）与**孤儿绑定自动修复**（`AutoRepair`）。分配按「该节点已绑账号数最少」+ UID 排序（同输入同结果）；候选集只看**启用**、不看瞬时探测健康（见踩坑 17）。`overwrite` 的语义是**修复**：只改绑在已删/停用节点上的号，已绑在启用节点上的号重跑不动（见踩坑 14）。`AutoRepair` 每分钟被 `cmd/server/main.go` 调一次、内部节流 10 分钟，只迁「绑到已删节点」的孤儿（停用不迁）。
+  - **启动校验必须容忍孤儿绑定**：订阅更新会把节点整条换掉，落盘的 `fixed` 绑定必然悬空。`New()` 只拒「配置本身写坏」（fixed 缺 proxy_id / random 带 proxy_id / mode 拼错），悬空绑定留给 `AutoRepair`（见踩坑 20）。
 - `internal/safefile` — 原子写文件：tmp + fsync + rename，防止掉电留下长度正确但内容全 0 的文件；`.bak` 保留替换前有效内容
 - `internal/redisstore` — Redis 存储
 - `internal/usage` / `internal/balance` / `internal/credithist` — 用量与积分
@@ -169,7 +172,7 @@ AutoBot（`scripts/autobot.py` + `AutoBot.yml` + `.github/workflows/autobot.yml`
 
 ## 验证与验收
 
-- 改动后至少跑 `go build ./...`；有测试的包跑 `go test ./...`（421 个测试文件，别只跑自己改的那个包）。
+- 改动后至少跑 `go build ./...`；有测试的包跑 `go test ./...`（487 个测试文件，别只跑自己改的那个包）。
 - **本机（Windows / 开发机）没有 Go 工具链，也没有 node**：`go build` / `go test` 必须走 Docker（`golang:1.26` 镜像，实际 1.26.11 满足 `go 1.26.10`）。**不要**因为本机 `go: command not found` 就跳过编译与测试，也不要把「没跑」说成「跑过了」。
 - **用 Docker 跑测试必须装 node，否则前端测试会被静默跳过**：`internal/panel` 有 50 处 `exec.LookPath("node")` 兜底 `t.Skip`，`golang` 官方镜像里**没有 node**，所以裸跑 `go test ./...` 会输出 `ok ... 32s`（退出码 0）却跳过 **60 个测试**（48 个 `TestAppJS*` 前端渲染用例）。先 `apt-get install -y nodejs` 再跑，SKIP 数应降到 1（只剩需要旧版源码的 `TestUpgBinaryUpgradeSmoke`）。
 - **验证要在 Docker 里做、不要把测试脚本落到本机**：脚本走 stdin 传给容器（`docker run -i ... node - <<'EOF'`），源码目录用 `:ro` 只读挂载，产物留在容器 `/tmp`。Windows 下 Git Bash 会把容器内路径 `/src` 改写成 `C:/Program Files/Git/src`，**必须加 `MSYS_NO_PATHCONV=1`**。
@@ -178,6 +181,33 @@ AutoBot（`scripts/autobot.py` + `AutoBot.yml` + `.github/workflows/autobot.yml`
   - 服务默认只绑 `127.0.0.1`，容器内要改 `WB2A_LISTEN=0.0.0.0:7863`（**不是** `LISTEN`——环境变量名以 `cmd/server/config.go` 的 `os.Getenv` 为准，猜错会静默回落配置文件值）。
   - 配置不存在时会**自动生成并写入随机 `api_key`**；脚本里要读回该值再带 `Authorization: Bearer`，否则全是 `invalid_api_key`。
   - 关容器用 `docker rm -f <name>`，冒烟容器命名固定（如 `wb-smoke`）便于清理。
+**远端服务器（Docker 部署）的升级流程**（2026-12-05 实证，服务器 `100.114.203.61`）：
+
+```bash
+# 1) 备份（镜像 tar + 配置 + 账号 + 状态 + 容器 inspect）
+TS=$(date +%Y%m%d%H%M); mkdir -p /root/wb2api-backup-$TS
+cp -a /opt/wb2api-panel/{config.json,auths,data} /root/wb2api-backup-$TS/
+docker inspect wb2api-panel > /root/wb2api-backup-$TS/container-inspect.json
+docker save wb2api-panel:<旧标签> -o /root/wb2api-backup-$TS/image.tar
+
+# 2) 构建（服务器 git/docker/goproxy 都通，直接在上面构建）
+git clone --depth 1 --branch <分支> <repo> /root/wb2api-src && cd /root/wb2api-src
+docker build --build-arg GOPROXY=https://goproxy.cn,direct -t wb2api-panel:new-$TS .
+
+# 3) 切换：旧的改名保留（秒级回滚），新的用**完全相同**的参数起
+docker stop wb2api-panel && docker rename wb2api-panel wb2api-panel-old
+docker run -d --name wb2api-panel --restart unless-stopped --user 10001:10001 \
+  -e TZ=Asia/Shanghai -e WB2A_LISTEN=0.0.0.0:7863 \
+  -p 127.0.0.1:7863:7863 -p <tailscale-ip>:7863:7863 -p 172.17.0.1:7863:7863 \
+  -v /opt/wb2api-panel/auths:/app/auths -v /opt/wb2api-panel/data:/app/data \
+  -v /opt/wb2api-panel/config.json:/app/config.json wb2api-panel:new-$TS
+```
+
+升级后必查：`docker ps` 状态 healthy、启动日志**没有** `Fatal` / `拒绝启动` / `proxy pool: proxy not found`（见踩坑 20）、`GET /panel/api/overview` 的 `version` 变了而 `accounts` 数量与升级前一致、发一个真实 chat 请求确认 200。**升级前必须先把 `docker inspect` 的 Mounts/Env/Ports 抄下来**，`docker run` 的参数要逐字一致（端口有三份绑定、`--user` 与 `WB2A_LISTEN` 都不能漏）。
+
+**远端没有 SSH 时用 QwenPaw**（见踩坑 21）：它在这台服务器上有 `execute_shell_command` 工具，能跑上面全部命令。
+
+
 - **真实浏览器验证用 Playwright，但产物要立刻清掉**：MCP 会把快照/console 日志写到 `.playwright-mcp/`，**快照含页面表单明文**（踩坑 13）。验证完 `rm -rf .playwright-mcp`，该目录已在 `.gitignore`。面板 key 存 `localStorage['wb2api.key']`，注入后重载页面即可免登录。
 - 面板行为改动要实际起服务、开页面做真实渲染冒烟；改判定函数必须对应改 UI 展示，两侧口径一致（见「面板与引擎判据同源」）。
 - 定时任务/签到类改动：核对「企业版 / API Key 账号不签到」之类账号类型分支。
@@ -213,9 +243,9 @@ git push origin "v$VERSION"
 
 ## 踩过的坑（Bug 教训，勿重蹈）
 
-> 编号是历史交叉引用的稳定标识，不因整理而重排。新增教训从当前最大编号 +1 开始（当前下一条为 20）。按函数名、提交号或错误文本全文检索。
+> 编号是历史交叉引用的稳定标识，不因整理而重排。新增教训从当前最大编号 +1 开始（当前下一条为 23）。按函数名、提交号或错误文本全文检索。
 >
-> **分段索引**：1～3 判据同源 / 账号分支｜4～6 鉴权 / 兜底 / 幂等｜7 网络与代理｜8 AutoBot｜9～10 验收假绿（依赖缺失 / ok 不等于做成）｜11～15 并发 / 作用域 / 批量操作与测试有效性｜16～17 随机粒度与判据时效｜18～19 指针字段与文案一致性。
+> **分段索引**：1～3 判据同源 / 账号分支｜4～6 鉴权 / 兜底 / 幂等｜7 网络与代理｜8 AutoBot｜9～10 验收假绿（依赖缺失 / ok 不等于做成）｜11～15 并发 / 作用域 / 批量操作与测试有效性｜16～17 随机粒度与判据时效｜18～19 指针字段与文案一致性｜20～22 配置校验 / 远程部署 / 代理出口真实性。
 
 1. **签到判据两处漂移**（`f6c4a45`）：面板登录入口的签到判据没对齐 `SupportsPersonalGrowth`，同一账号「能不能签到」在 UI 显示和实际执行不一致。**凡「某账号该不该做某事」的判据，只许一份实现，UI 与引擎必须同源。**
 
@@ -254,6 +284,9 @@ git push origin "v$VERSION"
 
 19. **面板文案是「判据」的一部分，不是装饰**（同一轮，代码审查两条 MEDIUM 都是它）：确认框写「已绑定的固定出口会被改写」，而实现是「绑在启用节点上的号一律不动」；文案写「摊到启用且可用」，而实现刻意只看「启用」不看探测健康（该 UI 里「可用」一贯 = 健康）。两处都会让运维做出错误决定——要么怕「全池换 IP」不敢跑本该跑的修复，要么以为会跳过红节点、结果账号被绑到不通的节点上。**改行为时必须回头改所有向用户描述该行为的文字（确认框、note、下拉项、README），逐条对上**，这是踩坑 1/3「界面显示与实际执行不一致」在文案层的同一件事。
 
+20. **「配置校验」把运营常态当损坏，会让进程起不来**（2026-12-05 端到端实测命中）：`proxypool.New()` 原先对每条落盘绑定调 `validateBindingLocked`，而它对 `fixed` 要求 `proxy_id` 指向**现存的**节点。订阅更新会把节点整条换掉（URL 变了就是新 ID），旧绑定必然悬空——这在运营里是常态，不是损坏。结果：换过订阅的服务器**重启直接退出**，报 `proxy pool: proxy not found`，而本可以自动修复它的 `AutoRepair` 根本没机会跑。**校验要分清「配置写坏了」与「配置指向的东西暂时不在了」**：前者拒绝启动，后者留给修复逻辑。现在只拒 `fixed` 缺 `proxy_id`、`random` 带 `proxy_id`、`mode` 拼错三种真损坏。同族：踩坑 17（瞬时状态 vs 配置意图）。
+21. **远程部署前先确认「这台机器能不能被自己连上」，别默认 SSH 可用**（2026-12-05）：远端服务器 `100.114.203.61` 的 22 端口从本机连不上（electerm 走的是别的通道），但同一台机器上有 **QwenPaw**（`http://100.114.203.61:8088`，Web 控制台 + `execute_shell_command` 工具）可以执行任意 shell。**排查「连不上」时先看有没有别的执行通道**（Web 控制台 / agent 工具 / 云厂商 VNC），不要卡在 SSH 上。QwenPaw 的用法：Playwright 打开 → 登录 → 新建对话 → 直接下指令；它的真实 API 前缀是 `/api/`（`/api/chats`、`/api/agents`），token 在 `localStorage.qwenpaw_auth_token`，但**走 UI 更省事**（逆向 API 花的时间远超收益）。
+22. **「配了代理池」不等于「IP 隔离了」——先确认出口是不是真的多个**（2026-12-05）：v2rayA 的 20170/20171/20172 三个端口看起来像三条节点，实测出口 IP **全是 `43.255.191.6`**——它们只是同一个 `v2raya_core` 的三个 inbound，共用一条出站。把 26 个号分配到 3 个「节点」上，风控看到的仍是同一个 IP，而且因为集中反而更显眼。**配代理池前必须验证每个节点的实际出口 IP**（`curl -x <proxy> https://api.ipify.org` 逐个比），不同端口 ≠ 不同出口。另外容器连宿主机代理还有两层坑：`v2raya_core` 只绑 `127.0.0.1`，以及 `-A INPUT ! -i lo -p tcp --dports 20170:20172 -j DROP` 的显式防火墙——后者是**刻意的安全设计**，别为了连通去拆它，改容器 `--network host` 更合适。
 ## 用户偏好
 
 - 中文交流；文档、注释、PR 正文用简体中文（AutoBot 的 PR 按「人和人说话」的方式写）。

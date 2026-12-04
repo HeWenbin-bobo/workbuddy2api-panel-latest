@@ -65,4 +65,6 @@ server.exe
 # 提交即泄密（2026-12-02 安全审查命中）。这类文件只用于本地排查，永不入库。
 .playwright-mcp/
 # OMC 编排运行态（session id / transcript 绝对路径 / 成本 / cwd），同样不入库。
-.omc/
+# 用 **/ 而不是裸 .omc/：裸模式只匹配仓库根，agent 在子目录里跑时会留下
+# internal/panel/.omc/ 这种没人管的残留（2026-12-05 整理时清掉过一份）。
+**/.omc/
