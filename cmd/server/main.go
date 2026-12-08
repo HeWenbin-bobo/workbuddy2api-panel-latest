@@ -2,6 +2,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -30,12 +31,14 @@ import (
 	"github.com/misakano7545/workbuddy2api-panel/internal/panel"
 	"github.com/misakano7545/workbuddy2api-panel/internal/pool"
 	"github.com/misakano7545/workbuddy2api-panel/internal/proxypool"
+	"github.com/misakano7545/workbuddy2api-panel/internal/quotascan"
 	"github.com/misakano7545/workbuddy2api-panel/internal/redisstore"
 	"github.com/misakano7545/workbuddy2api-panel/internal/reqlog"
 	"github.com/misakano7545/workbuddy2api-panel/internal/safefile"
 	"github.com/misakano7545/workbuddy2api-panel/internal/scheduler"
 	"github.com/misakano7545/workbuddy2api-panel/internal/server"
 	"github.com/misakano7545/workbuddy2api-panel/internal/session"
+	"github.com/misakano7545/workbuddy2api-panel/internal/taskhist"
 	"github.com/misakano7545/workbuddy2api-panel/internal/updater"
 	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 	"github.com/misakano7545/workbuddy2api-panel/internal/usage"
@@ -272,10 +275,11 @@ func main() {
 	}
 	if cfg.SessionSticky.Enabled {
 		sessRouter = session.New(session.Config{
-			TTL:        cfg.SessionTTL,
-			GCInterval: cfg.SessionGCInterval,
-			Store:      store,
-			Available:  p.AvailableUIDs,
+			TTL:          cfg.SessionTTL,
+			GCInterval:   cfg.SessionGCInterval,
+			HistoryDepth: cfg.SessionSticky.HistoryDepth,
+			Store:        store,
+			Available:    p.AvailableUIDs,
 			// realm 感知闭包：带前缀模型名按 realm 过滤可用账号（跨 realm 不泄漏）；
 			// 裸名走 cn（现状零回归）。闭包内部 resolveModel 剥前缀，再按 realm 过滤。
 			AvailableForModel: realmAwareAvailableForModel(p),
@@ -338,11 +342,18 @@ func main() {
 	up.HTTP.Timeout = time.Duration(cfg.Upstream.TimeoutSeconds) * time.Second
 	// 聊天 SSE 首字节前（响应头）上限：cfg 已 normalize（缺省回落 timeout_seconds）。
 	up.HeaderTimeout = time.Duration(cfg.Upstream.HeaderTimeoutSeconds) * time.Second
+	// 按模型的首字节上限（键可带 realm: 前缀）。为空时全部回落 HeaderTimeout。
+	up.SetModelHeaderTimeouts(cfg.ModelHeaderTimeoutDurations())
 	if tr, ok := up.ChatHTTP.Transport.(*http.Transport); ok {
-		tr.ResponseHeaderTimeout = up.HeaderTimeout
+		// 0 = 交给请求级定时器（ChatStreamContext），否则慢模型的 600s 会先被
+		// 全局值掐掉；短 RPC 仍由 HTTP.Timeout 约束，不受影响。
+		tr.ResponseHeaderTimeout = 0
 	}
 	// 聊天 SSE 流中空闲上限（S3 空闲监控读取）。
 	up.IdleTimeout = time.Duration(cfg.Upstream.IdleTimeoutSeconds) * time.Second
+	// 连接池按凭据隔离：默认开（nil = 开）。关掉即回落单池，见 upstream.connPool。
+	connPoolOn := cfg.Upstream.ConnPoolPerCredential == nil || *cfg.Upstream.ConnPoolPerCredential
+	up.ConfigureConnPool(connPoolOn, cfg.Upstream.ConnPoolMaxIdentities, cfg.Upstream.ConnPoolIdleSeconds)
 	proxies, err := proxypool.New(stateSibling(cfg.StateFile, "proxy-pool.json"),
 		up.HTTP.Transport.(*http.Transport), upstream.NewDNSDialer(cfg.DNSServers))
 	if err != nil {
@@ -372,7 +383,7 @@ func main() {
 	}
 	if cfg.Features.SanitizeBlacklistFingerprints {
 		if cfg.Features.SanitizeBrandScope == "identity" {
-			log.Printf("指纹脱敏已启用；品牌词规则仅作用于 system/developer（features.sanitize_brand_scope=identity）")
+			log.Printf("指纹脱敏已启用；品牌词规则仅作用于 system/developer 与工具描述（features.sanitize_brand_scope=identity）")
 		} else {
 			log.Printf("指纹脱敏已启用；品牌词规则作用于所有消息角色（features.sanitize_brand_scope=all）")
 		}
@@ -403,8 +414,24 @@ func main() {
 
 	// 余额采样记录器：与 state 文件同目录（路径由 state 推出，不加配置项）。
 	// 采样动作挂在余额刷新之后（见 internal/scheduler），这里只管装配与落盘生命周期。
+	// 主动配额扫描状态机：只在开关打开时装配（真计费，必须显式 opt-in）。
+	// 路径与 state 同目录；关掉时不建实例，各调用点判 nil 即静默跳过。
+	var quotaScan *quotascan.Recorder
+	if cfg.Pool.QuotaScanEnabled {
+		quotaScan = quotascan.Open(stateSibling(cfg.StateFile, "quota_scan.json"))
+		defer quotaScan.Close()
+		log.Printf("[quotascan] 主动配额扫描已启用: %s（%s）",
+			stateSibling(cfg.StateFile, "quota_scan.json"), quotaScan.Describe())
+	}
 	balPath := stateSibling(cfg.StateFile, "balance_history.json")
 	bal := balance.New(balPath)
+	// 任务历史：一行一次真实尝试（见 internal/taskhist）。与 state.json 同目录，
+	// 改 state_file 时历史目录跟着走，不需要额外配置项。
+	taskHistPath := stateSibling(cfg.StateFile, "task-history")
+	taskHist := taskhist.Open(taskHistPath, taskhist.DefaultDays, taskhist.DefaultMaxLines)
+	if taskHist != nil {
+		log.Printf("[taskhist] 任务历史已启用: %s（保留 %d 天）", taskHistPath, taskhist.DefaultDays)
+	}
 	bal.Start()
 	defer bal.Stop()
 	log.Printf("[balance] 余额趋势采样已启用: %s 每 %v 一点（%s）", balPath, balance.Interval(), bal.Describe())
@@ -419,6 +446,13 @@ func main() {
 		GrowthHours:    cfg.Schedule.GrowthHours,
 		// 余额采样记录器：挂在余额刷新之后（scheduler 内），nil = 不采样。
 		Balance: bal,
+		Tasks:   taskHist,
+		// 主动配额扫描：nil = 关闭。周期由 SetQuotaScanInterval 在下面设（0 = 关闭）。
+		QuotaScan:           quotaScan,
+		QuotaScanModels:     cfg.Pool.QuotaScanModels,
+		QuotaScanBatch:      cfg.Pool.QuotaScanBatch,
+		QuotaScanMaxFails:   cfg.Pool.QuotaScanMaxFails,
+		QuotaScanMaxPerAcct: 8,
 		// 快过期积分优先消耗：签到/余额刷新按此窗口分桶（issue:积分过期）。
 		ExpiringSoonWindow:  cfg.ExpiringSoonDur,
 		CheckinDisabled:     !cfg.Schedule.CheckinEnabled,
@@ -438,6 +472,13 @@ func main() {
 		// 启动补跑去重：与 state.json 同目录，重启多次只在当天补一轮。
 		RunStampFile: filepath.Join(filepath.Dir(cfg.StateFile), "task-runs.json"),
 	})
+	// 扫描周期：0 = 关闭（开关关着时也不启动）。热改走同一入口。
+	if cfg.Pool.QuotaScanEnabled {
+		sch.SetQuotaScanInterval(time.Duration(cfg.Pool.QuotaScanIntervalMinutes) * time.Minute)
+		schedulerCtx, cancelScheduler := context.WithCancel(context.Background())
+		defer cancelScheduler()
+		sch.StartQuotaScan(schedulerCtx)
+	}
 	switch {
 	case !cfg.Schedule.CheckinEnabled:
 		log.Printf("签到已禁用（schedule.checkin_enabled=false）")
@@ -521,6 +562,8 @@ func main() {
 		AllowedModels:    allowedModels,
 		AllowlistEnabled: allowlistEnabled,
 		ModelAliases:     livecfg.NormalizeModelAliases(cfg.Models.Aliases),
+		// 裸名域偏好（issue #320）：默认空 = 裸名固定走 cn（现状零变化）。
+		BareRealm: cfg.Models.BareRealm,
 		// 入站 IP 黑名单（security.ip_blacklist，issue #244）：命中即在入口 403。
 		IPBlacklist: livecfg.NormalizeIPBlacklist(cfg.Security.IPBlacklist),
 		// 模型降级路由表（pool.model_fallback）：6004 限流时同账号改用等价模型。
@@ -588,6 +631,21 @@ func main() {
 		ModelLimits: modelLimits,
 		// 余额趋势采样记录器：nil 时该视图返回 501。
 		Balance: bal,
+		// 任务历史（签到/活跃/旅行等一行一次真实尝试）：nil 时 /panel/api/tasks 返回 501。
+		Tasks: taskHist,
+		// 主动配额扫描：nil 时视图降级为「未启用」，手动触发返回 501。
+		QuotaScan: quotaScan,
+		// RunQuotaScan 手动跑一轮（面板按钮）。sch 为 nil 时返回 0，不报错——
+		// 面板只管展示「跑了 0 条」，不必区分「没调度器」和「没有到期线」。
+		RunQuotaScan: func() int {
+			if sch == nil {
+				return 0
+			}
+			return sch.RunQuotaScanOnce(context.Background())
+		},
+		QuotaScanEnabled:         func() bool { return quotaScan != nil },
+		QuotaScanIntervalMinutes: cfg.Pool.QuotaScanIntervalMinutes,
+		QuotaScanBatch:           cfg.Pool.QuotaScanBatch,
 		// 后台任务的自动触发开关与成长任务排程共用热配置（schedule.growth_enabled）。
 		AutoTasksEnabled: sch.GrowthEnabled,
 		AuthDir:          cfg.AuthDir,
@@ -674,18 +732,19 @@ func main() {
 	// MCP serverInfo.version 与面板 /status 用同一个版本串（本地构建是 dev）。
 	server.BuildVersion = appVersion
 	gw = server.NewHandler(server.Config{
-		Pool:         p,
-		Upstream:     up,
-		APIKey:       cfg.APIKey,
-		Session:      sessRouter,
-		StickyCount:  sessCount,
-		RedisMode:    redisMode,
-		SoftCooldown: cfg.SoftRateDur,
-		Panel:        pn,
-		Live:         live,
-		Usage:        rec,
-		RequestLog:   requestLog,
-		PromptMode:   cfg.Prompt.Mode,
+		Pool:              p,
+		Upstream:          up,
+		APIKey:            cfg.APIKey,
+		Session:           sessRouter,
+		StickyCount:       sessCount,
+		StickyMaxMessages: cfg.SessionSticky.MaxMessages,
+		RedisMode:         redisMode,
+		SoftCooldown:      cfg.SoftRateDur,
+		Panel:             pn,
+		Live:              live,
+		Usage:             rec,
+		RequestLog:        requestLog,
+		PromptMode:        cfg.Prompt.Mode,
 		// 模型降级路由表：读 live 快照（支持面板热更，改完即生效、无需重启）。
 		ModelFallback: func() map[string]string { return live.Load().ModelFallback },
 		// 模型限流映射 tracker：本地强制（选号前判定）与降级链都走它（nil = 未启用）。
@@ -755,8 +814,21 @@ func main() {
 	modelLimits.Start(ctx)
 	proxyCtx, stopProxies := context.WithCancel(ctx)
 	proxyDone := make(chan struct{})
+	defer func() { stopProxies(); <-proxyDone }()
+	// 首轮探测起在所有会经代理的启动路径之前（issue #340）：重启后此刻一个 healthy 都没有，
+	// 而 warm、billing 启动刷新、真实入站都赶在这次探测之前——billing 刷 WARN、入站 503。
+	// 屏障本身在 proxypool 的选号处（route 会等这一轮），这里只保证「探测在跑」这个标记
+	// 早于排程起手；周期探测必须等 CheckAll 回来才起（issue #330：Run 第一轮会把 attemptedAt
+	// 为零的节点置 checking，而 Probe 撞上 checking 直接返回 nil，CheckAll 因此瞬间返回）。
+	// warm 也挂在这一轮之后：倍率只在 FetchModels/FetchGlobalModelInfos 成功时填充，重启后
+	// 到首次访问模型目录之前 ModelRate 恒返回空串，积分兜底在这段空窗期形同虚设（实测
+	// 重启 2 分钟后 97 分的账号打收费模型归零）。异步执行，失败仅记日志。
 	go func() {
 		defer close(proxyDone)
+		probeCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		proxies.CheckAll(probeCtx)
+		cancel()
+		go warmModelRates(ctx, up, p)
 		proxies.Run(proxyCtx)
 	}()
 	// 自动修复：订阅更新会把旧节点换掉，绑在已删节点上的号会自动迁到现有节点。
@@ -777,7 +849,6 @@ func main() {
 			}
 		}
 	}()
-	defer func() { stopProxies(); <-proxyDone }()
 	updateManager.SetRestart(stop)
 	go updateManager.Run(ctx)
 	// 账号目录热重载（issue #199）：外部同步进来的 auths/*.json 不必重启进程即可入池，
@@ -803,22 +874,26 @@ func main() {
 	if cfg.Schedule.WindowProbeEnabled {
 		sch.StartModelWindowProbe(ctx)
 	}
+	// 告警监视器恒建：认证审计的 Notify 也走它；Enabled=false 时 Run/Notify 都是空操作。
+	mon := alert.New(alert.Config{
+		Enabled:          cfg.Alerting.Enabled,
+		WebhookURL:       cfg.Alerting.WebhookURL,
+		Secret:           cfg.Alerting.Secret,
+		Interval:         time.Duration(cfg.Alerting.IntervalSeconds) * time.Second,
+		Timeout:          time.Duration(cfg.Alerting.TimeoutSeconds) * time.Second,
+		StartupGrace:     time.Duration(cfg.Alerting.StartupGraceSeconds) * time.Second,
+		MinHealthyCN:     cfg.Alerting.MinHealthyCN,
+		MinHealthyGlobal: cfg.Alerting.MinHealthyGlobal,
+		RecoverHealthy:   cfg.Alerting.RecoverHealthy,
+		BreakerThreshold: cfg.Alerting.BreakerThreshold,
+		ForTicks:         cfg.Alerting.ForTicks,
+		ClearTicks:       cfg.Alerting.ClearTicks,
+		SendResolve:      cfg.Alerting.SendResolve,
+	}, alertSource{pool: p, h: gw})
+	// 认证债务审计：5 分钟一次，状态变化才打日志/推送。重登、封禁、RT 失效倒计时
+	// 都从这里出，不再要求运维盯面板。
+	go authAudit(ctx, p, mon)
 	if cfg.Alerting.Enabled {
-		mon := alert.New(alert.Config{
-			Enabled:          true,
-			WebhookURL:       cfg.Alerting.WebhookURL,
-			Secret:           cfg.Alerting.Secret,
-			Interval:         time.Duration(cfg.Alerting.IntervalSeconds) * time.Second,
-			Timeout:          time.Duration(cfg.Alerting.TimeoutSeconds) * time.Second,
-			StartupGrace:     time.Duration(cfg.Alerting.StartupGraceSeconds) * time.Second,
-			MinHealthyCN:     cfg.Alerting.MinHealthyCN,
-			MinHealthyGlobal: cfg.Alerting.MinHealthyGlobal,
-			RecoverHealthy:   cfg.Alerting.RecoverHealthy,
-			BreakerThreshold: cfg.Alerting.BreakerThreshold,
-			ForTicks:         cfg.Alerting.ForTicks,
-			ClearTicks:       cfg.Alerting.ClearTicks,
-			SendResolve:      cfg.Alerting.SendResolve,
-		}, alertSource{pool: p, h: gw})
 		go mon.Run(ctx)
 		// 排程轮次结果汇总的推送出口（告警 webhook 同一条管道；未启用则只落面板日志）。
 		pn.SetNotifier(mon.Notify)
@@ -833,14 +908,6 @@ func main() {
 		go gw.WatchCatalog(ctx, time.Duration(cfg.Watchdog.IntervalSeconds)*time.Second, nil)
 		log.Printf("watchdog: 上游目录监控开（未配置 alerting，仅写日志），每 %ds", cfg.Watchdog.IntervalSeconds)
 	}
-
-	// 启动即预热模型积分倍率表：倍率只在 FetchModels/FetchGlobalModelInfos 成功时
-	// 填充（两者均懒触发），重启后到首次 /v1/models 或面板模型页被访问之前，
-	// ModelRate 恒返回空串——积分保底的目录兜底在这段空窗期内形同虚设，触底号
-	// 会被当成「收费未知」放行并打穿（实测：重启后 2 分钟，97 分的账号打收费
-	// 模型归零；倍率表当时尚未建立）。
-	// 异步执行：不阻塞监听启动；失败仅记日志（下一轮懒触发或本轮重试仍可补上）。
-	go warmModelRates(ctx, up, p)
 
 	// 诊断用：WB2API_PPROF=127.0.0.1:6060 时另起一个只跑 pprof 的监听。
 	// 默认不开启（不设环境变量就完全没有这个监听），供「并发一高就降速」这类
@@ -910,7 +977,7 @@ func main() {
 	}
 	log.Print(listenBanner(cfg.Listen, loadedFrom, cfg.APIKey))
 	panelURL := "http://127.0.0.1" + panelListenPath(cfg.Listen) + "/panel/"
-	go startDesktop(ctx, stop, panelURL, desktopStatsFor(p, rec))
+	go startDesktop(ctx, stop, panelURL, desktopStatsFor(p, rec), cfg.AuthDir)
 	if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 		p.Flush() // 监听失败时信号路径不会跑：这里同样兜底落盘再退
 		log.Fatalf("http: %v", err)
@@ -1128,10 +1195,13 @@ func derefBool(v *bool, fallback bool) bool {
 
 func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up *upstream.Client, sch *scheduler.Scheduler, gw *server.Handler, pn *panel.Panel, running ...*Config) ([]string, error) {
 	// 1) 解析原始 JSON 为 map（保留用户手写的未知键），再叠加面板提交的键。
+	// BOM 在这里剥：这里用 os.ReadFile 直读、不过 safefile.Read；ParseConfig
+	// 内部也剥一次（双保险），但 Unmarshal 用的这份必须本处先剥。
 	oldRaw, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("read current config: %w", err)
 	}
+	oldRaw = bytes.TrimPrefix(oldRaw, []byte{0xEF, 0xBB, 0xBF})
 	// 重启清单的比较基线：优先用「运行中配置」（含 env 覆盖与启动归一化）；
 	// 未传入（测试/旧调用）时退化为磁盘旧值。见 restartRequiredFields。
 	previous, err := ParseConfig(oldRaw)
@@ -1221,6 +1291,8 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		AllowedModels:    newAllowedModels,
 		AllowlistEnabled: newAllowlistEnabled,
 		ModelAliases:     livecfg.NormalizeModelAliases(newCfg.Models.Aliases),
+		// 裸名域偏好热生效（issue #320）：面板保存即重建快照。
+		BareRealm: newCfg.Models.BareRealm,
 		// 入站 IP 黑名单（issue #244）：面板保存即热生效。
 		IPBlacklist: livecfg.NormalizeIPBlacklist(newCfg.Security.IPBlacklist),
 		// 思考档位策略镜像：与 up.SetEffortPolicy 同批热更新，面板立即回显新生效值。
@@ -1247,6 +1319,8 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	}
 	// 思考档位策略热生效：改默认档 / 切换客户端优先或作用域后，下一次 chat 即按新策略。
 	up.SetEffortPolicy(effortPolicyOf(newCfg))
+	newConnPoolOn := newCfg.Upstream.ConnPoolPerCredential == nil || *newCfg.Upstream.ConnPoolPerCredential
+	up.ConfigureConnPool(newConnPoolOn, newCfg.Upstream.ConnPoolMaxIdentities, newCfg.Upstream.ConnPoolIdleSeconds)
 	p.SetBreaker(newCfg.Pool.BreakerThreshold, newCfg.BreakerCooldownDur, newCfg.BreakerCooldownMaxD)
 	p.SetMaxInFlight(newCfg.Pool.MaxInFlight)
 	p.SetMaxInFlightGlobal(newCfg.Pool.MaxInFlightGlobal)
@@ -1254,6 +1328,11 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	p.SetSoftRateMax(newCfg.SoftRateMaxDur)
 	p.SetCostExploreInterval(newCfg.CostExploreIntervalDur) // costTier 探索窗口热生效（0 关停）
 	p.SetBalanceWindow(newCfg.BalanceWindowDur)             // 窗口用量调度热生效（0 关停）
+	// 主动配额扫描周期热生效：0 = 关闭。开关本身要重启（要建/销毁状态机），
+	// 周期与批量只改节流，随时可改。
+	if newCfg.Pool.QuotaScanEnabled {
+		sch.SetQuotaScanInterval(time.Duration(newCfg.Pool.QuotaScanIntervalMinutes) * time.Minute)
+	}
 	p.SetCreditFloor(newCfg.Pool.CreditFloor)               // 积分保底热生效（0 = 关闭）
 	p.SetCreditFloorMaxRate(newCfg.Pool.CreditFloorMaxRate) // 保底倍率上限热生效（0 = 严格模式）
 	p.SetWeights(newCfg.Pool.IdleWeightPerHour, newCfg.Pool.IdleWeightMax)
@@ -1354,6 +1433,9 @@ func restartRequiredFields(current, next *Config) []string {
 	changed("session_sticky.enabled", current.SessionSticky.Enabled, next.SessionSticky.Enabled)
 	changed("session_sticky.ttl", current.SessionTTL, next.SessionTTL)
 	changed("session_sticky.gc_interval", current.SessionGCInterval, next.SessionGCInterval)
+	// 这两项只在装配期读取（session.New / NewHandler），热更新不会生效，必须提示重启。
+	changed("session_sticky.history_depth", current.SessionSticky.HistoryDepth, next.SessionSticky.HistoryDepth)
+	changed("session_sticky.max_messages", current.SessionSticky.MaxMessages, next.SessionSticky.MaxMessages)
 	changed("admin", current.Admin, next.Admin)
 	changed("metrics", current.Metrics, next.Metrics)
 	changed("alerting", current.Alerting, next.Alerting)
