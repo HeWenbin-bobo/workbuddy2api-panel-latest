@@ -69,3 +69,6 @@ server.exe
 # 用 **/ 而不是裸 .omc/：裸模式只匹配仓库根，agent 在子目录里跑时会留下
 # internal/panel/.omc/ 这种没人管的残留（2026-12-05 整理时清掉过一份）。
 **/.omc/
+# remember 插件的会话记忆（.remember/ 自带 `*` 忽略，这里显式声明一遍，
+# 防止将来那个 .gitignore 被删掉时把整目录记忆意外提交）。
+**/.remember/

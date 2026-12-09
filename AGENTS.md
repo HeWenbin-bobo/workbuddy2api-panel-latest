@@ -13,8 +13,12 @@
 | 发版本 | 「版本发布」（时间标签，禁打 v1.x） |
 | 改冷却 / 熔断 / 封禁判据 | 「账号风控语义」+ `internal/pool/transition.go`（状态机唯一权威） |
 | 查历史缺陷教训 | 「踩过的坑」按编号/函数/错误文本检索，编号不因整理重排 |
+| 合并上游更新 | 「Git / GitHub 协作规则」→「合并上游更新」（含语义冲突核查清单） |
+| 验证 / 起服务 / 跑测试 | 「验证与验收」（Docker、node、GOPROXY、浏览器冒烟的具体命令与坑） |
 
-> **当前基线**：Go 1.26.10，全部包跑 `go build ./...` + `go test ./...`（487 个 `*_test.go` 遍布 cmd 与 internal 各包）。执行事实以当前代码为准；历史记录用于追溯，不用旧结果替代本轮验收。
+> **当前基线**：Go 1.26.10，全部包跑 `go build ./...` + `go test ./...`（518 个 `*_test.go` 遍布 cmd 与 internal 各包）。执行事实以当前代码为准；历史记录用于追溯，不用旧结果替代本轮验收。
+
+> **当前进度（2026-12-09）**：已合入上游 `misakano7545/workbuddy2api-panel` 截至 `6716d53` 的全部 65 个提交（上游 0 落后）。本地相对上游多出的功能：域级派发闸（`hold401.go` + `restrict.go` 的 401 失效潮 / 11140 连坐）、代理出口租约与批量分配（`lease.go` / `distribute.go`）、数据竞争修复（`*Value()` 访问器）、协议层三处静默丢内容修复、安全加固（弱密钥拒启动 / 配置回显脱敏 / 面板限流）。上游本轮带来的能力：连接池按凭据隔离、任务历史、主动额度扫描（默认关）、裸名域偏好、MRU 会话粘性、按模型首字节超时、`/healthz/auth` 与 `/healthz/proxy`。
 
 ## 上游边界（红线）
 
@@ -31,27 +35,41 @@
 
 ### 核心包（internal/）
 
-- `internal/server` — HTTP 服务与路由（OpenAI / Anthropic 兼容端点）。含 MCP 端点 `mcp.go`（`POST /mcp`，JSON-RPC 2.0 纯 POST，工具复用网关自己的 handler）、3D 端点 `three_d.go`、11140 风控连坐 `restrict.go`、401 失效潮连坐 `hold401.go`（`HoldView` / `HoldsSnapshot` / `ReleaseHold` / `SetHolds` 都在这两个文件里）、首帧保活 `headkeepalive.go`
-- `internal/upstream` — 上游 API 适配、连接复用、TLS 指纹（`testdata/` 有钉行为的测试）。`three_d*.go`（3D + TC3 签名与临时云凭证签发）、`campaign.go`（运营活动）、`sse_frame_split.go`（逐帧拆分）、`checkin_receipt.go`（签到回执）
+- `internal/server` — HTTP 服务与路由（OpenAI / Anthropic 兼容端点）。含 MCP 端点 `mcp.go`（`POST /mcp`，JSON-RPC 2.0 纯 POST，工具复用网关自己的 handler）、3D 端点 `three_d.go`、11140 风控连坐 `restrict.go`、401 失效潮连坐 `hold401.go`（`HoldView` / `HoldsSnapshot` / `ReleaseHold` / `SetHolds` 都在这两个文件里）、首帧保活 `headkeepalive.go`、裸名域偏好 `realmroute.go`（`models.bare_realm` 的纯判定）、选号失败归因 `noselect.go`（域级闸优先于一切按号归因）
+- `internal/upstream` — 上游 API 适配、连接复用、TLS 指纹（`testdata/` 有钉行为的测试）。`three_d*.go`（3D + TC3 签名与临时云凭证签发）、`campaign.go`（运营活动）、`sse_frame_split.go`（逐帧拆分）、`checkin_receipt.go`（签到回执）、**`connpool.go`（出站连接池按账号凭据隔离，默认开：同一 TCP/TLS 上不出现两个 Authorization）**、`verify.go` 的 `RefreshDeadKind`（refresh 失败按原文归成 revoked/expired/12153/gateway401）
 - `internal/pool` — 账号池轮转、熔断与冷却、会话粘性。`SetBreaker(threshold, cooldown, cooldownMax)` 注入熔断参数（非正值保留默认）；`model_cooldowns` 持久化到 `state.json` 跨重启。**`transition.go` 是账号状态机唯一权威（见「账号风控语义」）；`modelrules.go` 是模型规则（deny 优先于 allow 与自动冷却）**。`SetRealmHold(fn)` 注入域级派发闸（`realmHeldLocked` 在 `pick` / `PickByUIDForModel` 最前面判，命中即返回 nil）——新增端点只要走这两个选号入口就自动受闸，不必各自接线
 - `internal/panel` — Web 管理面板（账号、配置、签到/成长任务入口、锁池表与降级标注）。`reload.go`（账号目录热重载，七道护栏）、`tasklive.go`（实时任务卡）、`modelrules.go`、`campaign.go`、`app.js`（前端逻辑全在这里，Go 编译器不检查它）
-- `internal/scheduler` — 定时签到 / 活跃 / 旅行 / 保活。`checkin_retry.go`（补签退避）、`windowprobe.go`（额度窗口探针）
-- `internal/auth` / `internal/httpauth` — 鉴权（面板路由「默认拒绝」，见踩坑 4）
-- `internal/session` — 会话粘性路由：同一会话（conversationId / metadata 键）尽量绑定同一账号，支持从 Redis 恢复绑定（fast-path RLock / 双段分配 / TTL / 持久化）
+- `internal/scheduler` — 定时签到 / 活跃 / 旅行 / 保活。`checkin_retry.go`（补签退避）、`windowprobe.go`（额度窗口探针）、`quotascan_probe.go`（主动额度扫描的调度接线）。**任务历史与配额扫描都经这里写**：`Tasks *taskhist.Store` 与 `QuotaScan *quotascan.Recorder` 为 nil 时静默跳过，别假设它们一定装配了。
+- `internal/auth` / `internal/httpauth` — 鉴权（面板路由「默认拒绝」，见踩坑 4）。**`Auth` 的字段读写必须走加锁访问器**（`NicknameValue()` / `ExpiresAtValue()` / `AccessTokenValue()` / `DomainValue()` / `RefreshTokenValue()`）：`a.mu` 与 `p.mu` 是两层锁，只持 `p.mu` 时直读 `a.Nickname` 这类 string 字段可能撕裂（2026-12-03 实测，见「合并上游更新」的语义冲突清单）。
+- `internal/session` — 会话粘性路由：同一会话（conversationId / metadata 键）尽量绑定同一账号，支持从 Redis 恢复绑定（fast-path RLock / 双段分配 / TTL / 持久化）。**绑定已从单值改为 MRU 候选列表**（`history_depth` 默认 3）：降级只把号后移（`Demote`）而不解绑，保留暖号以便复用上游 prompt 缓存；`max_messages` 可让超长请求不参与粘性。
 - `internal/livecfg` — 热配置
+- `internal/taskhist` — **账号每日任务的结构化历史**（一行一次真实尝试，落盘可查）。三个硬约束：只记运维元数据不记凭证、写盘失败不能拖垮签到主流程、门控跳过与纯读轮询不入表。`Open` 返回 nil 时各调用点静默跳过。
+- `internal/quotascan` — **上游模型额度的主动扫描**（真计费请求，**默认关闭**，`quota_scan_*`）。与 `windowprobe` 的分工：探针管「已知满了、等开窗」，扫描管「不知道满没满、打一枪」。
+- `internal/jsonscan` — 零分配 JSON 局部扫描（如 `CountMessages` 数顶层 messages 数组，超限即停）
 - `internal/proxypool` — 代理池。查表顺序 **账号绑定 > realm 默认 > 随机池 > 直连**（`selectLocked`）；全停用时回落直连（见踩坑 5）。
   - `lease.go` — **账号级出口租约**：`random` 绑定的号在 `lease_minutes`（缺键 = 30 分钟）内固定走同一条节点，到期按「被租账号数最少」重挑并尽量避开原节点。节点停用/删除/探测失败/分区默认改动都会立刻失效指向它的租约。租约只存内存，重启重挑。
   - `distribute.go` — **批量分配出口**（`Distribute`）与**孤儿绑定自动修复**（`AutoRepair`）。分配按「该节点已绑账号数最少」+ UID 排序（同输入同结果）；候选集只看**启用**、不看瞬时探测健康（见踩坑 17）。`overwrite` 的语义是**修复**：只改绑在已删/停用节点上的号，已绑在启用节点上的号重跑不动（见踩坑 14）。`AutoRepair` 每分钟被 `cmd/server/main.go` 调一次、内部节流 10 分钟，只迁「绑到已删节点」的孤儿（停用不迁）。
   - **启动校验必须容忍孤儿绑定**：订阅更新会把节点整条换掉，落盘的 `fixed` 绑定必然悬空。`New()` 只拒「配置本身写坏」（fixed 缺 proxy_id / random 带 proxy_id / mode 拼错），悬空绑定留给 `AutoRepair`（见踩坑 20）。
-- `internal/safefile` — 原子写文件：tmp + fsync + rename，防止掉电留下长度正确但内容全 0 的文件；`.bak` 保留替换前有效内容
+- `internal/safefile` — 原子写文件：tmp + fsync + rename，防止掉电留下长度正确但内容全 0 的文件；`.bak` 保留替换前有效内容。**读取时剥 UTF-8 BOM**（Windows 记事本保存的 JSON 会带 `﻿`，否则 `json.Unmarshal` 直接报错）
+- `internal/cst` — 固定 UTC+8：上游「自然日」的唯一定义（额度、签到、每日活跃、积分到期都按北京时间切日；网关可能跑在任意时区）。
+- `internal/loginsite` — 官方登录站点表与登录协议常量（对齐 CodeBuddy CLI 的 product.json 域表与 auth 码表），设备授权链路有多个调用方。
+- `internal/prompt` — 网关自有系统提示词：内置默认 + 文件覆盖 + 降级中性提示词。
+- `internal/ratelimit` — 模型限流映射与分类汇总别名的处理。
+- `internal/media` — 上游产出图片的本地后处理（目前只有「裁掉右下角水印」，默认关闭）。
+- `internal/debugcap` — 一次性取证落盘（JSONL）。**默认完全不启用**：不设 `WB2API_CAPTURE_DIR` 就没有任何 IO。
+- `internal/probe` — 真机测量工具（如跨账号前缀缓存是否共享、issue #169 的测量）。
 - `internal/redisstore` — Redis 存储
 - `internal/usage` / `internal/balance` / `internal/credithist` — 用量与积分
-- `internal/alert` / `internal/reqlog` / `internal/logfmt` — 告警、请求日志
+- `internal/alert` / `internal/reqlog` / `internal/logfmt` — 告警、请求日志（`logfmt.Truncate` 按字节安全截断，中文不会被切坏）
 - `internal/updater` — 自更新
 
 ### 脚本与 CI
 
-- `scripts/` — Python 辅助脚本：`autobot.py` / `acp_run.py`（AutoBot 流水线）、`probe_active.py` / `probe_max_tokens.py`（探针）、`task_*.py`（成长任务，公共逻辑在 `task_common.py`，含 `time.sleep(gap)` 节流）
+- `scripts/` — Python 辅助脚本，按前缀分类（**新增脚本沿用这些前缀，别再引入新的命名风格**）：
+  - `autobot.py` / `acp_run.py` / `autobot_test.py` — AutoBot 流水线与 ACP 会话；`autobot_test.py` 是分片预算自检，CI 里 3 秒跑完
+  - `probe_active.py` / `probe_max_tokens.py` — 上游探针（活跃上报 / 最大 token）
+  - `task_*.py` — 一次性积分任务（`task_common.py` 是共享库，含 `time.sleep(gap)` 节流）
+  - `cache_audit.py` — 按输入大小审计上游前缀缓存命中率
 - `.github/workflows/` — `autobot.yml`（每日差异分析，已停每日定时、只留手动触发）、`binaries.yml`（`v*` 标签触发构建发布）、`docker-ghcr.yml`
 - 根目录 `AutoBot.yml` — AutoBot 流水线配置（第 132 行起「硬禁项」段：给执行者的线，不是软约束）
 - `internal/upstream/testdata/` — 真实上游响应头样本（official_*_head.txt 等），钉解析行为的测试素材
@@ -69,6 +87,29 @@
 - 提交信息沿用本仓惯例：`<type>(<scope>): 中文描述`（`feat/fix/chore/test`，scope 如 `panel`/`pool`/`upstream`/`proxypool`/`autobot`/`server`）；关联 issue 在句尾标 `（issue #N）`。
 - 在 main 上直接做小修可以，但较大改动或 CI/发布相关改动先开分支验证，再合 main。
 - **验证没做完就不许合 main**：分支上必须把本轮约定的全部验证跑完（编译 / 测试 / `-race` / 端到端冒烟 / 浏览器真实渲染冒烟），**验证报告里不允许出现"未验证项"还照常合并**。写完"未做 X"却仍然合并，等于把 X 的风险推给线上——这条不因为"测试大体都绿了"而豁免。合 main 前把「未验证项」一节再过一遍：有就补做，补不了就明确告诉用户并等其决定。
+
+### 合并上游更新
+
+本仓是 `misakano7545/workbuddy2api-panel` 的衍生仓库，定期把上游合进来。流程（2026-11-18 首次、2026-12-09 合 65 个提交时走通）：
+
+1. `git switch -c check/upstream-<日期>` 建检查分支（**不要直接在 main 上合**）。
+2. `git fetch upstream --prune`，`git rev-list --left-right --count main...upstream/main` 看差距。
+3. **先预演冲突，别急着 merge**：`git merge-tree --write-tree --name-only main upstream/main` 能列出会冲突的文件，不落工作区、不动 index。
+4. 真要合时 `git merge --no-ff --no-commit upstream/main`，解完冲突后先 `git diff --cached --diff-filter=U` 确认无未解项、再 grep 全仓确认无 `<<<<<<<` 残留。
+5. **文本冲突只是表面，语义冲突才是重点**（见下）。
+6. 全量验证（build / test / SKIP 数 / `-race` / 端到端冒烟 / 浏览器渲染冒烟）——见「验证与验收」。
+7. 提交 → `git switch main` → `git merge --ff-only <检查分支>` → 删分支 → `git push origin main`。
+
+**语义冲突核查清单**（每轮合并必过，文本合并不报错不代表没问题）：
+
+- **本地已修的数据竞争会被上游新代码重新引入**：本地把 `*auth.Auth` 的字段读取统一改成了加锁访问器（`NicknameValue()` / `ExpiresAtValue()` / `AccessTokenValue()` / `DomainValue()`），因为 `a.mu` 与 `p.mu` 是两层锁。上游不知道这件事，新代码照样直读 `a.Nickname`——自动合并不报错，`-race` 才会露。合并后跑：`git diff main -- '*.go' | grep -E '^\+.*\.Nickname\b' | grep -v NicknameValue`，把新增的直读逐处改回访问器。注意区分：读 `pool.Status` 值快照、`taskhist.Entry` 字段不是 `*auth.Auth`，无竞争，别乱改。
+- **本地撤销/替换过的上游功能不能被复活**：曾撤销「号池分区」，合并后必须确认 `separate_text_media` / `pool_scope` / `ScopeText` / `ScopeMedia` / `scopeEnforced` / `号池分区` 六个关键词仍为 0 命中。
+- **本地独占模块不能被上游同名逻辑顶掉**：`SetRealmHold` / `hold401.go` / `AutoRepair` / `Distribute` / 出口租约（`lease.go`）上游都没有，确认它们仍在、且接线未断。
+- **「唯一权威」文件是否被绕过**：`internal/pool/transition.go` 是账号状态机唯一权威，上游新增的 `authStateOf`（按 `reason` 文案字符串匹配出六态枚举）与它并行存在——前者只读不改状态、可作派生展示，但**文案匹配与 transition 的判据会漂移**，改动风控时两边都要核。
+- **接口签名变更要追全调用点**：上游把 `proxypool.Do` 从 4 参改成 5 参（多一个 `poolKey`），只改定义不改调用点会编译失败——这次是靠 `go build ./...` 抓到的，说明**编译这一步不能省**。
+- **前端大改后 grep 不算验证**：上游 `index.html` / `app.js` 常大改（本轮 +1534/−880、+753）。本地面板控件（派发暂停卡片、批量分配、出口租约）在试合并树里"grep 还在"不等于"渲染正常"，必须跑 `TestAppJS*` + 真实浏览器冒烟。
+
+**冲突规律**：本地相对上游长期只改 `.gitignore` / `AGENTS.md` / `CLAUDE.md` 三个文档类文件时，历史合并都是零文本冲突；一旦本地开始改业务代码（如 12-09 这轮），冲突会出现在 `cmd/server/main.go`、`internal/proxypool/pool.go`、`internal/scheduler/travel.go`、`internal/server/handler.go` 这类两边都在动的热点文件上——**合并前用 merge-tree 先看清楚，别凭"以前都是零冲突"的惯性直接合**。
 
 ### PR 与 Issue
 
@@ -173,9 +214,14 @@ AutoBot（`scripts/autobot.py` + `AutoBot.yml` + `.github/workflows/autobot.yml`
 
 ## 验证与验收
 
-- 改动后至少跑 `go build ./...`；有测试的包跑 `go test ./...`（487 个测试文件，别只跑自己改的那个包）。
+- 改动后至少跑 `go build ./...`；有测试的包跑 `go test ./...`（518 个测试文件，别只跑自己改的那个包）。
 - **本机（Windows / 开发机）没有 Go 工具链，也没有 node**：`go build` / `go test` 必须走 Docker（`golang:1.26` 镜像，实际 1.26.11 满足 `go 1.26.10`）。**不要**因为本机 `go: command not found` 就跳过编译与测试，也不要把「没跑」说成「跑过了」。
-- **用 Docker 跑测试必须装 node，否则前端测试会被静默跳过**：`internal/panel` 有 50 处 `exec.LookPath("node")` 兜底 `t.Skip`，`golang` 官方镜像里**没有 node**，所以裸跑 `go test ./...` 会输出 `ok ... 32s`（退出码 0）却跳过 **60 个测试**（48 个 `TestAppJS*` 前端渲染用例）。先 `apt-get install -y nodejs` 再跑，SKIP 数应降到 1（只剩需要旧版源码的 `TestUpgBinaryUpgradeSmoke`）。
+- **用 Docker 跑测试必须装 node，否则前端测试会被静默跳过**：`internal/panel` 有 70 处 `exec.LookPath("node")` 兜底 `t.Skip`，`golang` 官方镜像里**没有 node**，所以裸跑 `go test ./...` 会输出 `ok ... 32s`（退出码 0）却把整批 `TestAppJS*` 前端渲染用例跳过。装了 node 后 SKIP 应只剩 1 个（`TestUpgBinaryUpgradeSmoke`，它需要 `WB2API_UPGRADE_OLD_SRC` 指向旧版源码才跑）。
+- **Debian 官方源会 502，node 从 npmmirror 下 tarball 更可靠**（2026-12-09 实测）：`apt-get install nodejs` 连续失败（`Connection failed` / `502 Bad Gateway`，换阿里云镜像又 404）。可用做法：`curl -fsSL -o /tmp/node.tar.gz https://npmmirror.com/mirrors/node/v20.19.2/node-v20.19.2-linux-x64.tar.gz && tar -xzf /tmp/node.tar.gz -C /usr/local && ln -sf /usr/local/node-v20.19.2-linux-x64/bin/node /usr/local/bin/node`。**别用 `.tar.xz`**——`golang:1.26` 镜像里没有 `xz`，`tar` 会直接失败。
+- **依赖下载失败要换 GOPROXY，别当成代码问题**：`proxy.golang.org` 在本机网络下会 `EOF`，导致整批包报 `[setup failed]`（不是编译错误，很容易误判）。加 `-e GOPROXY=https://goproxy.cn,direct` 重跑即可。
+- **`set -e` + 只读挂载会让测试"静默不跑"**：`go mod download all` 在 `:ro` 挂载下写 `go.sum` 失败，`set -e` 会把整个脚本中断，`go test` 压根没执行，输出却是 `EXIT=0`、FAIL/SKIP 全空——和"全绿"长得一模一样（同族踩坑 9 的假绿）。验证脚本里别对 `go mod download` 用 `set -e`，并且**跑完必须打印 `ok` 包数与 SKIP 数**，两者都对才算真跑过。
+- **本机检出的 Go 文件是 CRLF，`gofmt -l` 会全量误报**（2026-12-09）：`core.autocrlf=true` 下 `gofmt -l ./cmd ./internal` 报出 721 个文件"未格式化"，那不是真的格式问题。要判格式就把工作区拷进容器后先 `dos2unix`/`sed -i 's/\r$//'` 再跑；或者只对本次改动的文件用 `git diff --check` + 人工看。**别为了消这个警告去全仓 `gofmt -w`**，那会把整个仓库刷成一次巨大 diff。
+- **用 Python 脚本批量改文件后要把行尾改回去**：`io.open(..., "w")` 写出的是 LF，而 Windows 检出的工作区是 CRLF，混用后 `gofmt` 与 `git diff` 都会出噪音。要么统一走 `Edit` 工具，要么写完把该文件转回 CRLF（`b.replace(b"\n", b"\r\n")`）。
 - **验证要在 Docker 里做、不要把测试脚本落到本机**：脚本走 stdin 传给容器（`docker run -i ... node - <<'EOF'`），源码目录用 `:ro` 只读挂载，产物留在容器 `/tmp`。Windows 下 Git Bash 会把容器内路径 `/src` 改写成 `C:/Program Files/Git/src`，**必须加 `MSYS_NO_PATHCONV=1`**。
 - **面板前端渲染不能靠 grep HTML 判断**：`app.js` 里的列表/表格是 JS 动态渲染，静态 HTML 里根本没有那些文本。要看渲染结果就真实执行 `app.js`（在容器里用 node + `vm` 切出目标函数跑），或起服务真正打开页面。
 - **Docker 里能做的验证不止 build/test，还包括起真实二进制做端到端冒烟**（2026-12-02 补）：`golang:1.26` 容器里 `go build -o /tmp/wb ./cmd/server` 后直接跑，配 `-p <宿主机端口>:7863` 暴露给宿主机，就能用 curl / Playwright 打真实 HTTP。要点：
