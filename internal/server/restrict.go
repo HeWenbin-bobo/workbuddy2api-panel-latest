@@ -160,10 +160,38 @@ func (g *restrictionGate) snapshot(now time.Time) []HoldView {
 	return out
 }
 
-// release 手动恢复派发（面板按钮）：清暂停、清连续计数、清窗口内已命中的号——
-// 运维确认扫荡已过去后，下一波应从 30 秒重新起算，而不是接着上一波的倍数。
+// release 立即解除所有域的暂停（面板「一键解除」）：清掉截止时刻，连坐计数与
+// 连续触发 streak 一并归零——人工判断「这一波过去了」就该从 30 秒基数重来，
+// 否则下一次误判会直接按上一波的加码倍数封 10 分钟。
+// 返回被解除的域与原本剩余时长，供面板回显（没有暂停时为空 map）。
+func (g *restrictionGate) release() map[string]string {
+	now := time.Now()
+	g.mu.Lock()
+	out := map[string]string{}
+	for realm, st := range g.m {
+		if st == nil {
+			continue
+		}
+		if d := st.until.Sub(now); d > 0 {
+			out[realm] = d.Round(time.Second).String()
+		}
+		st.until = time.Time{}
+		st.hits = map[string]time.Time{}
+		st.streak = 0
+	}
+	g.mu.Unlock()
+	if len(out) > 0 {
+		log.Printf("WARN: [server] restriction hold released manually: %v", out)
+	}
+	return out
+}
+
+// releaseRealm 手动恢复某个域的派发（本地「派发暂停」卡片按域解除）：
+// 清暂停、清连续计数、清窗口内已命中的号——运维确认扫荡已过去后，下一波应从
+// 30 秒重新起算，而不是接着上一波的倍数。
 // 返回是否确实解除了一条生效中的暂停。
-func (g *restrictionGate) release(realm string) bool {
+// 与上游的 release()（全域一键解除）并存：两者入口不同、语义不同，不能合并。
+func (g *restrictionGate) releaseRealm(realm string) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	st := g.m[realm]
@@ -199,4 +227,11 @@ func (h *Handler) realmHealthy(realm string) int {
 	}
 	_, healthy, _, _, _ := h.cfg.Pool.CountsDetailedForRealm(realm)
 	return healthy
+}
+
+// ReleaseRestriction 立即解除所有域的 11140 连坐暂停（面板按钮的唯一入口）。
+// 返回被解除的域与原本剩余时长；没有暂停时为空 map。网关自身没有任何自动解除
+// 之外的路径——这是给操作者「我看过了，这一波过去了」的手动出口。
+func (h *Handler) ReleaseRestriction() map[string]string {
+	return h.restrict.release()
 }

@@ -226,6 +226,22 @@ func main() {
 		}
 	}
 
+	// 升级后新增的配置项在旧 config.json 里是看不见的（运行时已按默认值生效，
+	// 但用户翻文件不知道有这个开关，issue #341）。只补缺的键，已有值不动。
+	if loadedFrom != "" {
+		if added, ferr := FillMissingConfigKeys(loadedFrom); ferr != nil {
+			log.Printf("[config] 补齐新配置项失败（不影响运行）：%v", ferr)
+		} else if len(added) > 0 {
+			// 补齐数量可能几十个，整行打出来没人看：只列前 8 个，其余在文件里。
+			show, suffix := added, ""
+			if len(show) > 8 {
+				show, suffix = show[:8], " …"
+			}
+			log.Printf("[config] config.json 已补齐 %d 个新配置项（值取默认）：%s%s",
+				len(added), strings.Join(show, ", "), suffix)
+		}
+	}
+
 	auths, err := auth.LoadDir(cfg.AuthDir)
 	if err != nil {
 		log.Fatalf("load auths: %v", err)
@@ -564,6 +580,8 @@ func main() {
 		ModelAliases:     livecfg.NormalizeModelAliases(cfg.Models.Aliases),
 		// 裸名域偏好（issue #320）：默认空 = 裸名固定走 cn（现状零变化）。
 		BareRealm: cfg.Models.BareRealm,
+		// 统计层模型别名归并（默认关）：开关字段本身热生效，见下面 SetAliasMerge。
+		MergeAliasesInUsage: cfg.Models.MergeAliasesInUsage,
 		// 入站 IP 黑名单（security.ip_blacklist，issue #244）：命中即在入口 403。
 		IPBlacklist: livecfg.NormalizeIPBlacklist(cfg.Security.IPBlacklist),
 		// 模型降级路由表（pool.model_fallback）：6004 限流时同账号改用等价模型。
@@ -582,6 +600,25 @@ func main() {
 	rec.Start()
 	defer rec.Stop()
 	log.Printf("[usage] 逐请求用量记录已启用: %s (%s)", usagePath, rec.Describe())
+
+	// 统计层模型别名归并（models.merge_aliases_in_usage，默认关）：聚合时才读快照，
+	// 所以开关与 aliases 的改动都热生效。只做一跳——表里 A→B、B→C 时报表显示 B
+	// （别名表本身是一跳语义，不做传递闭包，免得报表链路和路由链路口径分叉）。
+	rec.SetAliasMerge(func(realm, model string) string {
+		s := live.Load()
+		if !s.MergeAliasesInUsage || s.ModelAliases == nil {
+			return ""
+		}
+		k := strings.ToLower(strings.TrimSpace(model))
+		dst, ok := s.ModelAliases[realm+":"+k]
+		if !ok {
+			if dst, ok = s.ModelAliases[k]; !ok {
+				return ""
+			}
+		}
+		_, bare := upstream.SplitRealmPrefix(dst)
+		return bare
+	})
 
 	// 模型限流映射 tracker：面板与网关共用**同一个实例**——面板改完策略，网关下一次判定
 	// 就按新策略走；两边各建一个会出现「面板说已超额、请求照样放行」。
@@ -653,10 +690,17 @@ func main() {
 		RedisMode:        redisMode,
 		StickyCount:      sessCount,
 		RescueToday:      server.RescueToday,
-		Version:          appVersion,
-		Updater:          updateManager,
-		PollIntervalSec:  cfg.Panel.PollIntervalSec,
-		Live:             live,
+		// 一键解除 11140 连坐暂停（gate 在 gateway Handler 里，面板只拿闭包）。
+		ReleaseRestriction: func() map[string]string {
+			if gw == nil {
+				return nil
+			}
+			return gw.ReleaseRestriction()
+		},
+		Version:         appVersion,
+		Updater:         updateManager,
+		PollIntervalSec: cfg.Panel.PollIntervalSec,
+		Live:            live,
 		// 模型上限探测数据（scripts/probe_max_tokens.py --panel-out 写入）：
 		// 与 state 文件同目录，缺省 data/output_probes.json。
 		ProbeFile:  stateSibling(cfg.StateFile, "output_probes.json"),
@@ -1293,6 +1337,8 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		ModelAliases:     livecfg.NormalizeModelAliases(newCfg.Models.Aliases),
 		// 裸名域偏好热生效（issue #320）：面板保存即重建快照。
 		BareRealm: newCfg.Models.BareRealm,
+		// 统计层模型别名归并开关（聚合时读快照，保存即生效）。
+		MergeAliasesInUsage: newCfg.Models.MergeAliasesInUsage,
 		// 入站 IP 黑名单（issue #244）：面板保存即热生效。
 		IPBlacklist: livecfg.NormalizeIPBlacklist(newCfg.Security.IPBlacklist),
 		// 思考档位策略镜像：与 up.SetEffortPolicy 同批热更新，面板立即回显新生效值。
@@ -1331,7 +1377,8 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	// 主动配额扫描周期热生效：0 = 关闭。开关本身要重启（要建/销毁状态机），
 	// 周期与批量只改节流，随时可改。
 	if newCfg.Pool.QuotaScanEnabled {
-		sch.SetQuotaScanInterval(time.Duration(newCfg.Pool.QuotaScanIntervalMinutes) * time.Minute)
+		sch.SetQuotaScanParams(time.Duration(newCfg.Pool.QuotaScanIntervalMinutes)*time.Minute,
+			newCfg.Pool.QuotaScanBatch, newCfg.Pool.QuotaScanMaxFails)
 	}
 	p.SetCreditFloor(newCfg.Pool.CreditFloor)               // 积分保底热生效（0 = 关闭）
 	p.SetCreditFloorMaxRate(newCfg.Pool.CreditFloorMaxRate) // 保底倍率上限热生效（0 = 严格模式）
@@ -1436,6 +1483,12 @@ func restartRequiredFields(current, next *Config) []string {
 	// 这两项只在装配期读取（session.New / NewHandler），热更新不会生效，必须提示重启。
 	changed("session_sticky.history_depth", current.SessionSticky.HistoryDepth, next.SessionSticky.HistoryDepth)
 	changed("session_sticky.max_messages", current.SessionSticky.MaxMessages, next.SessionSticky.MaxMessages)
+	// 主动配额扫描开关只在启动装配期读（建/销毁状态机与扫描循环），面板改完必须重启。
+	// 周期/条数/阈值是热生效的，不列进来。不列这一项的表现是：面板说「已保存并立即生效」，
+	// 实际扫描没起、也没有任何提示。
+	changed("pool.quota_scan_enabled", current.Pool.QuotaScanEnabled, next.Pool.QuotaScanEnabled)
+	// 模型白名单与开关同形：只在装配期注入 scheduler（没有热改入口），改完要重启。
+	changed("pool.quota_scan_models", current.Pool.QuotaScanModels, next.Pool.QuotaScanModels)
 	changed("admin", current.Admin, next.Admin)
 	changed("metrics", current.Metrics, next.Metrics)
 	changed("alerting", current.Alerting, next.Alerting)

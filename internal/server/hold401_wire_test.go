@@ -80,7 +80,7 @@ func TestRestrictionHoldSnapshotAndRelease(t *testing.T) {
 	if len(snap) != 1 || snap[0].Kind != "restriction" || snap[0].Realm != "cn" {
 		t.Fatalf("snapshot = %+v want 一行 cn/restriction", snap)
 	}
-	if !g.release("cn") {
+	if !g.releaseRealm("cn") {
 		t.Fatal("release 应报告解除了生效中的暂停")
 	}
 	if d := g.remaining("cn"); d != 0 {

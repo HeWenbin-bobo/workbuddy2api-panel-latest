@@ -233,10 +233,10 @@ func (h *Handler) ReleaseHold(realm, kind string) bool {
 	case "gateway401":
 		return h.hold401.release(realm)
 	case "restriction":
-		return h.restrict.release(realm)
+		return h.restrict.releaseRealm(realm)
 	case "", "all":
 		a := h.hold401.release(realm)
-		b := h.restrict.release(realm)
+		b := h.restrict.releaseRealm(realm)
 		return a || b
 	}
 	return false
