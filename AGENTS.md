@@ -16,9 +16,11 @@
 | 合并上游更新 | 「Git / GitHub 协作规则」→「合并上游更新」（含语义冲突核查清单） |
 | 验证 / 起服务 / 跑测试 | 「验证与验收」（Docker、node、GOPROXY、浏览器冒烟的具体命令与坑） |
 
-> **当前基线**：Go 1.26.10，全部包跑 `go build ./...` + `go test ./...`（518 个 `*_test.go` 遍布 cmd 与 internal 各包）。执行事实以当前代码为准；历史记录用于追溯，不用旧结果替代本轮验收。
+> **当前基线**：Go 1.26.10，全部包跑 `go build ./...` + `go test ./...`（523 个 `*_test.go` 遍布 cmd 与 internal 各包）。执行事实以当前代码为准；历史记录用于追溯，不用旧结果替代本轮验收。
 
-> **当前进度（2026-12-09）**：已合入上游 `misakano7545/workbuddy2api-panel` 截至 `6716d53` 的全部 65 个提交（上游 0 落后）。本地相对上游多出的功能：域级派发闸（`hold401.go` + `restrict.go` 的 401 失效潮 / 11140 连坐）、代理出口租约与批量分配（`lease.go` / `distribute.go`）、数据竞争修复（`*Value()` 访问器）、协议层三处静默丢内容修复、安全加固（弱密钥拒启动 / 配置回显脱敏 / 面板限流）。上游本轮带来的能力：连接池按凭据隔离、任务历史、主动额度扫描（默认关）、裸名域偏好、MRU 会话粘性、按模型首字节超时、`/healthz/auth` 与 `/healthz/proxy`。
+> **当前进度（2026-12-09）**：已合入上游 `misakano7545/workbuddy2api-panel` 截至 `eb900ff` 的全部 17 个提交（上游 0 落后）。本地相对上游多出的功能：域级派发闸（`hold401.go` + `restrict.go` 的 401 失效潮 / 11140 连坐）、代理出口租约与批量分配（`lease.go` / `distribute.go`）、数据竞争修复（`*Value()` 访问器）、协议层三处静默丢内容修复、安全加固（弱密钥拒启动 / 配置回显脱敏 / 面板限流）。上游本轮带来的能力：限流事件账本（`ratelimit/events.go`，6004/429 触发快照 + 建议配额一键应用）、账号备注改存服务端 `state.json`、额度扫描配置页与热生效修正、`FillMissingConfigKeys` 升级自动补配置键、空 choices 帧补空 delta（严格客户端兼容）、DSML 闭标签残片剪除（issue #346）、统计层模型别名归并（默认关）、11140 连坐暂停一键解除。
+>
+> **`restrictionGate` 有两个解除入口，语义不同不可合并**：`release()`（上游，解除**所有域**，返回 `map[域]剩余时长`，接 `POST /panel/api/restriction/release` 与额度扫描页按钮）与 `releaseRealm(realm)`（本地，解除**单个域**，返回 bool，接 `POST /panel/api/holds/release` 与账号池「派发暂停」卡片）。合并上游时若再出现同名 `release`，按此区分。
 
 ## 上游边界（红线）
 
@@ -54,7 +56,7 @@
 - `internal/cst` — 固定 UTC+8：上游「自然日」的唯一定义（额度、签到、每日活跃、积分到期都按北京时间切日；网关可能跑在任意时区）。
 - `internal/loginsite` — 官方登录站点表与登录协议常量（对齐 CodeBuddy CLI 的 product.json 域表与 auth 码表），设备授权链路有多个调用方。
 - `internal/prompt` — 网关自有系统提示词：内置默认 + 文件覆盖 + 降级中性提示词。
-- `internal/ratelimit` — 模型限流映射与分类汇总别名的处理。
+- `internal/ratelimit` — 模型限流映射与分类汇总别名的处理。`events.go` 是**真实限流事件账本**（6004 / 429 触发时冻结窗口累计，5 分钟同 key 合并、上限 300 条、落盘 `limit_events.json`）：来源五类（`upstream_6004` / `upstream_429` / `local_quota` / `local_hold` / `pool_credit`），`SetAccountQuota` 是「建议配额」的后端入口。**`CreditSamples=0` 表示没观测到积分样本，面板必须显示「—」而不是 0**。
 - `internal/media` — 上游产出图片的本地后处理（目前只有「裁掉右下角水印」，默认关闭）。
 - `internal/debugcap` — 一次性取证落盘（JSONL）。**默认完全不启用**：不设 `WB2API_CAPTURE_DIR` 就没有任何 IO。
 - `internal/probe` — 真机测量工具（如跨账号前缀缓存是否共享、issue #169 的测量）。
