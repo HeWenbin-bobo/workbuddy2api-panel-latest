@@ -2424,6 +2424,11 @@ const CFG_MAP = {
   quota_scan_batch: ['pool', 'quota_scan_batch'],
   quota_scan_max_fails: ['pool', 'quota_scan_max_fails'],
   quota_scan_models: ['pool', 'quota_scan_models'],
+  // 代理订阅拉取策略（全部热生效）
+  subscriptions_refresh_hours: ['subscriptions', 'refresh_hours'],
+  subscriptions_ssrf_mode: ['subscriptions', 'ssrf_mode'],
+  subscriptions_ssrf_allow_hosts: ['subscriptions', 'ssrf_allow_hosts'],
+  subscriptions_max_switch_per_day: ['subscriptions', 'max_switch_per_day'],
   ttl: ['session_sticky', 'ttl'],
   timeout_seconds: ['upstream', 'timeout_seconds'], header_timeout_seconds: ['upstream', 'header_timeout_seconds'],
   idle_timeout_seconds: ['upstream', 'idle_timeout_seconds'], user_agent: ['upstream', 'user_agent'],
@@ -2562,6 +2567,9 @@ function collectConfig() {
       else if (name === 'quota_scan_models') v = raw.split(/[,，\s]+/).filter(Boolean);
       // 入站 IP 黑名单（issue #244）：同上，空串 = 发空数组（清空黑名单，不是「没改」）。
       else if (name === 'ip_blacklist') v = raw.split(/[,，\s]+/).filter(Boolean);
+      // 列表字段必须显式分支：漏了会让空框发 undefined（清不掉白名单）、
+      // 有内容时发字符串（[]string 反序列化失败，整份配置保存被拒）。
+      else if (name === 'subscriptions_ssrf_allow_hosts') v = raw.split(/[,，\s]+/).filter(Boolean);
       // 模型映射（issue #30）："客户端名=真实名" 条目数组，同列表语义；空数组照发 = 清空。
       else if (name === 'models_aliases') v = raw.split(/[,，]+/).map(s => s.trim()).filter(Boolean);
       // 覆盖型字段空串照发（见 CLEARABLE_CFG）；其余空 = 不下发。
@@ -6453,7 +6461,7 @@ if ($('btnEventExport')) $('btnEventExport').onclick = () => {
   URL.revokeObjectURL(url);
 };
 
-const PROXY_STATES = { pending: ['warn', '待检测'], healthy: ['ok', '可用'], unhealthy: ['bad', '自动禁用'], disabled: ['bad', '手动禁用'] };
+const PROXY_STATES = { pending: ['warn', '待检测'], healthy: ['ok', '可用'], unhealthy: ['bad', '自动禁用'], disabled: ['bad', '手动禁用'], retired: ['bad', '订阅已下线'] };
 function accountProxyHTML(uid) {
   if (!proxyData) return '';
   const list = Array.isArray(proxyData.proxies) ? proxyData.proxies : [];
@@ -6553,6 +6561,67 @@ function renderProxies() {
     $('proxySuccesses').value = s.success_threshold;
     $('proxyLease').value = s.lease_minutes ?? 30;
   }
+  renderSubscriptions();
+}
+
+// renderSubscriptions 订阅表 + 今日换线表。
+//
+// 数据都在 proxyData 里（GET /panel/api/proxies 的 Snapshot）。订阅 URL 只有脱敏形态
+// ——原始 URL 含 token，服务端从不下发。
+function renderSubscriptions() {
+  const tb = $('subBody');
+  if (!tb) return;
+  const subs = Array.isArray(proxyData && proxyData.subscriptions) ? proxyData.subscriptions : [];
+  if (!subs.length) {
+    tb.innerHTML = '<tr><td colspan="6"><div class="empty">还没有订阅：在下面填地址添加（strict 模式需先在「配置」页填允许的主机名）</div></td></tr>';
+  } else {
+    tb.innerHTML = subs.map(s => {
+      const when = s.last_fetch_at && !/^0001-/.test(s.last_fetch_at) ? fmtLocalDateTime(s.last_fetch_at) : '—';
+      const result = s.last_error
+        ? '<span class="tag bad" title="' + esc(s.last_error) + '">失败</span> ' + esc(s.last_error.slice(0, 60))
+        : (s.last_nodes ? '<span class="tag ok">' + s.last_nodes + ' 个节点</span>' : '—');
+      return '<tr>' +
+        '<td>' + esc(s.name || '—') + '</td>' +
+        '<td class="mono">' + esc(s.url_mask || '—') + '</td>' +
+        '<td>' + esc(when) + '</td>' +
+        '<td>' + result + '</td>' +
+        '<td class="num">' + String(s.nodes || 0) + '</td>' +
+        '<td class="acts">' +
+          '<button class="xs" data-sub-refresh="' + esc(s.id) + '">立即刷新</button> ' +
+          '<button class="xs" data-sub-toggle="' + esc(s.id) + '" data-sub-enabled="' + (s.enabled ? '1' : '0') + '">' + (s.enabled ? '停用' : '启用') + '</button> ' +
+          '<button class="xs" data-sub-del="' + esc(s.id) + '">删除</button>' +
+        '</td>' +
+        '</tr>';
+    }).join('');
+  }
+  // 只读策略行：真源在配置页，这里只展示生效值（两个写入路径改同一个键 = 漂移）。
+  const note = $('subPolicyNote');
+  if (note) {
+    const hours = proxyData && proxyData.refresh_hours ? proxyData.refresh_hours : 6;
+    const mode = (proxyData && proxyData.ssrf_mode) || 'strict';
+    const cap = proxyData && proxyData.max_switch_per_day != null ? proxyData.max_switch_per_day : 1;
+    note.textContent = '每 ' + hours + ' 小时自动拉取 · SSRF：' + mode +
+      ' · 每账号每日最多换 ' + cap + ' 次出口（在「配置」页的「代理订阅」块里修改）';
+  }
+  // 今日换线表
+  const sb = $('switchBody');
+  if (!sb) return;
+  const sw = (proxyData && proxyData.switches) || {};
+  const names = {};
+  for (const p of (proxyData.proxies || [])) names[p.id] = p.name || String(p.id).slice(0, 8);
+  const rows = Object.keys(sw).sort().map(uid => {
+    const r = sw[uid] || {};
+    const when = r.at && !/^0001-/.test(r.at) ? fmtLocalDateTime(r.at) : '—';
+    return '<tr>' +
+      '<td class="mono">' + esc(String(uid).slice(0, 12)) + '</td>' +
+      '<td>' + esc(names[r.from] || (r.from ? String(r.from).slice(0, 8) : '—')) + '</td>' +
+      '<td>' + esc(names[r.to] || (r.to ? String(r.to).slice(0, 8) : '—')) + '</td>' +
+      '<td>' + esc(when) + '</td>' +
+      '<td class="num">' + String(r.count || 0) + '</td>' +
+      '</tr>';
+  });
+  sb.innerHTML = rows.length ? rows.join('')
+    : '<tr><td colspan="5"><div class="empty">今天还没有账号换过出口</div></td></tr>';
 }
 async function loadProxies(quiet = false) {
   if (proxyLoading) return;
@@ -6713,6 +6782,44 @@ for (const [id, realm] of [['proxyRealmCn', 'cn'], ['proxyRealmGlobal', 'global'
     await loadProxies(true);
   };
 }
+// ── 代理订阅 ────────────────────────────────────────────────────────
+// 订阅 URL 是秘密（带 token），列表只回脱敏形态；编辑一律「重新粘贴」。
+if ($('subAdd')) $('subAdd').onclick = async () => {
+  const name = $('subName').value.trim(), url = $('subURL').value.trim();
+  const out = $('subResult');
+  if (!url) { out.textContent = '请填订阅地址'; return; }
+  try {
+    await api('subscriptions', { method: 'POST', body: JSON.stringify({ name, url }) });
+    $('subName').value = ''; $('subURL').value = '';
+    out.textContent = '已添加，正在排队拉取…';
+    toast('订阅已添加', 'ok');
+    await loadProxies(true);
+  } catch (e) { out.textContent = '添加失败：' + e.message; toast('添加失败：' + e.message, 'err'); }
+};
+if ($('subBody')) $('subBody').addEventListener('click', async ev => {
+  const btn = ev.target.closest('button');
+  if (!btn) return;
+  const refresh = btn.dataset.subRefresh, toggle = btn.dataset.subToggle, del = btn.dataset.subDel;
+  btn.disabled = true;
+  try {
+    if (refresh) {
+      await api('subscriptions/' + encodeURIComponent(refresh) + '/refresh', { method: 'POST' });
+      toast('已排队刷新，几秒后看结果', 'ok');
+      setTimeout(() => loadProxies(true), 3000);
+    } else if (toggle) {
+      const enabled = btn.dataset.subEnabled === '1';
+      await api('subscriptions/' + encodeURIComponent(toggle), { method: 'PATCH', body: JSON.stringify({ enabled: !enabled }) });
+      await loadProxies(true);
+    } else if (del) {
+      if (!confirm('删除这条订阅？\n\n它名下的节点会标记为「订阅已下线」并停止使用；' +
+        '仍绑着账号的节点要等账号被迁走后才真正删除。')) { btn.disabled = false; return; }
+      await api('subscriptions/' + encodeURIComponent(del), { method: 'DELETE' });
+      await loadProxies(true);
+    }
+  } catch (e) { toast('操作失败：' + e.message, 'err'); }
+  finally { btn.disabled = false; }
+});
+
 // >>> modelrules-app
 /* ── 模型规则（黑/白名单） ────────────────────────────────────────────
    背景：贵模型只给少数账号用，其余账号只用便宜常用的——一个账号把额度打穿，

@@ -1553,6 +1553,39 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
           </div>
           <div class="note">只对没在账号行单独指定代理的账号生效（账号绑定优先）；留「默认随机」= 从可用代理里挑。</div>
         </details>
+        <!-- 订阅与自动换线：订阅 URL 由网关自己每 N 小时拉一次，节点消失/持续不可用时
+             按「同订阅优先 + 每日一次」把账号迁到别的节点。URL 含 token，列表只显示脱敏形态。 -->
+        <details class="proxy-section" id="proxySubPanel">
+          <summary>订阅与自动换线</summary>
+          <div class="tbl-wrap">
+            <table class="acc">
+              <thead><tr>
+                <th>名称</th><th>地址</th><th>上次拉取</th><th>结果</th>
+                <th class="num">节点数</th><th class="c-acts"></th>
+              </tr></thead>
+              <tbody id="subBody"></tbody>
+            </table>
+          </div>
+          <div class="proxy-fields">
+            <label>名称<input id="subName" type="text" maxlength="64" placeholder="留空 = 用主机名"></label>
+            <label class="wide">订阅地址<input id="subURL" type="password" autocomplete="off" placeholder="https://…（含 token，不回显）"></label>
+          </div>
+          <button type="button" class="primary" id="subAdd">添加订阅</button>
+          <div class="proxy-result" id="subResult" role="status"></div>
+          <div class="note" id="subPolicyNote"></div>
+          <h4 style="margin:14px 0 6px">今日换线</h4>
+          <div class="tbl-wrap">
+            <table class="acc">
+              <thead><tr>
+                <th>账号</th><th>从</th><th>到</th><th>时间</th><th class="num">今日次数</th>
+              </tr></thead>
+              <tbody id="switchBody"></tbody>
+            </table>
+          </div>
+          <div class="note">只在节点<b>从订阅消失</b>或<b>持续</b>不可用（超过 10 分钟）时才迁移；同订阅优先，
+            同订阅没有健康节点才跨订阅。每账号每自然日（UTC+8）最多换一次，额度用完后该号保持 503 到次日零点——
+            这是为了防止「探测抖动 → 换 IP → 又抖 → 又换」的连环漂移。手工停用的节点不触发迁移。</div>
+        </details>
         <details class="proxy-section" id="proxyHealthPanel">
           <summary>自动测活设置</summary>
           <div class="proxy-fields" id="proxyHealthFields">
@@ -2266,6 +2299,35 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
             <label class="fld"><span class="lb">模型白名单</span>
               <input name="quota_scan_models" placeholder="留空 = 用每个账号近期实测过的模型">
               <span class="hint">逗号分隔。留空时只扫每个账号近期真实用过、且未过期的模型；改动需重启</span></label>
+          </div>
+        </div>
+
+        <div class="box">
+          <header><h3>代理订阅</h3></header>
+          <div class="pad">
+            <div class="hint" style="margin-bottom:8px">
+              订阅列表本身在「代理池」页维护。这里只配拉取策略，全部保存即热生效。<br>
+              <b>SSRF 防护</b>：strict 只允许下面白名单里的主机（私网 IP 放行，方便局域网自建 subconverter），
+              lenient 不要求白名单但仍拦全部内网 / 回环 / 链路本地 / 元数据地址。两种模式都只允许 http(s)、
+              不跟随重定向、有 4 MiB 上限与 20s 超时、拨号前按真实 IP 再校验一次（防 DNS rebinding）。
+            </div>
+            <div class="grid3">
+              <label class="fld"><span class="lb">刷新周期（小时）</span>
+                <input name="subscriptions_refresh_hours" type="number" min="1" max="168" placeholder="6">
+                <span class="hint">合法 1~168，默认 6</span></label>
+              <label class="fld"><span class="lb">SSRF 模式</span>
+                <select name="subscriptions_ssrf_mode">
+                  <option value="strict">strict（只允许白名单主机）</option>
+                  <option value="lenient">lenient（只拦内网/元数据）</option>
+                </select>
+                <span class="hint">默认 strict</span></label>
+              <label class="fld"><span class="lb">每日最多换出口</span>
+                <input name="subscriptions_max_switch_per_day" type="number" min="0" placeholder="1">
+                <span class="hint">每账号每 UTC+8 自然日；0 = 关闭自动换线</span></label>
+            </div>
+            <label class="fld"><span class="lb">允许的订阅主机</span>
+              <input name="subscriptions_ssrf_allow_hosts" placeholder="air.example.com, .cdn.example.net">
+              <span class="hint">逗号分隔。只写主机名（或 .后缀），不要带协议 / 端口 / 路径。strict 模式下为空则无法添加订阅</span></label>
           </div>
         </div>
 

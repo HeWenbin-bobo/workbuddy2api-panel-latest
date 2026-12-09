@@ -113,4 +113,15 @@ func TestConfigExampleIsValid(t *testing.T) {
 		t.Errorf("pool.quota_scan_* 示例应为 360 / 4 / 3: %d / %d / %d",
 			c.Pool.QuotaScanIntervalMinutes, c.Pool.QuotaScanBatch, c.Pool.QuotaScanMaxFails)
 	}
+	// subscriptions.*：SSRF 是安全开关，示例必须写出默认值（strict）并让用户看得见
+	// 白名单这个键——否则「配了订阅但拉不动」时没人知道该填什么。
+	if c.Subscriptions.RefreshHours != 6 || c.Subscriptions.MaxSwitchPerDay != 1 {
+		t.Errorf("subscriptions 示例应为 refresh_hours=6 / max_switch_per_day=1: %+v", c.Subscriptions)
+	}
+	if c.Subscriptions.SSRFMode != "strict" {
+		t.Errorf("subscriptions.ssrf_mode 示例应为 strict，得到 %q", c.Subscriptions.SSRFMode)
+	}
+	if c.Subscriptions.SSRFAllowHosts == nil {
+		t.Error("subscriptions.ssrf_allow_hosts 示例应存在（空数组即可）")
+	}
 }

@@ -28,6 +28,12 @@ func (p *Panel) proxyRoutes() {
 	p.mux.HandleFunc("PUT /panel/api/proxies/realm/{realm}", p.realmProxy)
 	// 批量分配：把（一批）账号摊到可用节点上，写成固定绑定。
 	p.mux.HandleFunc("POST /panel/api/proxies/distribute", p.proxyDistribute)
+	// 订阅：列表 / 增删改 / 立即刷新。URL 是秘密，列表只回脱敏形态。
+	p.mux.HandleFunc("GET /panel/api/subscriptions", p.subscriptions)
+	p.mux.HandleFunc("POST /panel/api/subscriptions", p.subscriptionAdd)
+	p.mux.HandleFunc("PATCH /panel/api/subscriptions/{id}", p.subscriptionUpdate)
+	p.mux.HandleFunc("DELETE /panel/api/subscriptions/{id}", p.subscriptionDelete)
+	p.mux.HandleFunc("POST /panel/api/subscriptions/{id}/refresh", p.subscriptionRefresh)
 }
 
 func (p *Panel) proxyReady(w http.ResponseWriter) bool {
@@ -222,4 +228,81 @@ func (p *Panel) proxyDistribute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": res})
+}
+
+// ── 订阅 ────────────────────────────────────────────────────────────────
+
+// subscriptions 订阅列表（URL 只回脱敏形态）。
+func (p *Panel) subscriptions(w http.ResponseWriter, r *http.Request) {
+	if !p.proxyReady(w) {
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"subscriptions": p.cfg.ProxyPool.SubscriptionsSnapshot(),
+	})
+}
+
+func (p *Panel) subscriptionAdd(w http.ResponseWriter, r *http.Request) {
+	if !p.proxyReady(w) {
+		return
+	}
+	var body struct {
+		Name string `json:"name"`
+		URL  string `json:"url"`
+	}
+	if !proxyBody(w, r, &body) {
+		return
+	}
+	id, err := p.cfg.ProxyPool.AddSubscription(body.Name, body.URL)
+	if err != nil {
+		proxyError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id})
+}
+
+// subscriptionUpdate 改名字 / 地址 / 启用状态。url 留空 = 保持原值
+// （URL 是秘密，面板回显的是脱敏形态，不能拿它回填）。
+func (p *Panel) subscriptionUpdate(w http.ResponseWriter, r *http.Request) {
+	if !p.proxyReady(w) {
+		return
+	}
+	var body struct {
+		Name    string `json:"name"`
+		URL     string `json:"url"`
+		Enabled *bool  `json:"enabled"`
+	}
+	if !proxyBody(w, r, &body) {
+		return
+	}
+	if err := p.cfg.ProxyPool.UpdateSubscription(r.PathValue("id"), body.Name, body.URL, body.Enabled); err != nil {
+		proxyError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (p *Panel) subscriptionDelete(w http.ResponseWriter, r *http.Request) {
+	if !p.proxyReady(w) {
+		return
+	}
+	if err := p.cfg.ProxyPool.DeleteSubscription(r.PathValue("id")); err != nil {
+		proxyError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// subscriptionRefresh 排队一次立即拉取。拉取最长 20s，不阻塞 handler——
+// 返回 202，页面 5 秒轮询会自己刷出结果（与 proxyCheck 同款）。
+func (p *Panel) subscriptionRefresh(w http.ResponseWriter, r *http.Request) {
+	if !p.proxyReady(w) {
+		return
+	}
+	if err := p.cfg.ProxyPool.RequestSubscriptionRefresh(r.PathValue("id")); err != nil {
+		proxyError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "queued": true})
 }

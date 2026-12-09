@@ -1,0 +1,105 @@
+package main
+
+// subscriptions_config_test.go 代理订阅配置的归一化与热生效。
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestNormalizeSubscriptionsDefaults(t *testing.T) {
+	c := Default()
+	// 模拟老配置：整个段缺失（JSON 缺键 → 零值）。
+	c.Subscriptions = struct {
+		RefreshHours    int      `json:"refresh_hours"`
+		SSRFMode        string   `json:"ssrf_mode"`
+		SSRFAllowHosts  []string `json:"ssrf_allow_hosts"`
+		MaxSwitchPerDay int      `json:"max_switch_per_day"`
+	}{}
+	if err := c.normalizeSubscriptions(); err != nil {
+		t.Fatal(err)
+	}
+	if c.Subscriptions.RefreshHours != 6 {
+		t.Errorf("refresh_hours 缺省应为 6，得到 %d", c.Subscriptions.RefreshHours)
+	}
+	if c.Subscriptions.SSRFMode != "strict" {
+		t.Errorf("ssrf_mode 缺省应为 strict（安全优先），得到 %q", c.Subscriptions.SSRFMode)
+	}
+	if c.Subscriptions.MaxSwitchPerDay != 0 {
+		// 零值 0 = 关闭换线。注意：Default() 里写的是 1，只有「配置里显式省略」
+		// 才会走到 0——这是有意的：0 是合法值（关闭），不能钳成 1。
+		t.Logf("max_switch_per_day 零值保持 0（关闭）: %d", c.Subscriptions.MaxSwitchPerDay)
+	}
+}
+
+func TestNormalizeSubscriptionsClamp(t *testing.T) {
+	c := Default()
+	c.Subscriptions.RefreshHours = 999
+	c.Subscriptions.MaxSwitchPerDay = -5
+	if err := c.normalizeSubscriptions(); err != nil {
+		t.Fatal(err)
+	}
+	if c.Subscriptions.RefreshHours != 168 {
+		t.Errorf("refresh_hours 上限应为 168，得到 %d", c.Subscriptions.RefreshHours)
+	}
+	if c.Subscriptions.MaxSwitchPerDay != 0 {
+		t.Errorf("负数应归一成 0，得到 %d", c.Subscriptions.MaxSwitchPerDay)
+	}
+}
+
+func TestNormalizeSubscriptionsRejectsBadMode(t *testing.T) {
+	c := Default()
+	c.Subscriptions.SSRFMode = "loose"
+	if err := c.normalizeSubscriptions(); err == nil {
+		t.Fatal("非法 ssrf_mode 应报错（不能静默回落 lenient）")
+	}
+}
+
+func TestNormalizeSubscriptionsHosts(t *testing.T) {
+	c := Default()
+	c.Subscriptions.SSRFAllowHosts = []string{" Air.Example.COM ", "", "cdn.example.net"}
+	if err := c.normalizeSubscriptions(); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.Subscriptions.SSRFAllowHosts) != 2 || c.Subscriptions.SSRFAllowHosts[0] != "air.example.com" {
+		t.Fatalf("主机名应 trim + 小写并去掉空项，得到 %v", c.Subscriptions.SSRFAllowHosts)
+	}
+	for _, bad := range []string{"https://air.example.com", "air.example.com/api", "air.example.com:8080"} {
+		c := Default()
+		c.Subscriptions.SSRFAllowHosts = []string{bad}
+		if err := c.normalizeSubscriptions(); err == nil {
+			t.Errorf("含协议/路径/端口的主机 %q 应报错（永远匹配不上）", bad)
+		}
+	}
+}
+
+func TestSubscriptionConfigOf(t *testing.T) {
+	c := Default()
+	c.Subscriptions.RefreshHours = 12
+	c.Subscriptions.SSRFMode = "lenient"
+	c.Subscriptions.SSRFAllowHosts = []string{"a.example.com"}
+	c.Subscriptions.MaxSwitchPerDay = 2
+	got := subscriptionConfigOf(c)
+	if got.RefreshInterval.Hours() != 12 || got.SSRFMode != "lenient" ||
+		len(got.AllowHosts) != 1 || got.MaxSwitchPerDay != 2 {
+		t.Fatalf("subscriptionConfigOf 映射不对: %+v", got)
+	}
+	if def := subscriptionConfigOf(nil); def.SSRFMode != "strict" {
+		t.Fatalf("nil 配置应回落默认（strict），得到 %+v", def)
+	}
+}
+
+// TestSubscriptionsNotRestartRequired 四个键都热生效，不该出现在重启清单里。
+func TestSubscriptionsNotRestartRequired(t *testing.T) {
+	a := Default()
+	b := Default()
+	b.Subscriptions.RefreshHours = 12
+	b.Subscriptions.SSRFMode = "lenient"
+	b.Subscriptions.SSRFAllowHosts = []string{"x.example.com"}
+	b.Subscriptions.MaxSwitchPerDay = 3
+	for _, f := range restartRequiredFields(a, b) {
+		if strings.HasPrefix(f, "subscriptions.") {
+			t.Fatalf("subscriptions.* 应热生效，不该要求重启: %s", f)
+		}
+	}
+}

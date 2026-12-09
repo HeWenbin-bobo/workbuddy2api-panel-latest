@@ -52,6 +52,9 @@
   - `lease.go` — **账号级出口租约**：`random` 绑定的号在 `lease_minutes`（缺键 = 30 分钟）内固定走同一条节点，到期按「被租账号数最少」重挑并尽量避开原节点。节点停用/删除/探测失败/分区默认改动都会立刻失效指向它的租约。租约只存内存，重启重挑。
   - `distribute.go` — **批量分配出口**（`Distribute`）与**孤儿绑定自动修复**（`AutoRepair`）。分配按「该节点已绑账号数最少」+ UID 排序（同输入同结果）；候选集只看**启用**、不看瞬时探测健康（见踩坑 17）。`overwrite` 的语义是**修复**：只改绑在已删/停用节点上的号，已绑在启用节点上的号重跑不动（见踩坑 14）。`AutoRepair` 每分钟被 `cmd/server/main.go` 调一次、内部节流 10 分钟，只迁「绑到已删节点」的孤儿（停用不迁）。
   - **启动校验必须容忍孤儿绑定**：订阅更新会把节点整条换掉，落盘的 `fixed` 绑定必然悬空。`New()` 只拒「配置本身写坏」（fixed 缺 proxy_id / random 带 proxy_id / mode 拼错），悬空绑定留给 `AutoRepair`（见踩坑 20）。
+  - `ssrf.go` — **订阅拉取的出站守卫**（strict / lenient 两模式）。`ipForbidden` 是分类器（`Unmap()` 防 IPv4-mapped 绕过；`IsPrivate` 不含 CGNAT，所以另有 `blockedPrefixes` 含 `100.64/10`；元数据地址 `169.254.169.254` / `100.100.100.200` / `fd00::ec2::254` 两模式都拒）。**真正的 rebinding 防线在 `DialContext`**：重新解析、逐个校验、按校验过的 IP 字面量拨号——只在 `validateURL` 校验主机名挡不住第二次解析。`CheckRedirect` 一律 `ErrUseLastResponse`。
+  - `subscriptions.go` — **订阅拉取与节点同步**。`RunSubscriptions` 1 分钟 ticker + 按 `LastFetchAt + refresh_hours` 判到期；**网络 I/O 在锁外**（持 `m.mu` 拉 20 秒会卡死整个网关）。合并按归一化 URL：命中则**ID 不变**（绑定存活）；消失且无引用 → 删；消失但有绑定 → `Retired=true, Enabled=false`（**绝不删**——删了会变孤儿，`AutoRepair` 迁孤儿不限次、不看订阅，会静默绕开每日额度）。新 URL 必须**全局**去重（`New()` 拒绝重复 URL，重复会让进程起不来）。`maskSubURL` 是脱敏出口，原始 URL 不进任何响应/日志/错误串。
+  - `switchrepair.go` — **每日限次的出口迁移**（`RepairSwitches`，挂在 main 的 1 分钟 ticker）。触发条件只有「节点已退役」或「unhealthy 且持续超过 `switchUnhealthyGrace`（10 分钟）」；手工停用不触发。目标**同订阅优先**，同负载按 ID 排序。每账号每 UTC+8 自然日最多 `MaxSwitchPerDay` 次（0 = 关闭），记账落盘跨重启存活；**换不成（无候选）不扣额度**。realm 默认出口同样会迁但不受额度约束（realm 不是账号）。**换线不在 `selectLocked` 里做**——那是请求路径且持全局锁，换绑定要写盘 fsync。
 - `internal/safefile` — 原子写文件：tmp + fsync + rename，防止掉电留下长度正确但内容全 0 的文件；`.bak` 保留替换前有效内容。**读取时剥 UTF-8 BOM**（Windows 记事本保存的 JSON 会带 `﻿`，否则 `json.Unmarshal` 直接报错）
 - `internal/cst` — 固定 UTC+8：上游「自然日」的唯一定义（额度、签到、每日活跃、积分到期都按北京时间切日；网关可能跑在任意时区）。
 - `internal/loginsite` — 官方登录站点表与登录协议常量（对齐 CodeBuddy CLI 的 product.json 域表与 auth 码表），设备授权链路有多个调用方。
