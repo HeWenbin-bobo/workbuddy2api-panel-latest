@@ -1527,15 +1527,20 @@ async function loadModels(force) {
     // 可用性标签不额外发推理请求，只用模型锁和最近真实请求结果合成。
     // force=true（「重新获取」按钮）：带 refresh=1 让后端清掉 global 目录 1h 缓存，
     // 真正重新问一次上游，否则点多少次都是同一份缓存（issue #216 现象 3）。
-    const [d, pr, st, rm] = await Promise.all([
+    // 模型锁来自 overview（与账号池页「模型锁池」表同源）。此前这里打的是
+    // api('status')——那是**网关**端点，面板路由表里没有 /panel/api/status，
+    // 恒 404 被 catch 吞成 {}，mdLocks 因此永远是空数组：模型与档位页上
+    // Global 模型的「无权限 / 限流 / 上游无此模型 / 部分可用」标签全部失效，
+    // 只剩「待验证」。overview 已随轮询缓存在 overviewData，顺带省一次请求。
+    if (!overviewData) { try { await loadOverview(true); } catch (e) { /* 锁池缺失不阻塞目录 */ } }
+    const [d, pr, rm] = await Promise.all([
       api('models' + (force ? '?refresh=1' : '')),
       api('model_probes').catch(() => ({})),
-      api('status').catch(() => ({})),
       api('request_metrics').catch(() => ({})),
     ]);
     mdAll = d.models || [];
     mdProbes = pr.probes || {};
-    mdLocks = Array.isArray(st.model_locks) ? st.model_locks : [];
+    mdLocks = Array.isArray(overviewData && overviewData.model_locks) ? overviewData.model_locks : [];
     mdRecent = Array.isArray(rm.recent) ? rm.recent : [];
     if (!mdAll.length) {
       tb.innerHTML = '<tr><td colspan="9"><div class="empty">上游未返回模型</div></td></tr>';
