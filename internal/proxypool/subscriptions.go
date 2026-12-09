@@ -86,14 +86,14 @@ func (m *Manager) ConfigureSubscriptions(c SubscriptionConfig) error {
 	// 策略变了就立刻重试一轮：改了 SSRF 模式/白名单后，之前被拒的订阅应该马上
 	// 有机会拉成功，而不是等下一个 6 小时周期。刷新周期本身变长变短不必立刻拉，
 	// 但多拉一次无害（订阅内容是幂等的）。
-	if prev.SSRFMode != c.SSRFMode || !sameHosts(prev.AllowHosts, c.AllowHosts) {
+	if prev.SSRFMode != c.SSRFMode || !sameStrings(prev.AllowHosts, c.AllowHosts) {
 		m.pokeSub()
 	}
 	return nil
 }
 
-// sameHosts 逐项比较两个主机列表（顺序无关）。
-func sameHosts(a, b []string) bool {
+// sameStrings 逐项比较两个字符串列表（顺序无关）。主机白名单与国家偏好共用。
+func sameStrings(a, b []string) bool {
 	if len(a) != len(b) {
 		return false
 	}

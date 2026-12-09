@@ -54,6 +54,13 @@ type Settings struct {
 	// 零值是 0，老配置里没有这个键就会被当成「租约 0 分钟 = 每个请求重抽」，
 	// 升级即回归到本次要修的毛病。缺键 = 默认 30 分钟，面板显式改才覆盖。
 	LeaseMinutes *int `json:"lease_minutes"`
+	// MaxAccountsPerNode 单条节点最多承担几个账号（0 = 不限）。Distribute 与
+	// RepairSwitches 挑节点时**跳过**已达上限的；全满时报错让运维加节点，不静默超额。
+	MaxAccountsPerNode int `json:"max_accounts_per_node"`
+	// PreferredCountries 出口国家偏好（ISO 两位码，如 JP/SG）。非空时优先挑命中的节点；
+	// 出口画像未知（proxy_exit_lookup 关着或 ip-api 查不到）的节点**跳过**——
+	// 不知道在哪就不算命中，避免「配了偏好等于没配」。
+	PreferredCountries []string `json:"preferred_countries"`
 }
 
 func DefaultSettings() Settings {
@@ -76,6 +83,14 @@ func (s Settings) validate() error {
 	if v := s.leaseMinutes(); v < 0 || v > 10080 {
 		return errors.New("lease_minutes must be 0-10080 (0 disables the lease)")
 	}
+	if s.MaxAccountsPerNode < 0 {
+		return errors.New("max_accounts_per_node must be >= 0 (0 = unlimited)")
+	}
+	for _, c := range s.PreferredCountries {
+		if len(strings.TrimSpace(c)) != 2 {
+			return errors.New("preferred_countries entries must be ISO 3166-1 alpha-2 codes (e.g. JP, SG)")
+		}
+	}
 	return nil
 }
 
@@ -87,7 +102,8 @@ func (s Settings) validate() error {
 func sameSettings(a, b Settings) bool {
 	return a.URL == b.URL && a.IntervalSeconds == b.IntervalSeconds && a.TimeoutSeconds == b.TimeoutSeconds &&
 		a.FailureThreshold == b.FailureThreshold && a.SuccessThreshold == b.SuccessThreshold &&
-		a.leaseMinutes() == b.leaseMinutes()
+		a.leaseMinutes() == b.leaseMinutes() &&
+		a.MaxAccountsPerNode == b.MaxAccountsPerNode && sameStrings(a.PreferredCountries, b.PreferredCountries)
 }
 
 // intp 取 *int 的便捷构造（Settings 默认值用）。
@@ -127,6 +143,10 @@ type node struct {
 	// 退役节点恒为 Enabled=false，所以所有候选集（Distribute / PickForLogin /
 	// acquireLeaseLocked / 探测 due 判断）天然排除它，无需另加判断。
 	Retired bool `json:"retired,omitempty"`
+	// Priority 选节点时的优先级，越大越先被挑中（默认 0 = 平等）。
+	// 只影响「挑哪个节点」，不影响「能不能用」：优先级低的节点不是备用，是排在后面。
+	// 与 MaxAccountsPerNode 一起构成分配/换线的候选排序键（见 pickBest）。
+	Priority int `json:"priority,omitempty"`
 }
 
 // subscription 一条订阅定义（面板维护，落 proxy-pool.json）。
@@ -201,6 +221,8 @@ type View struct {
 	// 面板据此显示「订阅已下线」而不是误报成「手动禁用」（踩坑 19）。
 	Source  string `json:"source,omitempty"`
 	Retired bool   `json:"retired,omitempty"`
+	// Priority 选节点优先级（大者先）。
+	Priority int `json:"priority"`
 	// Exit 出口画像（国家 / 住宅或机房 / ISP / ASN）。空字段 = 不知道，不是「没问题」。
 	Exit ExitInfo `json:"exit"`
 }
@@ -238,6 +260,8 @@ type Input struct {
 	URL      string `json:"url"`
 	Password string `json:"password"`
 	Enabled  *bool  `json:"enabled"`
+	// Priority 选节点优先级（大者先），见 node.Priority。
+	Priority *int `json:"priority,omitempty"`
 }
 
 type ImportResult struct {
@@ -486,7 +510,7 @@ func (m *Manager) Snapshot() Snapshot {
 			ID: n.ID, Name: n.Name, URL: u.String(), Protocol: u.Scheme, PasswordSet: passwordSet,
 			Enabled: n.Enabled, Status: status, Checking: m.checking[n.ID], LatencyMS: h.latencyMS,
 			CheckedAt: h.checkedAt, LastError: h.lastError, Failures: h.failures, Successes: h.successes, BoundCount: counts[n.ID],
-			Source: n.Source, Retired: n.Retired,
+			Source: n.Source, Retired: n.Retired, Priority: n.Priority,
 			Exit: m.exit[n.ID],
 		})
 	}
@@ -620,6 +644,9 @@ func (m *Manager) Update(id string, in Input) error {
 		d.Nodes[i].URL = u.String()
 		if in.Enabled != nil {
 			d.Nodes[i].Enabled = *in.Enabled
+		}
+		if in.Priority != nil {
+			d.Nodes[i].Priority = *in.Priority
 		}
 		reset := d.Nodes[i].URL != n.URL || d.Nodes[i].Enabled != n.Enabled
 		if err := m.commitLocked(d); err != nil {

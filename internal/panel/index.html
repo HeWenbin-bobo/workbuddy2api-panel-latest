@@ -1502,6 +1502,8 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
             <label>名称<input id="proxyName" maxlength="128"></label>
             <label class="wide">代理地址<input id="proxyURL" spellcheck="false" autocomplete="off"></label>
             <label>密码<input id="proxyPassword" type="password" autocomplete="new-password" placeholder="留空保持原值"></label>
+            <label>优先级<input id="proxyPriority" type="number" min="0" placeholder="0 = 平等">
+              <span class="hint">数值越大越优先被分配/换线选中；与「国家偏好」冲突时优先级赢</span></label>
           </div>
           <div class="proxy-actions">
             <button type="button" class="primary" id="proxySave">保存</button>
@@ -1511,8 +1513,8 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
         <div class="proxy-section bleed">
           <div class="tbl-wrap">
             <table class="acc proxy-table">
-              <thead><tr><th>名称 / 协议</th><th>地址</th><th>状态</th><th class="num">延迟</th><th>最近检测</th><th>错误</th><th class="num">绑定数</th><th>启用</th><th>操作</th></tr></thead>
-              <tbody id="proxyBody"><tr><td colspan="9"><div class="empty">读取中…</div></td></tr></tbody>
+              <thead><tr><th>名称 / 协议</th><th>地址</th><th>状态</th><th class="num">优先级</th><th class="num">延迟</th><th>最近检测</th><th>错误</th><th class="num">绑定数</th><th>启用</th><th>操作</th></tr></thead>
+              <tbody id="proxyBody"><tr><td colspan="10"><div class="empty">读取中…</div></td></tr></tbody>
             </table>
           </div>
           <div class="proxy-pagination">
@@ -1595,6 +1597,10 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
             <label>连续失败禁用次数<input id="proxyFailures" type="number" min="1" max="100" value="3"></label>
             <label>连续成功恢复次数<input id="proxySuccesses" type="number" min="1" max="100" value="2"></label>
             <label>随机出口租约（分钟）<input id="proxyLease" type="number" min="0" max="10080" value="30"></label>
+            <label>单节点账号上限<input id="proxyMaxPerNode" type="number" min="0" placeholder="0 = 不限">
+              <span class="hint">达上限的节点不再被分配/换线选中；全满时会报错而不是超额</span></label>
+            <label>国家偏好<input id="proxyCountries" type="text" placeholder="JP, SG（留空 = 不限）">
+              <span class="hint">ISO 两位码。优先挑命中的节点；出口画像未知的节点会被跳过（需打开 proxy_exit_lookup）</span></label>
           </div>
           <div class="note">租约：账号行选「默认随机」时，同一账号在租约期内固定走同一条节点，到期才换一条（尽量换不同的）。
             这是为了不让同一个号的出口在请求之间漂——风控看的是「这个账号的出口在变」。设 0 可退回每个请求重抽（不推荐）。</div>

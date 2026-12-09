@@ -6534,12 +6534,13 @@ function renderProxies() {
     return '<tr><td class="proxy-name"><b>' + esc(p.name) + '</b><div class="note">' + esc(p.protocol.toUpperCase()) + '</div></td>' +
       '<td class="proxy-address">' + esc(p.url) + (p.password_set ? '<div class="note">已设置密码</div>' : '') + exitNote + '</td>' +
       '<td><span class="tag ' + tone + '">' + (p.checking ? '检测中' : esc(text)) + '</span></td>' +
+      '<td class="num">' + (p.priority ? esc(String(p.priority)) : '—') + '</td>' +
       '<td class="num">' + (p.checked_at && !p.checked_at.startsWith('0001-') ? p.latency_ms + ' ms' : '—') + '</td>' +
       '<td class="note">' + (p.checked_at && !p.checked_at.startsWith('0001-') ? esc(fmtLocalDateTime(p.checked_at)) : '—') + '</td>' +
       '<td class="proxy-error">' + esc(p.last_error || '—') + '</td><td class="num">' + p.bound_count + '</td>' +
       '<td><input type="checkbox" data-proxy-toggle="' + esc(p.id) + '" aria-label="' + esc('启用 ' + p.name) + '"' + (p.enabled ? ' checked' : '') + '></td>' +
       '<td><div class="proxy-actions">' + action('check', '检测', p.checking) + action('edit', '编辑') + action('remove', p.bound_count ? '先解除账号绑定' : '删除', p.bound_count > 0) + '</div></td></tr>';
-  }).join('') : '<tr><td colspan="9"><div class="empty">代理池为空</div></td></tr>');
+  }).join('') : '<tr><td colspan="10"><div class="empty">代理池为空</div></td></tr>');
   // realm 级默认出口（issue #39 P3）：选项集与账号行下拉同源。
   const realmOpts = '<option value="random">默认随机</option><option value="direct">直连</option>' +
     list.map(p => '<option value="' + esc(p.id) + '">' + esc(p.name + ' · ' + (PROXY_STATES[p.status]?.[1] || p.status)) + '</option>').join('');
@@ -6560,6 +6561,8 @@ function renderProxies() {
     $('proxyFailures').value = s.failure_threshold;
     $('proxySuccesses').value = s.success_threshold;
     $('proxyLease').value = s.lease_minutes ?? 30;
+    $('proxyMaxPerNode').value = s.max_accounts_per_node ?? 0;
+    $('proxyCountries').value = (s.preferred_countries || []).join(', ');
   }
   renderSubscriptions();
 }
@@ -6673,6 +6676,7 @@ $('proxyBody').addEventListener('click', async ev => {
     $('proxyName').value = item.name;
     $('proxyURL').value = item.url;
     $('proxyPassword').value = '';
+    $('proxyPriority').value = item.priority == null ? '' : item.priority;
     $('proxyEditor').hidden = false;
     $('proxyName').focus();
     return;
@@ -6713,6 +6717,7 @@ $('proxySave').onclick = async () => {
   try {
     await api('proxies/' + encodeURIComponent(proxyEditID), { method: 'PATCH', body: JSON.stringify({
       name: $('proxyName').value, url: $('proxyURL').value, password: $('proxyPassword').value,
+      priority: $('proxyPriority').value === '' ? 0 : Number($('proxyPriority').value),
     }) });
     await loadProxies();
     $('proxyCancel').click();
@@ -6731,6 +6736,8 @@ $('proxyHealthSave').onclick = async () => {
       // 清空输入框时 Number('') = 0，而后端把 0 当「关闭租约」——那正是本次
       // 要修的回归，且现场只有输入框里一个 0 作证据。空值按默认 30 处理。
       lease_minutes: $('proxyLease').value === '' ? 30 : Number($('proxyLease').value),
+      max_accounts_per_node: Number($('proxyMaxPerNode').value || 0),
+      preferred_countries: $('proxyCountries').value.split(/[,，\s]+/).filter(Boolean).map(x => x.toUpperCase()),
     }) });
     proxySettingsDirty = false;
     toast('测活设置已保存', 'ok');

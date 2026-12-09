@@ -20,7 +20,6 @@ package proxypool
 import (
 	"fmt"
 	"log"
-	"sort"
 	"time"
 )
 
@@ -75,7 +74,7 @@ func (m *Manager) RepairSwitches() (switched, skipped int, err error) {
 			skipped++
 			continue
 		}
-		best, ok := pickTargetLocked(d, n, load, m.health)
+		best, ok := pickTargetLocked(d, n, load, m.health, m.exit)
 		if !ok {
 			skipped++ // 无候选：不扣额度（没换成就不能算一次）
 			continue
@@ -106,7 +105,7 @@ func (m *Manager) RepairSwitches() (switched, skipped int, err error) {
 		if !needsSwitch(n, m.health[n.ID], now) {
 			continue
 		}
-		best, ok := pickTargetLocked(d, n, load, m.health)
+		best, ok := pickTargetLocked(d, n, load, m.health, m.exit)
 		if !ok {
 			skipped++
 			continue
@@ -159,10 +158,14 @@ func needsSwitch(n node, h health, now time.Time) bool {
 	return !h.unhealthySince.IsZero() && now.Sub(h.unhealthySince) >= switchUnhealthyGrace
 }
 
-// pickTargetLocked 给「旧节点 n」挑一个新目标：同订阅优先，同负载按 ID 排序。
-func pickTargetLocked(d disk, from node, load map[string]int, health map[string]health) (string, bool) {
-	candidates := func(sameSub bool) []string {
-		out := make([]string, 0, len(d.Nodes))
+// pickTargetLocked 给「旧节点 n」挑一个新目标。
+//
+// 两层过滤：先「同订阅」（有订阅来源时），再放开到全池；每层内部用 pickBest
+// 的排序键（优先级 → 容量 → 国家偏好 → 负载 → ID）。同订阅优先是需求，
+// 但**容量/国家偏好是硬性排除**——同订阅全被排除时才会落到全池。
+func pickTargetLocked(d disk, from node, load map[string]int, health map[string]health, exit map[string]ExitInfo) (string, bool) {
+	nodes := func(sameSub bool) []node {
+		out := make([]node, 0, len(d.Nodes))
 		for _, n := range d.Nodes {
 			if n.ID == from.ID || !n.Enabled || n.Retired {
 				continue
@@ -173,30 +176,20 @@ func pickTargetLocked(d disk, from node, load map[string]int, health map[string]
 			if sameSub && n.Source != from.Source {
 				continue
 			}
-			out = append(out, n.ID)
+			out = append(out, n)
 		}
-		sort.Strings(out)
 		return out
 	}
-	pick := func(list []string) (string, bool) {
-		if len(list) == 0 {
-			return "", false
-		}
-		best := list[0]
-		for _, id := range list[1:] {
-			if load[id] < load[best] {
-				best = id
-			}
-		}
-		return best, true
+	in := func(list []node) pickInput {
+		return pickInput{nodes: list, load: load, exit: exit, settings: d.Settings}
 	}
 	// 同订阅优先（from.Source 为空 = 手工导入的节点，没有「同订阅」可言，直接走全池）。
 	if from.Source != "" {
-		if id, ok := pick(candidates(true)); ok {
+		if id, ok := in(nodes(true)).pickBest(); ok {
 			return id, true
 		}
 	}
-	return pick(candidates(false))
+	return in(nodes(false)).pickBest()
 }
 
 // nodeLabelOf 节点展示名（不含 URL）；节点已被清理时返回短 ID。
