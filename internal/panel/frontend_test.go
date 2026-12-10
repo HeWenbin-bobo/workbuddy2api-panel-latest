@@ -796,6 +796,89 @@ process.stdout.write(JSON.stringify({
 	}
 }
 
+// TestAppJSModelLocksWiring 模型与档位页的 Global 可用性标签必须吃真实 overview 数据。
+//
+// 回归背景（2026-12-09 全功能验证发现）：loadModels 原先打 api('status')，而面板
+// 路由表里没有 /panel/api/status（那是网关端点），请求恒 404 被 .catch 吞成 {}，
+// mdLocks 永远是空数组 —— 「无权限 / 限流 / 上游无此模型 / 部分可用」四类标签在
+// 真实页面上全部失效，只剩「待验证」。TestAppJSModelAvailability 只给函数喂参数，
+// 从不检查数据来源，所以一直是绿的。本用例跑真实 loadModels，断言 mdLocks 拿到了
+// overview 里的锁、且渲染出「无权限」标签。
+func TestAppJSModelLocksWiring(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; model locks wiring test skipped")
+	}
+	script := `const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const start = src.indexOf('function mdAvailabilityOf');
+const end = src.indexOf('// mdRowHtml 单个模型行');
+if (start < 0 || end < 0) throw new Error('model availability block not found');
+const el = () => ({ textContent: '', value: '', innerHTML: '', className: '', hidden: false, disabled: false });
+const els = {};
+const ctx = {
+  esc: s => String(s == null ? '' : s),
+  $: k => (els[k] = els[k] || el()),
+  api: async p => {
+    if (p === 'overview') return { model_locks: [{ realm: 'global', model: 'gpt-5.6-sol', state: 'locked',
+      reason: '11158 model not allowed for account type' }], accounts: [] };
+    if (p.startsWith('models')) return { models: [{ id: 'global:gpt-5.6-sol', name: 'Sol' }] };
+    if (p === 'model_probes') return { probes: {} };
+    if (p === 'request_metrics') return { recent: [] };
+    throw new Error('unexpected api call: ' + p);
+  },
+  loadOverview: async () => { ctx.overviewData = { model_locks: [{ realm: 'global', model: 'gpt-5.6-sol',
+    state: 'locked', reason: '11158 model not allowed for account type' }], accounts: [] }; },
+  overviewData: null,
+  renderModels: () => {},
+  refreshEffortDowngradeNote: () => {},
+  mdSortList: l => l, mdMatch: () => true, mdProbeOf: () => null,
+  mdRowHtml: m => '<span>' + m.id + '</span>' + ctx.mdAvailabilityTag(m),
+  toast: () => {},
+  setTimeout, clearTimeout, AbortSignal, fetch: () => { throw new Error('no network in test'); },
+};
+vm.createContext(ctx);
+vm.runInContext("'use strict';\n" + src.slice(start, end) + '\nthis.mdAvailabilityTag=mdAvailabilityTag;', ctx);
+// loadModels 在片段之外（end 截在 renderModels 之前），单独切出来跑。
+// 它写的是模块级 let（mdAll/mdLocks/...），那些声明在 app.js 顶部、不在片段里，
+// 所以先在 ctx 里补上同名变量，片段才能赋值。
+const ls = src.indexOf('async function loadModels');
+const le = src.indexOf('// 行内「下游可见」开关');
+if (ls < 0 || le < 0) throw new Error('loadModels not found');
+vm.runInContext("'use strict';\nlet mdAll = [], mdProbes = {}, mdProbeOf = () => undefined;\nlet mdLocks = [], mdRecent = [];\n"
+  + src.slice(ls, le) + '\nthis.loadModels=loadModels; this.state=()=>({mdLocks,mdAll});', ctx);
+ctx.loadModels().then(() => {
+  const st = ctx.state();
+  process.stdout.write(JSON.stringify({
+    locks: Array.isArray(st.mdLocks) ? st.mdLocks.length : -1,
+    tag: ctx.mdAvailabilityTag({ id: 'global:gpt-5.6-sol' }),
+  }));
+}).catch(e => { process.stdout.write('ERR ' + e.message); });`
+	f, err := os.CreateTemp(t.TempDir(), "model-locks-wiring-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("model locks wiring node test failed: %v\n%s", err, out)
+	}
+	got := strings.TrimSpace(string(out))
+	if strings.HasPrefix(got, "ERR") {
+		t.Fatalf("loadModels 执行失败: %s", got)
+	}
+	if !strings.Contains(got, `"locks":1`) {
+		t.Fatalf("mdLocks 必须来自 overview.model_locks，得到 %s", got)
+	}
+	if !strings.Contains(got, "无权限") {
+		t.Fatalf("模型锁应渲染出「无权限」标签，得到 %s", got)
+	}
+}
+
 // 用量时序图的柱体类名不得叫 bar：账号池的积分条是 .bar{height:3px}，而 SVG2 里
 // height 是 rect 的 CSS 几何属性——同名类会把每根柱子压成 3px 高，图看起来"没数据"。
 // 这个坑只能在浏览器里看出来，所以在这里钉住类名。

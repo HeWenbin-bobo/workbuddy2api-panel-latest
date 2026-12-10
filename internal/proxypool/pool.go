@@ -54,6 +54,13 @@ type Settings struct {
 	// 零值是 0，老配置里没有这个键就会被当成「租约 0 分钟 = 每个请求重抽」，
 	// 升级即回归到本次要修的毛病。缺键 = 默认 30 分钟，面板显式改才覆盖。
 	LeaseMinutes *int `json:"lease_minutes"`
+	// MaxAccountsPerNode 单条节点最多承担几个账号（0 = 不限）。Distribute 与
+	// RepairSwitches 挑节点时**跳过**已达上限的；全满时报错让运维加节点，不静默超额。
+	MaxAccountsPerNode int `json:"max_accounts_per_node"`
+	// PreferredCountries 出口国家偏好（ISO 两位码，如 JP/SG）。非空时优先挑命中的节点；
+	// 出口画像未知（proxy_exit_lookup 关着或 ip-api 查不到）的节点**跳过**——
+	// 不知道在哪就不算命中，避免「配了偏好等于没配」。
+	PreferredCountries []string `json:"preferred_countries"`
 }
 
 func DefaultSettings() Settings {
@@ -76,6 +83,14 @@ func (s Settings) validate() error {
 	if v := s.leaseMinutes(); v < 0 || v > 10080 {
 		return errors.New("lease_minutes must be 0-10080 (0 disables the lease)")
 	}
+	if s.MaxAccountsPerNode < 0 {
+		return errors.New("max_accounts_per_node must be >= 0 (0 = unlimited)")
+	}
+	for _, c := range s.PreferredCountries {
+		if len(strings.TrimSpace(c)) != 2 {
+			return errors.New("preferred_countries entries must be ISO 3166-1 alpha-2 codes (e.g. JP, SG)")
+		}
+	}
 	return nil
 }
 
@@ -87,7 +102,8 @@ func (s Settings) validate() error {
 func sameSettings(a, b Settings) bool {
 	return a.URL == b.URL && a.IntervalSeconds == b.IntervalSeconds && a.TimeoutSeconds == b.TimeoutSeconds &&
 		a.FailureThreshold == b.FailureThreshold && a.SuccessThreshold == b.SuccessThreshold &&
-		a.leaseMinutes() == b.leaseMinutes()
+		a.leaseMinutes() == b.leaseMinutes() &&
+		a.MaxAccountsPerNode == b.MaxAccountsPerNode && sameStrings(a.PreferredCountries, b.PreferredCountries)
 }
 
 // intp 取 *int 的便捷构造（Settings 默认值用）。
@@ -119,6 +135,44 @@ type node struct {
 	Name    string `json:"name"`
 	URL     string `json:"url"`
 	Enabled bool   `json:"enabled"`
+	// Source 订阅 ID；空 = 手工导入，订阅刷新永远不会动它。
+	Source string `json:"source,omitempty"`
+	// Retired 订阅里已经没有这条了。保留记录只是为了让旧绑定还有对象可指：
+	// 不能直接删——Delete 对已绑节点返回 ErrBound，而删掉会变成「孤儿绑定」，
+	// AutoRepair 会立刻把它迁走（不限次、不看订阅），静默绕开每日换线额度。
+	// 退役节点恒为 Enabled=false，所以所有候选集（Distribute / PickForLogin /
+	// acquireLeaseLocked / 探测 due 判断）天然排除它，无需另加判断。
+	Retired bool `json:"retired,omitempty"`
+	// Priority 选节点时的优先级，越大越先被挑中（默认 0 = 平等）。
+	// 只影响「挑哪个节点」，不影响「能不能用」：优先级低的节点不是备用，是排在后面。
+	// 与 MaxAccountsPerNode 一起构成分配/换线的候选排序键（见 pickBest）。
+	Priority int `json:"priority,omitempty"`
+}
+
+// subscription 一条订阅定义（面板维护，落 proxy-pool.json）。
+//
+// URL 是秘密：机场订阅链接里带 token。它不进任何响应体、日志或错误串
+// （面板只回 maskSubURL 的脱敏形态）。
+type subscription struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	URL     string `json:"url"`
+	Enabled bool   `json:"enabled"`
+	// 运行状态：每次刷新回写，面板据此显示「上次拉取 / 结果」。
+	LastFetchAt time.Time `json:"last_fetch_at,omitempty"`
+	LastError   string    `json:"last_error,omitempty"` // 已脱敏（不含 URL）
+	LastNodes   int       `json:"last_nodes,omitempty"` // 本次订阅给出的可用节点数
+}
+
+// switchRec 某账号当日的换线记账。
+//
+// 必须落盘：额度要跨重启存活，否则重启一次就多换一次，每日限次形同虚设。
+type switchRec struct {
+	Day   string    `json:"day"` // cst.Day(now)，UTC+8 自然日
+	Count int       `json:"count"`
+	At    time.Time `json:"at,omitempty"`
+	From  string    `json:"from,omitempty"` // 迁出节点 ID（诊断用）
+	To    string    `json:"to,omitempty"`   // 迁入节点 ID
 }
 
 type disk struct {
@@ -128,6 +182,10 @@ type disk struct {
 	// 绑定时取它。cn/global 的上游域名与网络环境不同，运维通常要两个出口。
 	Realms   map[string]Binding `json:"realms,omitempty"`
 	Settings Settings           `json:"health"`
+	// Subscriptions 订阅定义（omitempty：未用该功能的部署，文件与以前逐字节一致）。
+	Subscriptions []subscription `json:"subscriptions,omitempty"`
+	// Switches 每账号每日换线记账（同上 omitempty）。
+	Switches map[string]switchRec `json:"switches,omitempty"`
 }
 
 type health struct {
@@ -138,6 +196,10 @@ type health struct {
 	attemptedAt time.Time
 	latencyMS   int64
 	lastError   string
+	// unhealthySince 首次达到失败阈值判为 unhealthy 的时刻（成功时清零）。
+	// 换线判定要「持续不可用」而不是「刚失败一次」——一次探测抖动不该烧掉
+	// 当天唯一一次换线额度（见 switchUnhealthyGrace）。
+	unhealthySince time.Time
 }
 
 type View struct {
@@ -155,8 +217,27 @@ type View struct {
 	Failures    int       `json:"failures"`
 	Successes   int       `json:"successes"`
 	BoundCount  int       `json:"bound_count"`
+	// Source 订阅 ID（空 = 手工导入）；Retired 订阅里已下线。
+	// 面板据此显示「订阅已下线」而不是误报成「手动禁用」（踩坑 19）。
+	Source  string `json:"source,omitempty"`
+	Retired bool   `json:"retired,omitempty"`
+	// Priority 选节点优先级（大者先）。
+	Priority int `json:"priority"`
 	// Exit 出口画像（国家 / 住宅或机房 / ISP / ASN）。空字段 = 不知道，不是「没问题」。
 	Exit ExitInfo `json:"exit"`
+}
+
+// SubscriptionView 面板可见的订阅视图。**只有脱敏后的 URL**：原始 URL 带 token，
+// 不进任何响应体、日志或错误串。
+type SubscriptionView struct {
+	ID          string    `json:"id"`
+	Name        string    `json:"name"`
+	URLMask     string    `json:"url_mask"`
+	Enabled     bool      `json:"enabled"`
+	LastFetchAt time.Time `json:"last_fetch_at"`
+	LastError   string    `json:"last_error,omitempty"`
+	LastNodes   int       `json:"last_nodes"`
+	Nodes       int       `json:"nodes"` // 当前归它名下的节点数（含已退役）
 }
 
 type Snapshot struct {
@@ -164,6 +245,16 @@ type Snapshot struct {
 	Bindings map[string]Binding `json:"bindings"`
 	Realms   map[string]Binding `json:"realms"`
 	Health   Settings           `json:"health"`
+	// Subscriptions / Switches：订阅列表与今日换线记账（面板展示用）。
+	Subscriptions []SubscriptionView    `json:"subscriptions,omitempty"`
+	Switches      map[string]switchRec  `json:"switches,omitempty"`
+	// 生效中的订阅策略回显（真源在 config.json，这里只读展示，供面板显示
+	// 「每 N 小时自动拉取 · SSRF：strict」这类只读提示）。
+	RefreshHours    int    `json:"refresh_hours,omitempty"`
+	SSRFMode        string `json:"ssrf_mode,omitempty"`
+	MaxSwitchPerDay int    `json:"max_switch_per_day,omitempty"`
+	// SwitchGraceMinutes 节点「持续不健康」多久才允许迁走账号（防抖时长）。
+	SwitchGraceMinutes int `json:"switch_unhealthy_grace_minutes,omitempty"`
 }
 
 type Input struct {
@@ -171,6 +262,8 @@ type Input struct {
 	URL      string `json:"url"`
 	Password string `json:"password"`
 	Enabled  *bool  `json:"enabled"`
+	// Priority 选节点优先级（大者先），见 node.Priority。
+	Priority *int `json:"priority,omitempty"`
 }
 
 type ImportResult struct {
@@ -209,6 +302,12 @@ type Manager struct {
 	leases map[string]lease
 	// lastAutoRepair 上次自动修复（迁走绑到已删节点的号）的时刻，节流用。
 	lastAutoRepair time.Time
+	// subCfg 订阅策略（刷新周期 / SSRF 模式 / 允许主机 / 每日换线上限）。
+	// 只存内存：真源是 config.json，两边都存必然漂移（见 ConfigureSubscriptions）。
+	subCfg SubscriptionConfig
+	// subWake 手动「立即刷新」唤醒订阅循环。**不能复用 m.wake**：那是 Run（探测）
+	// 的唤醒通道，两者共用会让一次订阅刷新顺带触发一轮探测节拍重排。
+	subWake chan struct{}
 	// firstProbe 首轮 CheckAll 结束时关闭；probeStarted/probeDone 记它的起止（issue #340）。
 	// 重启头几秒全池都还没探过，经代理的出站必须等这一轮，否则「进程刚起」会被当成
 	// 「没有可用线路」直接 503。只有 CheckAll 真的跑过才等——测试里从不探测的池不等。
@@ -230,6 +329,7 @@ func New(path string, base *http.Transport, dialer *net.Dialer) (*Manager, error
 		health: map[string]health{}, generation: map[string]uint64{}, checking: map[string]bool{}, requested: map[string]bool{},
 		transports: map[string]*http.Transport{}, wake: make(chan struct{}, 1), slots: make(chan struct{}, 8),
 		exit: map[string]ExitInfo{}, leases: map[string]lease{}, firstProbe: make(chan struct{}),
+		subCfg: DefaultSubscriptionConfig(), subWake: make(chan struct{}, 1),
 	}
 	if path != "" {
 		raw, err := safefile.Read(path, nil)
@@ -258,6 +358,11 @@ func New(path string, base *http.Transport, dialer *net.Dialer) (*Manager, error
 	}
 	if m.data.Bindings == nil {
 		m.data.Bindings = map[string]Binding{}
+	}
+	// Switches 是老文件里没有的新段：nil map 写入会 panic，必须在第一次换线前建好。
+	// 不校验 Source 是否指向存在的订阅——删订阅只让节点退役，节点比订阅记录活得久。
+	if m.data.Switches == nil {
+		m.data.Switches = map[string]switchRec{}
 	}
 	// 启动校验只拒「配置本身写坏了」（mode 拼错、fixed 却没有 proxy_id）。
 	// **fixed 指向已不存在的节点不算坏**：订阅更新会整条换掉节点（URL 变了就是
@@ -328,6 +433,13 @@ func (m *Manager) copyLocked() disk {
 	for k, v := range m.data.Realms {
 		d.Realms[k] = v
 	}
+	// Subscriptions / Switches 同理必须深拷贝：Snapshot() 把 Switches 交给面板在锁外
+	// 序列化，而 RepairSwitches 在持锁时写它——漏拷贝就是上面那条 fatal 的翻版。
+	d.Subscriptions = append([]subscription{}, d.Subscriptions...)
+	d.Switches = make(map[string]switchRec, len(m.data.Switches))
+	for k, v := range m.data.Switches {
+		d.Switches[k] = v
+	}
 	return d
 }
 
@@ -363,13 +475,17 @@ func (m *Manager) Snapshot() Snapshot {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	d := m.copyLocked()
-	s := Snapshot{Proxies: []View{}, Bindings: d.Bindings, Realms: d.Realms, Health: d.Settings}
+	s := Snapshot{Proxies: []View{}, Bindings: d.Bindings, Realms: d.Realms, Health: d.Settings,
+		Switches: d.Switches, RefreshHours: int(m.subCfg.RefreshInterval / time.Hour),
+		SSRFMode: m.subCfg.SSRFMode, MaxSwitchPerDay: m.subCfg.MaxSwitchPerDay,
+		SwitchGraceMinutes: int(m.subCfg.SwitchUnhealthyGrace / time.Minute)}
 	counts := map[string]int{}
 	for _, b := range d.Bindings {
 		if b.Mode == "fixed" {
 			counts[b.ProxyID]++
 		}
 	}
+	perSub := map[string]int{}
 	for _, n := range d.Nodes {
 		h := m.health[n.ID]
 		status := h.status
@@ -378,6 +494,14 @@ func (m *Manager) Snapshot() Snapshot {
 		}
 		if !n.Enabled {
 			status = "disabled"
+		}
+		// 退役优先于「手动禁用」：否则面板会把「订阅里没有了」说成「你手动关的」，
+		// 是谎报（踩坑 19）。退役节点恒为 Enabled=false，所以必须放在上一行之后。
+		if n.Retired {
+			status = "retired"
+		}
+		if n.Source != "" {
+			perSub[n.Source]++
 		}
 		u, _ := parseURL(n.URL)
 		passwordSet := false
@@ -389,7 +513,15 @@ func (m *Manager) Snapshot() Snapshot {
 			ID: n.ID, Name: n.Name, URL: u.String(), Protocol: u.Scheme, PasswordSet: passwordSet,
 			Enabled: n.Enabled, Status: status, Checking: m.checking[n.ID], LatencyMS: h.latencyMS,
 			CheckedAt: h.checkedAt, LastError: h.lastError, Failures: h.failures, Successes: h.successes, BoundCount: counts[n.ID],
+			Source: n.Source, Retired: n.Retired, Priority: n.Priority,
 			Exit: m.exit[n.ID],
+		})
+	}
+	for _, sub := range d.Subscriptions {
+		s.Subscriptions = append(s.Subscriptions, SubscriptionView{
+			ID: sub.ID, Name: sub.Name, URLMask: maskSubURL(sub.URL), Enabled: sub.Enabled,
+			LastFetchAt: sub.LastFetchAt, LastError: sub.LastError, LastNodes: sub.LastNodes,
+			Nodes: perSub[sub.ID],
 		})
 	}
 	return s
@@ -515,6 +647,9 @@ func (m *Manager) Update(id string, in Input) error {
 		d.Nodes[i].URL = u.String()
 		if in.Enabled != nil {
 			d.Nodes[i].Enabled = *in.Enabled
+		}
+		if in.Priority != nil {
+			d.Nodes[i].Priority = *in.Priority
 		}
 		reset := d.Nodes[i].URL != n.URL || d.Nodes[i].Enabled != n.Enabled
 		if err := m.commitLocked(d); err != nil {
@@ -673,6 +808,13 @@ func (m *Manager) Configure(s Settings) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// 国家偏好依赖出口画像：proxy_exit_lookup 关着时所有节点画像都未知，而
+	// pickBest 对画像未知的节点是**硬性排除** —— 配了偏好等于一个候选都没有，
+	// 批量分配/自动换线/加号全部报错。在这里拒绝（而不是静默忽略偏好），
+	// 让运维当场知道该先打开哪个开关。面板保存与启动装配都经本函数。
+	if len(s.PreferredCountries) > 0 && !m.exitLookupOn {
+		return errors.New("preferred_countries 需要先打开 features.proxy_exit_lookup（出口画像默认关闭，未知画像的节点会被排除，否则一个候选都没有）")
+	}
 	d := m.copyLocked()
 	// Settings 里有 *int（LeaseMinutes），不能再用 == 比较：比的是指针，
 	// 每次面板保存都会判成「变了」→ 清空全部租约 → 所有账号重挑出口。
@@ -738,6 +880,15 @@ func (m *Manager) selectLocked(uid, realm string) (node, bool, error) {
 			if n.ID == b.ProxyID && n.Enabled && m.health[n.ID].status == "healthy" {
 				return n, true, nil
 			}
+		}
+		// 今天已经换过一次、新节点又不可用：额度用完，停在原地而不是再换。
+		// 与「池里没有可用线路」是两件不同的事，运维要能分清（踩坑 19：文案即判据）。
+		// 真正的迁移在后台 RepairSwitches 里做——本函数持着全局锁，不能写盘。
+		if rec, ok := m.data.Switches[uid]; ok && m.subCfg.MaxSwitchPerDay > 0 &&
+			rec.Day == switchDay(time.Now()) && rec.Count >= m.subCfg.MaxSwitchPerDay {
+			return node{}, false, &Error{ProxyID: b.ProxyID, Reason: fmt.Sprintf(
+				"daily switch cap reached (already switched to node %s today); account stays stopped until next UTC+8 midnight",
+				shortID(rec.To))}
 		}
 		return node{}, false, &Error{ProxyID: b.ProxyID, Reason: "no healthy proxy available"}
 	}

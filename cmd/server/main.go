@@ -379,6 +379,21 @@ func main() {
 	proxies.SetTLSOver(up.TLSOver) // 经代理的 HTTPS 与直连同一指纹、同一请求头顺序
 	// 出口画像（国家 / 住宅或机房 / ISP）：缺省关闭，打开后随健康探测经该代理顺手查，不参与选号。
 	proxies.SetExitLookup(cfg.Features.ProxyExitLookup)
+	// 国家偏好依赖出口画像：画像未知的节点在 pickBest 里是硬性排除，开关关着时
+	// 配了偏好 = 一个候选都没有。面板保存会被 Configure 拒绝，但配置可能是手改的
+	// （proxy-pool.json 直接写 preferred_countries），启动时至少要让运维看见。
+	if !cfg.Features.ProxyExitLookup {
+		if s := proxies.Snapshot().Health; len(s.PreferredCountries) > 0 {
+			log.Printf("WARN: 代理池配了 preferred_countries=%v 但 features.proxy_exit_lookup 关闭——"+
+				"出口画像全部未知，分配/换线/加号会一个候选都没有。请打开该开关或清空偏好。",
+				s.PreferredCountries)
+		}
+	}
+	// 订阅策略（刷新周期 / SSRF 模式 / 每日换线上限）：真源是 config.json，
+	// 面板保存时经 saveConfig 热更新（见 ConfigureSubscriptions 调用点）。
+	if err := proxies.ConfigureSubscriptions(subscriptionConfigOf(cfg)); err != nil {
+		log.Printf("WARN: 订阅配置未生效：%v", err)
+	}
 	up.ProxyPool = proxies
 	up.SanitizeFingerprints.Store(cfg.Features.SanitizeBlacklistFingerprints)
 	up.SanitizeBrandScope.Store(cfg.Features.SanitizeBrandScope)
@@ -890,12 +905,21 @@ func main() {
 				} else if n > 0 {
 					log.Printf("[proxypool] 订阅/节点变动：%d 个账号的绑定已迁到现有节点", n)
 				}
+				// 换线：节点退役或持续不可用时按「同订阅优先 + 每日一次」迁走。
+				// 顺序在 AutoRepair 之后：前者管历史孤儿（不限次），后者管退役/不健康（限次）。
+				if n, skipped, err := proxies.RepairSwitches(); err != nil {
+					log.Printf("[proxypool] 换线修复失败：%v", err)
+				} else if n > 0 || skipped > 0 {
+					log.Printf("[proxypool] 换线：%d 个账号已迁到可用节点，%d 个因额度/无候选停留", n, skipped)
+				}
 			}
 		}
 	}()
+	// 订阅刷新：每 subscriptions.refresh_hours 重新拉一次；节点退役/持续不可用时
+	// 由上面的 ticker 调 RepairSwitches 迁走账号。
+	go proxies.RunSubscriptions(proxyCtx)
 	updateManager.SetRestart(stop)
-	go updateManager.Run(ctx)
-	// 账号目录热重载（issue #199）：外部同步进来的 auths/*.json 不必重启进程即可入池，
+	go updateManager.Run(ctx)	// 账号目录热重载（issue #199）：外部同步进来的 auths/*.json 不必重启进程即可入池，
 	// 删文件也会在连续 N 次扫描确认后出池。面板「刷新」按钮之外还提供
 	// POST /panel/api/accounts/reload 给脚本用；间隔 0s 时只保留手动接口。
 	pn.SetReloadConfig(cfg.ReloadIntervalDur, cfg.Accounts.ReloadDeleteConfirm)
@@ -1192,6 +1216,20 @@ func writeConfigInPlace(path string, out []byte) error {
 	return werr
 }
 
+// subscriptionConfigOf 把 config subscriptions 节转成代理池的运行时策略。
+func subscriptionConfigOf(cfg *Config) proxypool.SubscriptionConfig {
+	if cfg == nil {
+		return proxypool.DefaultSubscriptionConfig()
+	}
+	return proxypool.SubscriptionConfig{
+		RefreshInterval:      time.Duration(cfg.Subscriptions.RefreshHours) * time.Hour,
+		SSRFMode:             cfg.Subscriptions.SSRFMode,
+		AllowHosts:           cfg.Subscriptions.SSRFAllowHosts,
+		MaxSwitchPerDay:      cfg.Subscriptions.MaxSwitchPerDay,
+		SwitchUnhealthyGrace: time.Duration(cfg.Subscriptions.SwitchUnhealthyGraceMinutes) * time.Minute,
+	}
+}
+
 // effortPolicyOf 把 config thinking 节转成 upstream 运行时策略。nil 配置/
 // 未启用时返回的策略由 Client.SetEffortPolicy 统一处理（Enabled=false 即不生效）。
 func effortPolicyOf(cfg *Config) *upstream.EffortPolicy {
@@ -1352,6 +1390,10 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	up.SanitizeFingerprints.Store(newCfg.Features.SanitizeBlacklistFingerprints)
 	if up.ProxyPool != nil {
 		up.ProxyPool.SetExitLookup(newCfg.Features.ProxyExitLookup)
+		// 订阅策略热生效：漏这一行就是「面板显示保存成功、运行期没变」。
+		if err := up.ProxyPool.ConfigureSubscriptions(subscriptionConfigOf(newCfg)); err != nil {
+			log.Printf("WARN: 订阅配置未生效：%v", err)
+		}
 	}
 	up.SanitizeBrandScope.Store(newCfg.Features.SanitizeBrandScope)
 	up.KeepRecentRounds.Store(int64(newCfg.Prompt.KeepRecentRounds))

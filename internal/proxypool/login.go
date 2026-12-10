@@ -1,7 +1,6 @@
 package proxypool
 
 import (
-	"math/rand/v2"
 	"net/http"
 	"strings"
 	"time"
@@ -50,44 +49,33 @@ func (m *Manager) PickForLogin() string {
 			load[l.proxyID]++
 		}
 	}
-	healthy := make([]string, 0, len(m.data.Nodes))
-	enabled := make([]string, 0, len(m.data.Nodes))
+	var healthy, enabled []node
 	for _, n := range m.data.Nodes {
-		if !n.Enabled {
+		if !n.Enabled || n.Retired {
 			continue
 		}
-		enabled = append(enabled, n.ID)
+		enabled = append(enabled, n)
 		if m.health[n.ID].status == "healthy" {
-			healthy = append(healthy, n.ID)
+			healthy = append(healthy, n)
 		}
 	}
-	if len(healthy) > 0 {
-		return leastLoaded(healthy, load)
+	// 与 Distribute / RepairSwitches 共用同一套排序（优先级 → 容量 → 国家偏好 →
+	// 负载 → ID）。加号是「自动摊开」的最后时机，口径必须与批量分配一致。
+	// 注意：这里不加随机 tie-break——pickBest 的 ID 序保证确定性，且优先级/
+	// 负载已经把「总挑第一条」的问题解决了（旧注释担心的场景）。
+	pick := func(list []node) string {
+		in := pickInput{nodes: list, load: load, exit: m.exit, settings: m.data.Settings}
+		if id, ok := in.pickBest(); ok {
+			return id
+		}
+		return ""
 	}
-	if len(enabled) > 0 {
-		return leastLoaded(enabled, load)
+	if id := pick(healthy); id != "" {
+		return id
 	}
-	return ""
+	return pick(enabled)
 }
 
-// leastLoaded 在候选里挑已绑定账号最少的一条，并列随机（否则永远挑到排序第一个，
-// 一条刚恢复的节点会被瞬间压满）。
-func leastLoaded(ids []string, load map[string]int) string {
-	best := ids[0]
-	tied := 1
-	for _, id := range ids[1:] {
-		switch {
-		case load[id] < load[best]:
-			best, tied = id, 1
-		case load[id] == load[best]:
-			tied++
-			if rand.IntN(tied) == 0 {
-				best = id
-			}
-		}
-	}
-	return best
-}
 
 // NodeLabel 返回节点的可读标签（名称优先，退化为 ID 前缀），给日志与回显用。
 //

@@ -539,6 +539,29 @@ type Config struct {
 		Token string `json:"token"` // url 非完整连接串时用于组装 rediss://default:<token>@<host>:6379
 	} `json:"upstash"`
 
+	// Subscriptions 代理订阅自动拉取（节点列表本身在面板「代理池」页维护，
+	// 存 proxy-pool.json）。全部热生效，不进 restartRequiredFields。
+	Subscriptions struct {
+		// RefreshHours 多久重新拉一次订阅，默认 6，合法 1~168。
+		RefreshHours int `json:"refresh_hours"`
+		// SSRFMode 订阅拉取的出站校验模式（默认 strict）：
+		//   strict  = 只允许 ssrf_allow_hosts 里的主机（元数据地址仍拦；私网 IP 放行，
+		//             这样局域网自建的 subconverter 可用）；
+		//   lenient = 不要求主机白名单，但仍拦全部内网 / 回环 / 链路本地 / 元数据地址。
+		// 两种模式都：只允许 http(s)、拒绝 userinfo 与 fragment、不跟随重定向、
+		// 有字节上限与超时、拨号前按解析出的真实 IP 再校验一次（防 DNS rebinding）。
+		SSRFMode string `json:"ssrf_mode"`
+		// SSRFAllowHosts strict 模式允许的订阅主机（裸主机名或 ".后缀"）。
+		// 支持端口以外的任何路径——只比对主机名。
+		SSRFAllowHosts []string `json:"ssrf_allow_hosts"`
+		// MaxSwitchPerDay 每账号每 UTC+8 自然日最多自动换几次出口，默认 1。
+		// 0 = 关闭自动换线（节点不可用就报错，与引入该功能前一致）。
+		MaxSwitchPerDay int `json:"max_switch_per_day"`
+		// SwitchUnhealthyGraceMinutes 节点被判 unhealthy 后要**持续**这么久才允许
+		// 迁走账号（防抖：一次探测抖动不该烧掉当天唯一一次换线额度）。默认 10。
+		SwitchUnhealthyGraceMinutes int `json:"switch_unhealthy_grace_minutes"`
+	} `json:"subscriptions"`
+
 	Pool struct {
 		MaxInFlight        int    `json:"max_in_flight"`        // 单账号最大在途请求数，0 = 不限
 		MaxInFlightGlobal  int    `json:"max_in_flight_global"` // global 域单账号在途上限（WAF 风控紧域压低并发），0 = 回落默认 2
@@ -1033,6 +1056,12 @@ func Default() *Config {
 	c.Alerting.ForTicks = 2
 	c.Alerting.ClearTicks = 2
 	c.Watchdog.IntervalSeconds = 3600 // 目录变化是低频事件，一小时一次足够
+	// 代理订阅：默认 strict（安全优先）+ 每日最多换一次出口。
+	c.Subscriptions.RefreshHours = 6
+	c.Subscriptions.SSRFMode = "strict"
+	c.Subscriptions.SSRFAllowHosts = []string{}
+	c.Subscriptions.MaxSwitchPerDay = 1
+	c.Subscriptions.SwitchUnhealthyGraceMinutes = 10
 	return c
 }
 
@@ -1818,6 +1847,9 @@ func (c *Config) normalize() error {
 		return err
 
 	}
+	if err := c.normalizeSubscriptions(); err != nil {
+		return err
+	}
 	// 余额后台刷新：启用时 minutes<=0 回落默认 5；关闭时 interval 保持 0（不启动）。
 	if c.Schedule.BalanceRefreshEnabled {
 		if c.Schedule.BalanceRefreshMinutes <= 0 {
@@ -1972,6 +2004,55 @@ func isClockTime(value string) bool {
 	hour, errH := strconv.Atoi(value[:2])
 	minute, errM := strconv.Atoi(value[3:])
 	return errH == nil && errM == nil && hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59
+}
+
+// normalizeSubscriptions 归一化代理订阅策略。
+//
+// 与 quota_scan 的「0 无意义就钳到默认」不同：ssrf_mode 是**安全开关**，
+// 拼错必须报错而不是静默回落 lenient——运维以为配了 strict 实际是宽松，
+// 是这类配置最坏的失败形态。
+func (c *Config) normalizeSubscriptions() error {
+	s := &c.Subscriptions
+	if s.RefreshHours <= 0 {
+		s.RefreshHours = 6
+	}
+	if s.RefreshHours > 168 {
+		s.RefreshHours = 168 // 一周；再长等于没开
+	}
+	switch strings.ToLower(strings.TrimSpace(s.SSRFMode)) {
+	case "", "strict":
+		s.SSRFMode = "strict"
+	case "lenient":
+		s.SSRFMode = "lenient"
+	default:
+		return fmt.Errorf("subscriptions.ssrf_mode: %q 非法（strict = 只允许 ssrf_allow_hosts 里的主机；lenient = 只拦内网/元数据地址）", s.SSRFMode)
+	}
+	hosts := make([]string, 0, len(s.SSRFAllowHosts))
+	for _, h := range s.SSRFAllowHosts {
+		h = strings.ToLower(strings.TrimSpace(h))
+		if h == "" {
+			continue
+		}
+		// 只接受主机名（或 ".后缀"）：写 URL / 路径 / 端口会让匹配永远不命中，
+		// 而 strict 模式下这种「配了但永远不生效」比没配更难查。
+		if strings.Contains(h, "://") || strings.Contains(h, "/") || strings.Contains(h, ":") {
+			return fmt.Errorf("subscriptions.ssrf_allow_hosts: %q 非法（只写主机名，如 air.example.com 或 .example.com，不要带协议/端口/路径）", h)
+		}
+		hosts = append(hosts, h)
+	}
+	s.SSRFAllowHosts = hosts
+	if s.MaxSwitchPerDay < 0 {
+		s.MaxSwitchPerDay = 0 // 负数当 0（关闭）；0 本身是合法值，不钳
+	}
+	// 防抖时长：0/负数是「立刻换」——正是这个参数要防的抖动形态，按缺键归一成
+	// 默认 10 分钟；上限一天（再长等于换线永不触发）。
+	if s.SwitchUnhealthyGraceMinutes <= 0 {
+		s.SwitchUnhealthyGraceMinutes = 10
+	}
+	if s.SwitchUnhealthyGraceMinutes > 1440 {
+		s.SwitchUnhealthyGraceMinutes = 1440
+	}
+	return nil
 }
 
 func (c *Config) normalizeAlerting() error {

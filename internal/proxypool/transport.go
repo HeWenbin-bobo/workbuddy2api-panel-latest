@@ -448,6 +448,7 @@ func (m *Manager) Probe(ctx context.Context, id string) error {
 	if message == "" {
 		h.failures = 0
 		h.successes++
+		h.unhealthySince = time.Time{} // 恢复了：持续不可用的计时清零
 		if h.status != "unhealthy" || h.successes >= settings.SuccessThreshold {
 			h.status = "healthy"
 		}
@@ -455,6 +456,11 @@ func (m *Manager) Probe(ctx context.Context, id string) error {
 		h.successes = 0
 		h.failures++
 		if h.failures >= settings.FailureThreshold {
+			if h.unhealthySince.IsZero() {
+				// 第一次被判不健康：开始计「持续不可用」的时长。换线要等它超过
+				// switchUnhealthyGrace，一次抖动不该烧掉当天唯一一次换线额度。
+				h.unhealthySince = time.Now()
+			}
 			h.status = "unhealthy"
 			tr.CloseIdleConnections()
 			m.dropLease(id) // 节点挂了，指着它的租约立刻失效，下一个请求重新挑

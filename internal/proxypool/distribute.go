@@ -69,9 +69,11 @@ func (m *Manager) Distribute(targets []Target, realm string, overwrite bool) (Di
 	// 「no healthy proxy available」而不是静默直连，运维看得到、能处理；
 	// 而「探测抖动 → 悄悄换 IP」是看不见的。
 	var candidates []string
+	var candidateNodes []node
 	for _, n := range m.data.Nodes {
-		if n.Enabled {
+		if n.Enabled && !n.Retired {
 			candidates = append(candidates, n.ID)
+			candidateNodes = append(candidateNodes, n)
 		}
 	}
 	res := DistributeResult{Nodes: 0, PerNode: map[string]int{}}
@@ -95,6 +97,7 @@ func (m *Manager) Distribute(targets []Target, realm string, overwrite bool) (Di
 	}
 
 	d := m.copyLocked()
+	lastReason := ""
 	order := append([]Target(nil), targets...)
 	sort.Slice(order, func(i, j int) bool { return order[i].UID < order[j].UID })
 	for _, t := range order {
@@ -124,11 +127,14 @@ func (m *Manager) Distribute(targets []Target, realm string, overwrite bool) (Di
 			res.Skipped++
 			continue
 		}
-		best := candidates[0]
-		for _, id := range candidates[1:] {
-			if load[id] < load[best] {
-				best = id
-			}
+		in := pickInput{nodes: candidateNodes, load: load, exit: m.exit, settings: m.data.Settings}
+		best, ok := in.pickBest()
+		if !ok {
+			// 全被排除（容量满 / 国家偏好无命中）：**不静默超额、不改已有绑定**。
+			// 把原因收集起来，整批结束后一次性报错（逐号报会把日志刷爆）。
+			lastReason = in.noCandidateReason()
+			res.Skipped++
+			continue
 		}
 		d.Bindings[t.UID] = Binding{Mode: "fixed", ProxyID: best}
 		delete(m.leases, t.UID) // 分配结果压过旧租约，别让它继续占 used 计数
@@ -139,7 +145,14 @@ func (m *Manager) Distribute(targets []Target, realm string, overwrite bool) (Di
 		res.PerNode[id] = load[id]
 	}
 	if res.Assigned == 0 {
+		// 一个都没分配成功：如果是因为容量/偏好全被排除，必须报出来而不是回 200。
+		if lastReason != "" && res.Skipped > 0 {
+			return res, errors.New(lastReason)
+		}
 		return res, nil
+	}
+	if lastReason != "" {
+		res.Warnings = append(res.Warnings, "部分账号未分配："+lastReason)
 	}
 	if err := m.commitLocked(d); err != nil {
 		return DistributeResult{}, err
