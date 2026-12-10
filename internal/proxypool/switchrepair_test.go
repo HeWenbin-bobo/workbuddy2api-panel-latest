@@ -191,7 +191,7 @@ func TestSwitchNeedsGracePeriod(t *testing.T) {
 	if n, _, _ := m.RepairSwitches(); n != 0 {
 		t.Fatalf("未过 grace 不该换，得到 %d", n)
 	}
-	markUnhealthy(m, a, time.Now().Add(-switchUnhealthyGrace-time.Minute))
+	markUnhealthy(m, a, time.Now().Add(-DefaultSwitchUnhealthyGrace-time.Minute))
 
 	if n, _, _ := m.RepairSwitches(); n != 1 {
 		t.Fatalf("过了 grace 应换，得到 %d", n)
@@ -200,6 +200,43 @@ func TestSwitchNeedsGracePeriod(t *testing.T) {
 	defer m.mu.Unlock()
 	if got := m.data.Bindings["u1"].ProxyID; got != b {
 		t.Fatalf("应迁到 B，得到 %s", got)
+	}
+}
+
+// TestSwitchGraceConfigurable 防抖时长来自配置（subscriptions.switch_unhealthy_grace_minutes）：
+// 设 60 分钟时，不健康 30 分钟的节点不该被迁走；设 5 分钟时，30 分钟的应被迁走。
+func TestSwitchGraceConfigurable(t *testing.T) {
+	for _, tc := range []struct {
+		grace     time.Duration
+		wantMoved int
+	}{
+		{grace: time.Hour, wantMoved: 0},     // 30 分钟 < 60 分钟：不换
+		{grace: 5 * time.Minute, wantMoved: 1}, // 30 分钟 > 5 分钟：换
+	} {
+		m, a, _, _ := setupSwitchPool(t)
+		if err := m.ConfigureSubscriptions(SubscriptionConfig{
+			RefreshInterval: time.Hour, SSRFMode: SSRFModeLenient,
+			MaxSwitchPerDay: 1, SwitchUnhealthyGrace: tc.grace,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		markUnhealthy(m, a, time.Now().Add(-30*time.Minute))
+		n, _, err := m.RepairSwitches()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n != tc.wantMoved {
+			t.Errorf("grace=%v 时 30 分钟不健康应迁 %d 个，得到 %d", tc.grace, tc.wantMoved, n)
+		}
+	}
+}
+
+// TestSwitchGraceDefaultWhenUnset 未装配策略（裸用/测试路径）时回落默认 10 分钟。
+func TestSwitchGraceDefaultWhenUnset(t *testing.T) {
+	m, a, _, _ := setupSwitchPool(t)
+	markUnhealthy(m, a, time.Now().Add(-DefaultSwitchUnhealthyGrace-time.Minute))
+	if n, _, _ := m.RepairSwitches(); n != 1 {
+		t.Fatalf("零值 grace 应回落默认 10 分钟（已超），得到 %d", n)
 	}
 }
 

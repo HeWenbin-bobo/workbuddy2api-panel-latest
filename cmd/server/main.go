@@ -379,6 +379,16 @@ func main() {
 	proxies.SetTLSOver(up.TLSOver) // 经代理的 HTTPS 与直连同一指纹、同一请求头顺序
 	// 出口画像（国家 / 住宅或机房 / ISP）：缺省关闭，打开后随健康探测经该代理顺手查，不参与选号。
 	proxies.SetExitLookup(cfg.Features.ProxyExitLookup)
+	// 国家偏好依赖出口画像：画像未知的节点在 pickBest 里是硬性排除，开关关着时
+	// 配了偏好 = 一个候选都没有。面板保存会被 Configure 拒绝，但配置可能是手改的
+	// （proxy-pool.json 直接写 preferred_countries），启动时至少要让运维看见。
+	if !cfg.Features.ProxyExitLookup {
+		if s := proxies.Snapshot().Health; len(s.PreferredCountries) > 0 {
+			log.Printf("WARN: 代理池配了 preferred_countries=%v 但 features.proxy_exit_lookup 关闭——"+
+				"出口画像全部未知，分配/换线/加号会一个候选都没有。请打开该开关或清空偏好。",
+				s.PreferredCountries)
+		}
+	}
 	// 订阅策略（刷新周期 / SSRF 模式 / 每日换线上限）：真源是 config.json，
 	// 面板保存时经 saveConfig 热更新（见 ConfigureSubscriptions 调用点）。
 	if err := proxies.ConfigureSubscriptions(subscriptionConfigOf(cfg)); err != nil {
@@ -1212,10 +1222,11 @@ func subscriptionConfigOf(cfg *Config) proxypool.SubscriptionConfig {
 		return proxypool.DefaultSubscriptionConfig()
 	}
 	return proxypool.SubscriptionConfig{
-		RefreshInterval: time.Duration(cfg.Subscriptions.RefreshHours) * time.Hour,
-		SSRFMode:        cfg.Subscriptions.SSRFMode,
-		AllowHosts:      cfg.Subscriptions.SSRFAllowHosts,
-		MaxSwitchPerDay: cfg.Subscriptions.MaxSwitchPerDay,
+		RefreshInterval:      time.Duration(cfg.Subscriptions.RefreshHours) * time.Hour,
+		SSRFMode:             cfg.Subscriptions.SSRFMode,
+		AllowHosts:           cfg.Subscriptions.SSRFAllowHosts,
+		MaxSwitchPerDay:      cfg.Subscriptions.MaxSwitchPerDay,
+		SwitchUnhealthyGrace: time.Duration(cfg.Subscriptions.SwitchUnhealthyGraceMinutes) * time.Minute,
 	}
 }
 

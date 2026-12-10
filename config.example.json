@@ -150,11 +150,12 @@
     "token": ""
   },
   "subscriptions": {
-    "_comment": "代理订阅自动拉取。订阅列表本身在面板「代理池」页维护（存 proxy-pool.json，URL 含 token，接口只回脱敏形态）。refresh_hours：多久重拉一次（1~168，默认 6）；ssrf_mode：strict = 只允许 ssrf_allow_hosts 里的主机（默认；私网 IP 放行，方便局域网自建 subconverter），lenient = 不要求白名单但仍拦全部内网/回环/链路本地/元数据地址；两种模式都只允许 http(s)、不跟随重定向、有 4 MiB 上限与 20s 超时、拨号前按真实 IP 再校验一次（防 DNS rebinding）。max_switch_per_day：每账号每 UTC+8 自然日最多自动换几次出口（默认 1，0 = 关闭）。全部保存即热生效。",
+    "_comment": "代理订阅自动拉取。订阅列表本身在面板「代理池」页维护（存 proxy-pool.json，URL 含 token，接口只回脱敏形态）。refresh_hours：多久重拉一次（1~168，默认 6）；ssrf_mode：strict = 只允许 ssrf_allow_hosts 里的主机（默认；私网 IP 放行，方便局域网自建 subconverter），lenient = 不要求白名单但仍拦全部内网/回环/链路本地/元数据地址；两种模式都只允许 http(s)、不跟随重定向、有 4 MiB 上限与 20s 超时、拨号前按真实 IP 再校验一次（防 DNS rebinding）。max_switch_per_day：每账号每 UTC+8 自然日最多自动换几次出口（默认 1，0 = 关闭）；switch_unhealthy_grace_minutes：节点被判不健康后要持续多久才允许迁走账号（默认 10，1~1440，防探测抖动烧掉当天唯一一次换线额度）。全部保存即热生效。",
     "refresh_hours": 6,
     "ssrf_mode": "strict",
     "ssrf_allow_hosts": [],
-    "max_switch_per_day": 1
+    "max_switch_per_day": 1,
+    "switch_unhealthy_grace_minutes": 10
   },
   "pool": {
     "max_in_flight": 3,

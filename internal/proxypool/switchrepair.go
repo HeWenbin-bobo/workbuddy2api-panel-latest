@@ -37,6 +37,10 @@ func (m *Manager) RepairSwitches() (switched, skipped int, err error) {
 	}
 	now := time.Now()
 	today := switchDay(now)
+	grace := m.subCfg.SwitchUnhealthyGrace
+	if grace <= 0 {
+		grace = DefaultSwitchUnhealthyGrace // 未装配路径（裸用/测试）零回归
+	}
 
 	d := m.copyLocked()
 	idx := make(map[string]int, len(d.Nodes))
@@ -65,7 +69,7 @@ func (m *Manager) RepairSwitches() (switched, skipped int, err error) {
 			continue // 节点根本不存在：那是 AutoRepair 的活（不限次）
 		}
 		n := d.Nodes[i]
-		if !needsSwitch(n, m.health[n.ID], now) {
+		if !needsSwitch(n, m.health[n.ID], now, grace) {
 			continue
 		}
 		// 额度：今天已换满 → 跳过（该号随后按 selectLocked 的 cap 文案 503）。
@@ -102,7 +106,7 @@ func (m *Manager) RepairSwitches() (switched, skipped int, err error) {
 			continue
 		}
 		n := d.Nodes[i]
-		if !needsSwitch(n, m.health[n.ID], now) {
+		if !needsSwitch(n, m.health[n.ID], now, grace) {
 			continue
 		}
 		best, ok := pickTargetLocked(d, n, load, m.health, m.exit)
@@ -147,15 +151,15 @@ func (m *Manager) RepairSwitches() (switched, skipped int, err error) {
 // needsSwitch 报告该节点上的账号是否该迁走。
 //
 // 手工停用（!Enabled 且未退役）**不触发**：那是运维的决定，自动迁走等于把决定抹掉
-// （与 AutoRepair 同口径）。
-func needsSwitch(n node, h health, now time.Time) bool {
+// （与 AutoRepair 同口径）。grace 来自 subscriptions.switch_unhealthy_grace_minutes。
+func needsSwitch(n node, h health, now time.Time, grace time.Duration) bool {
 	if n.Retired {
 		return true
 	}
 	if !n.Enabled || h.status != "unhealthy" {
 		return false
 	}
-	return !h.unhealthySince.IsZero() && now.Sub(h.unhealthySince) >= switchUnhealthyGrace
+	return !h.unhealthySince.IsZero() && now.Sub(h.unhealthySince) >= grace
 }
 
 // pickTargetLocked 给「旧节点 n」挑一个新目标。

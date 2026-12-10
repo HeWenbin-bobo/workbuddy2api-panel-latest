@@ -118,6 +118,10 @@ func TestConfigExampleIsValid(t *testing.T) {
 	if c.Subscriptions.RefreshHours != 6 || c.Subscriptions.MaxSwitchPerDay != 1 {
 		t.Errorf("subscriptions 示例应为 refresh_hours=6 / max_switch_per_day=1: %+v", c.Subscriptions)
 	}
+	if c.Subscriptions.SwitchUnhealthyGraceMinutes != 10 {
+		t.Errorf("subscriptions.switch_unhealthy_grace_minutes 示例应为 10（缺省即 10，但必须让用户看得见这个键），得到 %d",
+			c.Subscriptions.SwitchUnhealthyGraceMinutes)
+	}
 	if c.Subscriptions.SSRFMode != "strict" {
 		t.Errorf("subscriptions.ssrf_mode 示例应为 strict，得到 %q", c.Subscriptions.SSRFMode)
 	}

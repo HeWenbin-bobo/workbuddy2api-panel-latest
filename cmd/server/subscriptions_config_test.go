@@ -5,16 +5,18 @@ package main
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestNormalizeSubscriptionsDefaults(t *testing.T) {
 	c := Default()
 	// 模拟老配置：整个段缺失（JSON 缺键 → 零值）。
 	c.Subscriptions = struct {
-		RefreshHours    int      `json:"refresh_hours"`
-		SSRFMode        string   `json:"ssrf_mode"`
-		SSRFAllowHosts  []string `json:"ssrf_allow_hosts"`
-		MaxSwitchPerDay int      `json:"max_switch_per_day"`
+		RefreshHours                int      `json:"refresh_hours"`
+		SSRFMode                    string   `json:"ssrf_mode"`
+		SSRFAllowHosts              []string `json:"ssrf_allow_hosts"`
+		MaxSwitchPerDay             int      `json:"max_switch_per_day"`
+		SwitchUnhealthyGraceMinutes int      `json:"switch_unhealthy_grace_minutes"`
 	}{}
 	if err := c.normalizeSubscriptions(); err != nil {
 		t.Fatal(err)
@@ -89,7 +91,7 @@ func TestSubscriptionConfigOf(t *testing.T) {
 	}
 }
 
-// TestSubscriptionsNotRestartRequired 四个键都热生效，不该出现在重启清单里。
+// TestSubscriptionsNotRestartRequired 五个键都热生效，不该出现在重启清单里。
 func TestSubscriptionsNotRestartRequired(t *testing.T) {
 	a := Default()
 	b := Default()
@@ -97,9 +99,35 @@ func TestSubscriptionsNotRestartRequired(t *testing.T) {
 	b.Subscriptions.SSRFMode = "lenient"
 	b.Subscriptions.SSRFAllowHosts = []string{"x.example.com"}
 	b.Subscriptions.MaxSwitchPerDay = 3
+	b.Subscriptions.SwitchUnhealthyGraceMinutes = 30
 	for _, f := range restartRequiredFields(a, b) {
 		if strings.HasPrefix(f, "subscriptions.") {
 			t.Fatalf("subscriptions.* 应热生效，不该要求重启: %s", f)
 		}
+	}
+}
+
+// TestNormalizeSwitchGrace 防抖时长归一化：缺键/非正数 → 默认 10；超一天钳到 1440。
+func TestNormalizeSwitchGrace(t *testing.T) {
+	for _, tc := range []struct{ in, want int }{
+		{0, 10},   // 缺键（零值）
+		{-5, 10},  // 非正数按缺键处理（0 = 立刻换，正是要防的抖动形态）
+		{30, 30},  // 正常值原样
+		{99999, 1440}, // 上限一天
+	} {
+		c := Default()
+		c.Subscriptions.SwitchUnhealthyGraceMinutes = tc.in
+		if err := c.normalizeSubscriptions(); err != nil {
+			t.Fatal(err)
+		}
+		if got := c.Subscriptions.SwitchUnhealthyGraceMinutes; got != tc.want {
+			t.Errorf("输入 %d 应归一成 %d，得到 %d", tc.in, tc.want, got)
+		}
+	}
+	// 映射到运行时策略：分钟 → Duration。
+	c := Default()
+	c.Subscriptions.SwitchUnhealthyGraceMinutes = 25
+	if got := subscriptionConfigOf(c).SwitchUnhealthyGrace; got != 25*time.Minute {
+		t.Errorf("subscriptionConfigOf 应把分钟转成 Duration，得到 %v", got)
 	}
 }

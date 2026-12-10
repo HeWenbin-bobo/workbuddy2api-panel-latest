@@ -334,3 +334,25 @@ func TestPickForLoginHonorsPriorityAndCapacity(t *testing.T) {
 		t.Fatalf("ccc 已满，应挑优先级次高的 bbb，得到 %s", got)
 	}
 }
+
+// TestConfigureRejectsCountriesWithoutExitLookup 国家偏好依赖出口画像：
+// 画像开关关着时配偏好 = 全部节点被排除，必须在保存时拒绝而不是静默锁死。
+func TestConfigureRejectsCountriesWithoutExitLookup(t *testing.T) {
+	m := testManager(t, "")
+	s := DefaultSettings()
+	s.PreferredCountries = []string{"JP"}
+	if err := m.Configure(s); err == nil {
+		t.Fatal("未打开 proxy_exit_lookup 时配国家偏好应被拒绝")
+	}
+	// 打开画像开关后同一份设置应通过。
+	m.SetExitLookup(true)
+	if err := m.Configure(s); err != nil {
+		t.Fatalf("打开画像后应可保存: %v", err)
+	}
+	// 清空偏好后即便画像关着也应能保存（拒绝只针对「配了偏好且画像不可用」）。
+	m.SetExitLookup(false)
+	s.PreferredCountries = nil
+	if err := m.Configure(s); err != nil {
+		t.Fatalf("无国家偏好时不该被拦: %v", err)
+	}
+}

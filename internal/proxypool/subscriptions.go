@@ -38,11 +38,10 @@ const (
 	// subscriptionTimeout 单次拉取的总预算（独立于 Settings.TimeoutSeconds：
 	// 那是经代理探测的预算，不是直连文档下载）。
 	subscriptionTimeout = 20 * time.Second
-	// switchUnhealthyGrace 节点被判 unhealthy 后要「持续」这么久才允许迁走账号。
-	// 抗抖动：一次探测抖动不该烧掉当天唯一一次换线额度。
-	// ponytail: 常量而非配置。它最可能需要调（一次误判 = 烧掉当天额度），
-	// 第一次在真实环境咬到人时再提成配置项。
-	switchUnhealthyGrace = 10 * time.Minute
+	// DefaultSwitchUnhealthyGrace 节点被判 unhealthy 后要「持续」这么久的默认值。
+	// 抗抖动：一次探测抖动不该烧掉当天唯一一次换线额度。可经
+	// subscriptions.switch_unhealthy_grace_minutes 覆盖。
+	DefaultSwitchUnhealthyGrace = 10 * time.Minute
 )
 
 // SubscriptionConfig 订阅策略（真源是 config.json，只在内存里存一份）。
@@ -53,14 +52,18 @@ type SubscriptionConfig struct {
 	// MaxSwitchPerDay 每账号每 UTC+8 自然日最多换几次出口。0 = 关闭自动换线
 	// （行为退回「节点不可用就报错」）。
 	MaxSwitchPerDay int
+	// SwitchUnhealthyGrace 节点被判 unhealthy 后要「持续」这么久才允许迁走账号。
+	// <=0 时取 DefaultSwitchUnhealthyGrace。
+	SwitchUnhealthyGrace time.Duration
 }
 
-// DefaultSubscriptionConfig 零值安全的默认策略：6 小时、strict、每日一次。
+// DefaultSubscriptionConfig 零值安全的默认策略：6 小时、strict、每日一次、防抖 10 分钟。
 func DefaultSubscriptionConfig() SubscriptionConfig {
 	return SubscriptionConfig{
-		RefreshInterval: 6 * time.Hour,
-		SSRFMode:        SSRFModeStrict,
-		MaxSwitchPerDay: 1,
+		RefreshInterval:      6 * time.Hour,
+		SSRFMode:             SSRFModeStrict,
+		MaxSwitchPerDay:      1,
+		SwitchUnhealthyGrace: DefaultSwitchUnhealthyGrace,
 	}
 }
 
@@ -77,6 +80,9 @@ func (m *Manager) ConfigureSubscriptions(c SubscriptionConfig) error {
 	}
 	if c.MaxSwitchPerDay < 0 {
 		c.MaxSwitchPerDay = 0
+	}
+	if c.SwitchUnhealthyGrace <= 0 {
+		c.SwitchUnhealthyGrace = DefaultSwitchUnhealthyGrace
 	}
 	c.AllowHosts = append([]string(nil), c.AllowHosts...)
 	m.mu.Lock()

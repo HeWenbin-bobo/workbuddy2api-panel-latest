@@ -557,6 +557,9 @@ type Config struct {
 		// MaxSwitchPerDay 每账号每 UTC+8 自然日最多自动换几次出口，默认 1。
 		// 0 = 关闭自动换线（节点不可用就报错，与引入该功能前一致）。
 		MaxSwitchPerDay int `json:"max_switch_per_day"`
+		// SwitchUnhealthyGraceMinutes 节点被判 unhealthy 后要**持续**这么久才允许
+		// 迁走账号（防抖：一次探测抖动不该烧掉当天唯一一次换线额度）。默认 10。
+		SwitchUnhealthyGraceMinutes int `json:"switch_unhealthy_grace_minutes"`
 	} `json:"subscriptions"`
 
 	Pool struct {
@@ -1058,6 +1061,7 @@ func Default() *Config {
 	c.Subscriptions.SSRFMode = "strict"
 	c.Subscriptions.SSRFAllowHosts = []string{}
 	c.Subscriptions.MaxSwitchPerDay = 1
+	c.Subscriptions.SwitchUnhealthyGraceMinutes = 10
 	return c
 }
 
@@ -2039,6 +2043,14 @@ func (c *Config) normalizeSubscriptions() error {
 	s.SSRFAllowHosts = hosts
 	if s.MaxSwitchPerDay < 0 {
 		s.MaxSwitchPerDay = 0 // 负数当 0（关闭）；0 本身是合法值，不钳
+	}
+	// 防抖时长：0/负数是「立刻换」——正是这个参数要防的抖动形态，按缺键归一成
+	// 默认 10 分钟；上限一天（再长等于换线永不触发）。
+	if s.SwitchUnhealthyGraceMinutes <= 0 {
+		s.SwitchUnhealthyGraceMinutes = 10
+	}
+	if s.SwitchUnhealthyGraceMinutes > 1440 {
+		s.SwitchUnhealthyGraceMinutes = 1440
 	}
 	return nil
 }

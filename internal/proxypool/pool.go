@@ -253,6 +253,8 @@ type Snapshot struct {
 	RefreshHours    int    `json:"refresh_hours,omitempty"`
 	SSRFMode        string `json:"ssrf_mode,omitempty"`
 	MaxSwitchPerDay int    `json:"max_switch_per_day,omitempty"`
+	// SwitchGraceMinutes 节点「持续不健康」多久才允许迁走账号（防抖时长）。
+	SwitchGraceMinutes int `json:"switch_unhealthy_grace_minutes,omitempty"`
 }
 
 type Input struct {
@@ -475,7 +477,8 @@ func (m *Manager) Snapshot() Snapshot {
 	d := m.copyLocked()
 	s := Snapshot{Proxies: []View{}, Bindings: d.Bindings, Realms: d.Realms, Health: d.Settings,
 		Switches: d.Switches, RefreshHours: int(m.subCfg.RefreshInterval / time.Hour),
-		SSRFMode: m.subCfg.SSRFMode, MaxSwitchPerDay: m.subCfg.MaxSwitchPerDay}
+		SSRFMode: m.subCfg.SSRFMode, MaxSwitchPerDay: m.subCfg.MaxSwitchPerDay,
+		SwitchGraceMinutes: int(m.subCfg.SwitchUnhealthyGrace / time.Minute)}
 	counts := map[string]int{}
 	for _, b := range d.Bindings {
 		if b.Mode == "fixed" {
@@ -805,6 +808,13 @@ func (m *Manager) Configure(s Settings) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// 国家偏好依赖出口画像：proxy_exit_lookup 关着时所有节点画像都未知，而
+	// pickBest 对画像未知的节点是**硬性排除** —— 配了偏好等于一个候选都没有，
+	// 批量分配/自动换线/加号全部报错。在这里拒绝（而不是静默忽略偏好），
+	// 让运维当场知道该先打开哪个开关。面板保存与启动装配都经本函数。
+	if len(s.PreferredCountries) > 0 && !m.exitLookupOn {
+		return errors.New("preferred_countries 需要先打开 features.proxy_exit_lookup（出口画像默认关闭，未知画像的节点会被排除，否则一个候选都没有）")
+	}
 	d := m.copyLocked()
 	// Settings 里有 *int（LeaseMinutes），不能再用 == 比较：比的是指针，
 	// 每次面板保存都会判成「变了」→ 清空全部租约 → 所有账号重挑出口。

@@ -1584,7 +1584,7 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
               <tbody id="switchBody"></tbody>
             </table>
           </div>
-          <div class="note">只在节点<b>从订阅消失</b>或<b>持续</b>不可用（超过 10 分钟）时才迁移；同订阅优先，
+          <div class="note">只在节点<b>从订阅消失</b>或<b>持续</b>不可用（超过「配置」页里设的防抖时长，默认 10 分钟）时才迁移；同订阅优先，
             同订阅没有健康节点才跨订阅。每账号每自然日（UTC+8）最多换一次，额度用完后该号保持 503 到次日零点——
             这是为了防止「探测抖动 → 换 IP → 又抖 → 又换」的连环漂移。手工停用的节点不触发迁移。</div>
         </details>
@@ -1600,7 +1600,7 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
             <label>单节点账号上限<input id="proxyMaxPerNode" type="number" min="0" placeholder="0 = 不限">
               <span class="hint">达上限的节点不再被分配/换线选中；全满时会报错而不是超额</span></label>
             <label>国家偏好<input id="proxyCountries" type="text" placeholder="JP, SG（留空 = 不限）">
-              <span class="hint">ISO 两位码。优先挑命中的节点；出口画像未知的节点会被跳过（需打开 proxy_exit_lookup）</span></label>
+              <span class="hint">ISO 两位码。优先挑命中的节点；出口画像未知的节点会被跳过——<b>必须先打开 <code>features.proxy_exit_lookup</code></b>，否则保存会被拒绝（画像全未知 = 一个候选都没有）</span></label>
           </div>
           <div class="note">租约：账号行选「默认随机」时，同一账号在租约期内固定走同一条节点，到期才换一条（尽量换不同的）。
             这是为了不让同一个号的出口在请求之间漂——风控看的是「这个账号的出口在变」。设 0 可退回每个请求重抽（不推荐）。</div>
@@ -2330,6 +2330,9 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
               <label class="fld"><span class="lb">每日最多换出口</span>
                 <input name="subscriptions_max_switch_per_day" type="number" min="0" placeholder="1">
                 <span class="hint">每账号每 UTC+8 自然日；0 = 关闭自动换线</span></label>
+              <label class="fld"><span class="lb">不健康持续多久才换线（分钟）</span>
+                <input name="subscriptions_switch_unhealthy_grace_minutes" type="number" min="1" max="1440" placeholder="10">
+                <span class="hint">默认 10，上限 1440。防探测抖动烧掉当天唯一一次换线额度；调大更稳、调小换得更快</span></label>
             </div>
             <label class="fld"><span class="lb">允许的订阅主机</span>
               <input name="subscriptions_ssrf_allow_hosts" placeholder="air.example.com, .cdn.example.net">
@@ -2429,6 +2432,12 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
               该敏感字段不在本页面表单里，保存面板配置后热生效。只有自动签发不可用或已关闭、且没有手工凭证时，
               才会回 503 <code>three_d_credential_missing</code>。自动签发开关需手工修改
               <code>features.three_d_auto_token</code> 并重启。</div>
+            <div class="switch"><span class="lb">代理出口画像（ip-api）</span>
+              <input type="checkbox" name="proxy_exit_lookup"></div>
+            <div class="hint">默认关闭。打开后每次代理健康探测成功时<b>经该代理</b>向 ip-api.com 查一次出口
+              IP / 国家 / 住宅或机房 / ISP（每节点 6 小时内不重查），面板代理行显示出口信息、出口 IP 变化时打日志。
+              <b>代理池的「国家偏好」依赖它</b>——画像未知的节点在分配/换线时会被排除，所以配了国家偏好就必须打开。
+              注意免费档只有明文 HTTP，代理运营方能看到这次请求。改动即时生效。</div>
             <div class="switch"><span class="lb">会话粘性路由</span>
               <input type="checkbox" name="session_sticky_enabled"></div>
             <div class="hint" style="margin-top:10px">Upstash Redis 镜像、凭证目录与状态文件路径需手工编辑配置文件（判为重启项）。</div>
@@ -2848,7 +2857,7 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
           <option value="allow">白名单（只允许勾选的）</option>
         </select>
         <input id="ruleCredits" type="number" min="0" placeholder="积分线（0 = 不限）"
-               title="只在黑名单下生效：账号积分**低于**这个值时才禁用这些模型（低分的号别跑贵模型）。留空或 0 = 不看积分">
+               title="只在黑名单下生效：账号积分低于这个值时才禁用这些模型（低分的号别跑贵模型）。留空或 0 = 不看积分">
         <input id="ruleQ" type="search" placeholder="搜索模型" aria-label="搜索模型">
       </div>
       <div class="pick-bar">

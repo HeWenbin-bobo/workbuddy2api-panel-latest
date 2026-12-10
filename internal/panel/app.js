@@ -2429,6 +2429,7 @@ const CFG_MAP = {
   subscriptions_ssrf_mode: ['subscriptions', 'ssrf_mode'],
   subscriptions_ssrf_allow_hosts: ['subscriptions', 'ssrf_allow_hosts'],
   subscriptions_max_switch_per_day: ['subscriptions', 'max_switch_per_day'],
+  subscriptions_switch_unhealthy_grace_minutes: ['subscriptions', 'switch_unhealthy_grace_minutes'],
   ttl: ['session_sticky', 'ttl'],
   timeout_seconds: ['upstream', 'timeout_seconds'], header_timeout_seconds: ['upstream', 'header_timeout_seconds'],
   idle_timeout_seconds: ['upstream', 'idle_timeout_seconds'], user_agent: ['upstream', 'user_agent'],
@@ -2442,6 +2443,8 @@ const CFG_MAP = {
   sanitize_brand_scope: ['features', 'sanitize_brand_scope'],
   embeddings_enabled: ['features', 'embeddings_enabled'],
   three_d_enabled: ['features', 'three_d_enabled'],
+  // 出口画像：国家偏好的前置条件（画像未知的节点在选节点时被排除）。
+  proxy_exit_lookup: ['features', 'proxy_exit_lookup'],
   session_sticky_enabled: ['session_sticky', 'enabled'],
   request_client_info: ['logging', 'request_client_info'],
   request_archive_context: ['logging', 'request_archive_context'],
@@ -6603,8 +6606,10 @@ function renderSubscriptions() {
     const hours = proxyData && proxyData.refresh_hours ? proxyData.refresh_hours : 6;
     const mode = (proxyData && proxyData.ssrf_mode) || 'strict';
     const cap = proxyData && proxyData.max_switch_per_day != null ? proxyData.max_switch_per_day : 1;
+    const grace = proxyData && proxyData.switch_unhealthy_grace_minutes ? proxyData.switch_unhealthy_grace_minutes : 10;
     note.textContent = '每 ' + hours + ' 小时自动拉取 · SSRF：' + mode +
-      ' · 每账号每日最多换 ' + cap + ' 次出口（在「配置」页的「代理订阅」块里修改）';
+      ' · 不健康持续 ' + grace + ' 分钟后才换线 · 每账号每日最多换 ' + cap +
+      ' 次出口（在「配置」页的「代理订阅」块里修改）';
   }
   // 今日换线表
   const sb = $('switchBody');
