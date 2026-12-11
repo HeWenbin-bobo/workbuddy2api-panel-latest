@@ -18,7 +18,7 @@
 
 > **当前基线**：Go 1.26.10，全部包跑 `go build ./...` + `go test ./...`（523 个 `*_test.go` 遍布 cmd 与 internal 各包）。执行事实以当前代码为准；历史记录用于追溯，不用旧结果替代本轮验收。
 
-> **当前进度（2026-12-09）**：已合入上游 `misakano7545/workbuddy2api-panel` 截至 `eb900ff` 的全部 17 个提交（上游 0 落后）。本地相对上游多出的功能：域级派发闸（`hold401.go` + `restrict.go` 的 401 失效潮 / 11140 连坐）、代理出口租约与批量分配（`lease.go` / `distribute.go`）、数据竞争修复（`*Value()` 访问器）、协议层三处静默丢内容修复、安全加固（弱密钥拒启动 / 配置回显脱敏 / 面板限流）。上游本轮带来的能力：限流事件账本（`ratelimit/events.go`，6004/429 触发快照 + 建议配额一键应用）、账号备注改存服务端 `state.json`、额度扫描配置页与热生效修正、`FillMissingConfigKeys` 升级自动补配置键、空 choices 帧补空 delta（严格客户端兼容）、DSML 闭标签残片剪除（issue #346）、统计层模型别名归并（默认关）、11140 连坐暂停一键解除。
+> **当前进度（2026-12-11）**：已合入上游 `misakano7545/workbuddy2api-panel` 截至 `eab0324` 的全部提交（上游 0 落后）。本地相对上游多出的功能：域级派发闸（`hold401.go` + `restrict.go` 的 401 失效潮 / 11140 连坐）、代理出口租约与批量分配（`lease.go` / `distribute.go`）、代理订阅自动拉取与每日限次换线（`subscriptions.go` / `switchrepair.go`）、数据竞争修复（`*Value()` 访问器）、协议层修复（三处静默丢内容 + usage 并入终态帧收尾，见踩坑 24）、安全加固（弱密钥拒启动 / 配置回显脱敏 / 面板限流）。上游本轮（12-11）带来的能力：`renew_dead_kind` 区分 refresh token 死法、重登/热重载换上新凭证即撤 `renew_dead` 与 12153 连坐计数（issue #370）、补回余额趋势色板 `--bh-1..7` 并新增 CSS 变量「定义 vs 引用」一致性测试 `TestCSSVarsAllDefined`（issue #347）。上一轮（12-09，`eb900ff`）带来的能力：限流事件账本（`ratelimit/events.go`）、账号备注改存服务端 `state.json`、额度扫描配置页与热生效修正、`FillMissingConfigKeys` 升级自动补配置键、空 choices 帧补空 delta（严格客户端兼容，本轮已按踩坑 24 收窄）、DSML 闭标签残片剪除（issue #346）、统计层模型别名归并（默认关）、11140 连坐暂停一键解除。
 >
 > **`restrictionGate` 有两个解除入口，语义不同不可合并**：`release()`（上游，解除**所有域**，返回 `map[域]剩余时长`，接 `POST /panel/api/restriction/release` 与额度扫描页按钮）与 `releaseRealm(realm)`（本地，解除**单个域**，返回 bool，接 `POST /panel/api/holds/release` 与账号池「派发暂停」卡片）。合并上游时若再出现同名 `release`，按此区分。
 
