@@ -23,7 +23,15 @@
 >
 > **`restrictionGate` 有两个解除入口，语义不同不可合并**：`release()`（上游，解除**所有域**，返回 `map[域]剩余时长`，接 `POST /panel/api/restriction/release` 与额度扫描页按钮）与 `releaseRealm(realm)`（本地，解除**单个域**，返回 bool，接 `POST /panel/api/holds/release` 与账号池「派发暂停」卡片）。合并上游时若再出现同名 `release`，按此区分。
 >
-> **本轮验收记录（2026-12-11，分支 `check/upstream-2026-12-11` → main）**：合并上游 `eab0324` + 修复 usage 收尾帧（踩坑 24）。Docker（golang:1.26 + node v20.19.2）下 `go build ./...`、`go test -v ./...`（32 包 ok / 0 FAIL / 69 个 `TestAppJS*` 真实执行 / 23 个环境性 SKIP）、`go test -race ./...`（32 包 ok）全过；协议修复做了**变异验证**（回退旧实现 → 新用例全红 → 恢复）；真实二进制 curl 冒烟 + 真实浏览器（agent-browser）12 页签、双色板、6 曲线异色、`renew_dead_kind` 标签、派发暂停与代理池控件均正常。**未覆盖**：真实 new-api 实例（用其收尾判据复刻验证）、真实 OpenAI SDK / Antigravity 客户端、真实账号与上游流量；23 个 SKIP 属环境性跳过而非通过。后续补真机链路时优先复核「panel → new-api → Claude Code」的 `content_block_stop → message_delta(含 usage) → message_stop` 收尾序列。
+> **本轮验收记录（2026-12-11，已合 main 并推送）**：合并上游 `eab0324` + 修复 usage 收尾帧（踩坑 24）。Docker（golang:1.26 + node v20.19.2）下 `go build ./...`、`go test -v ./...`（32 包 ok / 0 FAIL / 69 个 `TestAppJS*` 真实执行 / 23 个环境性 SKIP）、`go test -race ./...`（32 包 ok）全过；协议修复做了**变异验证**（回退旧实现 → 新用例全红 → 恢复）；真实二进制 curl 冒烟 + 真实浏览器（agent-browser）12 页签、双色板、6 曲线异色、`renew_dead_kind` 标签、派发暂停与代理池控件均正常。
+>
+> **真机链路实测（2026-12-11 下午，服务器 `100.114.203.61`，旁路隔离环境）**：在服务器上另起**测试 wb2api-panel**（新版 `1d20900` 镜像、生产 auths **只读**挂载、独立 data/config、关闭全部 schedule 主动任务）+ **测试 new-api**（独立 sqlite，不连生产 mysql/redis），验证通过：
+> - **直连新版 panel** `/v1/chat/completions`（stream:true）：usage 内联在 `finish_reason:stop` 那一帧上（`prompt_tokens:59 / completion_tokens:7 / total_tokens:66`），**无「假 choice + usage」帧、0 个空 choices 帧、恰好一条 `[DONE]`**。
+> - **经测试 new-api** `/v1/messages`（stream:true，走 OpenAI→Claude 转换）：SSE 以 `content_block_stop → message_delta（含 usage，output_tokens=41）→ message_stop` 结束，**未断流、usage 未丢**，`billing_usage.source="oai_chat"` 确认走了转换路径。
+> - **生产对照**：生产 7863 跑的是 `20261210-31d1e21-fix2`（**本身就带 usage 收尾修复**），所以新旧两侧都正常收尾——**没有复现到原始 bug**，真正的坏版本是 `20261210-31d1e21`（不带 fix2）。要复现需用那个镜像另起容器，本轮未做（用户决定新版正常即可）。
+> - **清理**：两个测试容器、测试目录、测试镜像 tag、临时 iptables 规则已全部删除并验证无残留；生产容器 healthy、`healthz` 200、new-api 200、生产 auths 只读未被写入。**注意**：生产 `auths/*.json` 从 44 涨到 46 是**生产 panel 自己**在 12:18/12:26 跑「import global 注册激活」新增的真实账号，与测试无关，**不要当成测试残留去删**。
+>
+> **仍未覆盖**：真实 OpenAI SDK / Antigravity 客户端实连、原始 `31d1e21`（不带 fix2）的坏版本对照复现。23 个 SKIP 属环境性跳过而非通过。
 
 ## 上游边界（红线）
 
@@ -286,7 +294,7 @@ docker run -d --name wb2api-panel --restart unless-stopped --user 10001:10001 \
 
 升级后必查：`docker ps` 状态 healthy、启动日志**没有** `Fatal` / `拒绝启动` / `proxy pool: proxy not found`（见踩坑 20）、`GET /panel/api/overview` 的 `version` 变了而 `accounts` 数量与升级前一致、发一个真实 chat 请求确认 200。**升级前必须先把 `docker inspect` 的 Mounts/Env/Ports 抄下来**，`docker run` 的参数要逐字一致（端口有三份绑定、`--user` 与 `WB2A_LISTEN` 都不能漏）。
 
-**远端没有 SSH 时用 QwenPaw**（见踩坑 21）：它在这台服务器上有 `execute_shell_command` 工具，能跑上面全部命令。
+**远端没有 SSH 时用 QwenPaw**（见踩坑 21）：它在这台服务器上有 `execute_shell_command` 工具，能跑上面全部命令。**优先走 REST API 而不是它的 Web 控制台**（控制台对话区会启动失败，见踩坑 21 更正）：`POST /api/console/chat/task` 提交任务 → `GET /api/console/chat/task/{task_id}` 轮询到 `finished`，返回里能看到每次 `execute_shell_command` 的真实命令与输出。**发 JSON body 时必须纯 ASCII 或显式 UTF-8**，本机 Python 默认把中文编成 GBK，会一律报「解析 body 错误」（踩坑 25）。
 
 
 - **真实浏览器验证用 Playwright，但产物要立刻清掉**：MCP 会把快照/console 日志写到 `.playwright-mcp/`，**快照含页面表单明文**（踩坑 13）。验证完 `rm -rf .playwright-mcp`，该目录已在 `.gitignore`。面板 key 存 `localStorage['wb2api.key']`，注入后重载页面即可免登录。
@@ -331,9 +339,9 @@ git push origin "v$VERSION"
 
 ## 踩过的坑（Bug 教训，勿重蹈）
 
-> 编号是历史交叉引用的稳定标识，不因整理而重排。新增教训从当前最大编号 +1 开始（当前下一条为 25）。按函数名、提交号或错误文本全文检索。
+> 编号是历史交叉引用的稳定标识，不因整理而重排。新增教训从当前最大编号 +1 开始（当前下一条为 27）。按函数名、提交号或错误文本全文检索。
 >
-> **分段索引**：1～3 判据同源 / 账号分支｜4～6 鉴权 / 兜底 / 幂等｜7 网络与代理｜8 AutoBot｜9～10 验收假绿（依赖缺失 / ok 不等于做成）｜11～15 并发 / 作用域 / 批量操作与测试有效性｜16～17 随机粒度与判据时效｜18～19 指针字段与文案一致性｜20～22 配置校验 / 远程部署 / 代理出口真实性｜23 验证流程（合并前必做项）｜24 协议字段兼容性（对端收尾契约）。
+> **分段索引**：1～3 判据同源 / 账号分支｜4～6 鉴权 / 兜底 / 幂等｜7 网络与代理｜8 AutoBot｜9～10 验收假绿（依赖缺失 / ok 不等于做成）｜11～15 并发 / 作用域 / 批量操作与测试有效性｜16～17 随机粒度与判据时效｜18～19 指针字段与文案一致性｜20～22 配置校验 / 远程部署 / 代理出口真实性｜23 验证流程（合并前必做项）｜24 协议字段兼容性（对端收尾契约）｜25 本机中文编码（GBK vs UTF-8）｜26 本机代理与浏览器（Tailscale 段绕过）。
 
 1. **签到判据两处漂移**（`f6c4a45`）：面板登录入口的签到判据没对齐 `SupportsPersonalGrowth`，同一账号「能不能签到」在 UI 显示和实际执行不一致。**凡「某账号该不该做某事」的判据，只许一份实现，UI 与引擎必须同源。**
 
@@ -373,10 +381,20 @@ git push origin "v$VERSION"
 19. **面板文案是「判据」的一部分，不是装饰**（同一轮，代码审查两条 MEDIUM 都是它）：确认框写「已绑定的固定出口会被改写」，而实现是「绑在启用节点上的号一律不动」；文案写「摊到启用且可用」，而实现刻意只看「启用」不看探测健康（该 UI 里「可用」一贯 = 健康）。两处都会让运维做出错误决定——要么怕「全池换 IP」不敢跑本该跑的修复，要么以为会跳过红节点、结果账号被绑到不通的节点上。**改行为时必须回头改所有向用户描述该行为的文字（确认框、note、下拉项、README），逐条对上**，这是踩坑 1/3「界面显示与实际执行不一致」在文案层的同一件事。
 
 20. **「配置校验」把运营常态当损坏，会让进程起不来**（2026-12-05 端到端实测命中）：`proxypool.New()` 原先对每条落盘绑定调 `validateBindingLocked`，而它对 `fixed` 要求 `proxy_id` 指向**现存的**节点。订阅更新会把节点整条换掉（URL 变了就是新 ID），旧绑定必然悬空——这在运营里是常态，不是损坏。结果：换过订阅的服务器**重启直接退出**，报 `proxy pool: proxy not found`，而本可以自动修复它的 `AutoRepair` 根本没机会跑。**校验要分清「配置写坏了」与「配置指向的东西暂时不在了」**：前者拒绝启动，后者留给修复逻辑。现在只拒 `fixed` 缺 `proxy_id`、`random` 带 `proxy_id`、`mode` 拼错三种真损坏。同族：踩坑 17（瞬时状态 vs 配置意图）。
-21. **远程部署前先确认「这台机器能不能被自己连上」，别默认 SSH 可用**（2026-12-05）：远端服务器 `100.114.203.61` 的 22 端口从本机连不上（electerm 走的是别的通道），但同一台机器上有 **QwenPaw**（`http://100.114.203.61:8088`，Web 控制台 + `execute_shell_command` 工具）可以执行任意 shell。**排查「连不上」时先看有没有别的执行通道**（Web 控制台 / agent 工具 / 云厂商 VNC），不要卡在 SSH 上。QwenPaw 的用法：Playwright 打开 → 登录 → 新建对话 → 直接下指令；它的真实 API 前缀是 `/api/`（`/api/chats`、`/api/agents`），token 在 `localStorage.qwenpaw_auth_token`，但**走 UI 更省事**（逆向 API 花的时间远超收益）。
+21. **远程部署前先确认「这台机器能不能被自己连上」，别默认 SSH 可用**（2026-12-05；2026-12-11 更新通道用法）：远端服务器 `100.114.203.61` 的 22 端口从本机连不上（electerm 走的是别的通道），但同一台机器上有 **QwenPaw**（`http://100.114.203.61:8088`，Web 控制台 + `execute_shell_command` 工具）可以执行任意 shell。**排查「连不上」时先看有没有别的执行通道**（Web 控制台 / agent 工具 / 云厂商 VNC），不要卡在 SSH 上。
+    **2026-12-11 更正：优先走 REST API，别死磕它的 Web 控制台。** 实测控制台的对话区会「控制台启动失败」（后端 API 响应 4~7s，前端并发启动超时；直连/走代理都复现，与代理无关），此时 UI 完全不可用，而 REST API 一直正常：
+    - 登录：`POST /api/auth/login`，body `{"username":..,"password":..}` → 把返回的 `token` 放进 `localStorage.qwenpaw_auth_token`；之后所有请求带 `Authorization: Bearer <token>`。
+    - 下指令：`POST /api/console/chat/task`，body 形如
+      `{"channel":"console","user_id":"default","agent_id":"default","session_id":"<已有会话id>","input":[{"role":"user","type":"message","content":[{"type":"text","text":"<指令>"}]}]}`
+      → 返回 `{"task_id":"task-<hex12>"}`；**同一个 session_id 复用**，agent 会带着上文。
+    - 取结果：`GET /api/console/chat/task/{task_id}` 轮询到 `status:"finished"`，`result.output[]` 里能看到每次 `execute_shell_command` 的真实 command 与输出。
+    - `input` 是**消息对象数组**（`content:[{type:text,text:...}]`），不是字符串；字段名或结构错都会得到 `400 There was an error parsing the body`（这个错误信息不区分「字段错」和「编码错」，见踩坑 25）。
+    - token 在 `localStorage.qwenpaw_auth_token`；登录/对话的 API 前缀是 `/api/`。**「走 UI 更省事」是过时结论**——逆向 API 花的时间远超收益，但 UI 挂掉时 API 是唯一出路，两者都要会。
 22. **「配了代理池」不等于「IP 隔离了」——先确认出口是不是真的多个**（2026-12-05）：v2rayA 的 20170/20171/20172 三个端口看起来像三条节点，实测出口 IP **全是 `43.255.191.6`**——它们只是同一个 `v2raya_core` 的三个 inbound，共用一条出站。把 26 个号分配到 3 个「节点」上，风控看到的仍是同一个 IP，而且因为集中反而更显眼。**配代理池前必须验证每个节点的实际出口 IP**（`curl -x <proxy> https://api.ipify.org` 逐个比），不同端口 ≠ 不同出口。另外容器连宿主机代理还有两层坑：`v2raya_core` 只绑 `127.0.0.1`，以及 `-A INPUT ! -i lo -p tcp --dports 20170:20172 -j DROP` 的显式防火墙——后者是**刻意的安全设计**，别为了连通去拆它，改容器 `--network host` 更合适。
 23. **「测试大体都绿了」不是跳过浏览器冒烟的理由，更不是提前合 main 的理由**（2026-12-09）：合上游 65 个提交时，`go build` / `go test ./...`（32 包全绿、0 SKIP、68 个 `TestAppJS*` 真实执行）/ `-race` / 端到端 curl 冒烟全过，就在**没做浏览器真实渲染冒烟**的情况下合了 main 并推送，验证报告里自己写着"未验证项：未做浏览器真实渲染冒烟"——用户当场指出。**"写了未验证项"不等于"已经告知风险"**：把未验证项写进报告却照常合并，只是把风险记录下来了，不是处置了。正确顺序是**先在分支上把冒烟跑完再合**；跑不完就停下来问用户，而不是合完再补。补做冒烟本身没查出缺陷（本地面板控件、上游新页、三页签、状态筛选都正常），但**"没查出问题"不能反证"当时可以跳过"**——如果那次真有问题，线上已经带着它了。同族：踩坑 8/9 的假绿，区别在于那两条是"测试没真跑"，这条是"该跑的验证压根没排进流程"。
 24. **「为兼容某类客户端而伪造协议字段」之前，先核对另一类客户端的收尾判据**（2026-12-11 修；缺陷由 31d1e21 引入）：空 choices 帧补假 choice 的严格客户端（Antigravity）兼容改动，把末段 usage 帧变成 `choices:[{index:0,delta:{}}] + usage`。而 OpenAI 兼容网关（new-api）的 OpenAI→Claude 流转换只认两种收尾信号——(a) usage 帧 choices 为空数组；(b) finish_reason 与 usage 同帧——假 choice 帧**两条都不满足**，于是不补 `message_delta` / `message_stop`，Claude Code 报 "Connection lost mid-response"、usage 与输出 token 全丢。**协议字段不是「多给一个总没坏处」：在对端实现里它可能是控制信号**，「信息量等价」不等于「行为等价」。修法不是二选一，而是让两类判据都成立：续写层把 usage 并进最后一条带 finish_reason 的终态帧（`continue.go` 的 `attachUsageToTerminal`），`normalizeFrame` 只在帧不带 usage 时才补假 choice；没有终态帧的异常路径才退回标准纯 usage 帧 `choices:[]`。改协议形态前把「OpenAI SDK / OpenAI 兼容网关 / 严格客户端」三类对端的收尾契约当检查清单过一遍（同族：踩坑 1/3 的判据同源，只不过这里的判据在**对端实现**里）。这类缺陷本仓测试全绿也照样漏：验收必须用**变异判据**——把两处实现回退成旧版，新增用例必须红（本轮实测全红，且输出正是报告里的坏帧形态）。
+25. **本机生成 JSON body 发远端时，中文必须显式 UTF-8——Windows 默认是 GBK**（2026-12-11，本次最耗时的坑）：本机 Git Bash 里 `python -c "print(json.dumps({...中文...}))"` 的输出编码是 **GBK**（Windows locale），重定向进文件再 `curl --data-binary` 发给远端，远端按 UTF-8 解析 → 一律 `400 There was an error parsing the body`。**换成纯 ASCII 立刻 200**。教训是**判别顺序**：先用纯英文发一次，通了就别再查字段名 / API 路径——问题在编码不在接口（我反着做，白花了大量时间逆向端点）。配套：`sys.stdout.reconfigure(encoding='utf-8')` 或 `io.open(path,'w',encoding='utf-8')` 写文件、`json.dumps(...,ensure_ascii=True)` 直接转义；本机控制台打印含特殊字符的响应也会 `UnicodeEncodeError: 'gbk' codec`，那是**本机显示问题**，不代表远端执行失败，别误判。
+26. **Tailscale 段不在本机代理绕过列表里，浏览器/Chrome 要单独处理**（2026-12-11）：本机系统代理 `127.0.0.1:7897` 的 `ProxyOverride` 有 `10.*` 但**没有 `100.64.0.0/10`**，于是对 `100.114.203.61` 的请求全被送进代理：curl 000 超时、Chrome 502。curl 一律加 `--noproxy '*'`（仅对这些内网地址）或设 `NO_PROXY=100.64.0.0/10,...`（**不改系统代理设置**）。agent-browser 启动 Chrome：`--args` 是**逗号分隔**（写成空格分隔的两个参数会让 Chrome 起不来，报 `exit code 3 ... DevToolsActivePort`），正确写法 `--args "--no-sandbox"` + `--proxy-bypass "100.114.203.61"`。**别用 `--no-proxy-server`**——那会把外网依赖也直连，QwenPaw 前端要拉的外网资源随之挂掉，页面只剩空白。另外 QwenPaw 前端对话区**依赖的启动 API 慢**（后端 4~7s）会导致「控制台启动失败」，与代理无关，此时改走 REST API（踩坑 21）。
 
 ## 用户偏好
 
