@@ -494,10 +494,16 @@ func TestNormalizeFrame(t *testing.T) {
 				map[string]any{"index": 0, "delta": map[string]any{"function_call": map[string]any{"name": "", "arguments": ""}}},
 			}},
 			`{"choices":[{"delta":{},"finish_reason":null,"index":0}],"id":"chatcmpl-wb2api","object":"chat.completion.chunk","usage":null}`},
-		{"empty choices gets one empty-delta choice (strict clients reject [])",
+		{"empty choices without usage gets one empty-delta choice (strict clients reject [])",
+			map[string]any{"id": "x", "choices": []any{}},
+			`{"choices":[{"delta":{},"index":0}],"id":"x","object":"chat.completion.chunk","usage":null}`},
+		// 纯 usage 帧必须保持空 choices（2026-12-11）：OpenAI 网关（new-api）靠
+		// 「usage 帧 choices 为空」识别收尾并补 message_delta/message_stop，补假 choice
+		// 会让它两种收尾信号都认不出来 → 客户端判断流、usage 全丢。
+		{"pure usage frame keeps empty choices (OpenAI gateway needs [])",
 			map[string]any{"id": "x", "choices": []any{},
 				"usage": map[string]any{"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3}},
-			`{"choices":[{"delta":{},"index":0}],"id":"x","object":"chat.completion.chunk","usage":{"completion_tokens":2,"prompt_tokens":1,"total_tokens":3}}`},
+			`{"choices":[],"id":"x","object":"chat.completion.chunk","usage":{"completion_tokens":2,"prompt_tokens":1,"total_tokens":3}}`},
 		{"top-level unknown fields dropped, usage null when absent",
 			map[string]any{"id": "x", "object": "chat.completion.chunk", "created": 1, "junk": "noise", "choices": []any{
 				map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"},
@@ -514,6 +520,31 @@ func TestNormalizeFrame(t *testing.T) {
 				t.Errorf("got  %s\nwant %s", raw, c.want)
 			}
 		})
+	}
+}
+
+// TestStreamPureUsageFrameKeepsEmptyChoices 直连（不经续写层）路径的验收口径：
+// 上游的纯 usage 帧必须原样保持 choices:[]，不能被补成「假 choice + usage」——
+// OpenAI 网关（new-api）靠空 choices 的 usage 帧识别收尾并补 message_stop（2026-12-11）。
+func TestStreamPureUsageFrameKeepsEmptyChoices(t *testing.T) {
+	raw := "data: {\"id\":\"x1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n" +
+		"data: {\"id\":\"x1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" +
+		"data: {\"id\":\"x1\",\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4,\"total_tokens\":7}}\n\n" +
+		"data: [DONE]\n\n"
+	frames, done := streamFrames(t, raw)
+	if done != 1 {
+		t.Fatalf("done frames=%d want 1", done)
+	}
+	if len(frames) != 3 {
+		t.Fatalf("frames=%d want 3", len(frames))
+	}
+	last := frames[len(frames)-1]
+	if last["usage"] == nil {
+		t.Fatalf("末帧应是纯 usage 帧: %v", last)
+	}
+	chs, ok := last["choices"].([]any)
+	if !ok || len(chs) != 0 {
+		t.Fatalf("纯 usage 帧必须保持 choices:[]（补假 choice 会让 OpenAI 网关收不了尾）: %v", last)
 	}
 }
 

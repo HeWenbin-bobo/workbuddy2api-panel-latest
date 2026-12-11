@@ -101,10 +101,16 @@ func TestContinueReaderTextCutContinues(t *testing.T) {
 	if usageFrames != 1 {
 		t.Fatalf("usage 帧数=%d want 1:\n%s", usageFrames, s)
 	}
-	// 纯 usage 帧不能是 `"choices":[]`：规范允许，但严格客户端（Antigravity 等）
-	// 见到空数组就整轮报 "no choices in chunk"。
+	// usage 必须并到本段最后一条终态帧上（2026-12-11），而不是单独发一条
+	// 「假 choice + usage」帧：后者让 OpenAI 网关（new-api）两种收尾信号都认不出，
+	// 不补 message_delta/message_stop，Claude Code 判断流。严格客户端（Antigravity）
+	// 关心的「choices 非空」在合并后依然成立。
 	if len(usageChoices) == 0 {
 		t.Fatalf("usage 帧的 choices 不能是空数组:\n%s", s)
+	}
+	uc, _ := usageChoices[0].(map[string]any)
+	if fr, _ := uc["finish_reason"].(string); fr != "stop" {
+		t.Fatalf("usage 应并到 finish_reason=stop 的终态帧上，got finish=%q:\n%s", fr, s)
 	}
 	if usage["prompt_tokens"] != float64(20) || usage["completion_tokens"] != float64(12) || usage["total_tokens"] != float64(32) {
 		t.Fatalf("usage 合并=%v want prompt=20 completion=12 total=32", usage)

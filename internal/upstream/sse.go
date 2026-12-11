@@ -604,13 +604,21 @@ func normalizeFrame(obj map[string]any) map[string]any {
 			}
 			nchs = append(nchs, nc)
 		}
-		if len(nchs) == 0 {
-			// 空 choices 帧（上游的纯 usage 帧 / 解析不出 choice 的空壳）按规范合法，
-			// 但严格客户端（Google Antigravity 等）见到 `"choices":[]` 就整轮报
-			// "no choices in chunk" 判失败。补一个空 delta 的 choice：信息量等价，
-			// 宽松与严格两种解析器都收（hub 8cb604d 的实测形态）。
+		if len(nchs) == 0 && obj["usage"] == nil {
+			// 空 choices 帧（解析不出 choice 的空壳）按规范合法，但严格客户端
+			// （Google Antigravity 等）见到 `"choices":[]` 就整轮报 "no choices in chunk"
+			// 判失败。补一个空 delta 的 choice：信息量等价，宽松与严格两种解析器都收
+			// （hub 8cb604d 的实测形态）。
 			// 不带 finish_reason 键——空值也像个终态，按 "finish_reason" 计终态的
 			// 客户端/日志会把它当第二个收尾。
+			//
+			// **带 usage 的帧不补**（2026-12-11）：纯 usage 帧保持 `"choices":[]`，因为
+			// OpenAI 兼容网关（new-api）的 OpenAI→Claude 流转换把「usage 帧 choices 为
+			// 空数组」当作两种收尾信号之一（另一种是 finish_reason 与 usage 同帧）。
+			// 补上假 choice 后两条都不满足，网关不补 message_delta / message_stop，
+			// Claude Code 判 "Connection lost mid-response"、usage 全丢。本层续写路径
+			// 已把 usage 并进终态帧（见 server.attachUsageToTerminal），严格客户端在
+			// 正常路径上同样见不到空 choices。
 			nchs = append(nchs, map[string]any{"index": 0, "delta": map[string]any{}})
 		}
 		out["choices"] = nchs

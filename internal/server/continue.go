@@ -880,6 +880,10 @@ func (r *continueReader) finishStream(sawDone bool) {
 	if r.done {
 		return
 	}
+	// 收尾要下发的帧先收集、后统一 emit：截断终态（如需）+ tail 回放。收集成一串
+	// 是为了让跨段合计 usage 能并进**最后一条终态帧**，而不是单独再发一条 usage 帧
+	// （原因见 attachUsageToTerminal）。
+	terminal := make([]string, 0, len(r.tail)+1)
 	// 段在没有任何 finish 的情况下以 EOF/读错误结束：疑似上游断流（正常收尾都带
 	// finish_reason）。客户端此前会看到「被标 completed 的中途截断」——这里把
 	// 本层早就知道的事实落到客户端可见的协议字段里（本文件开头那条契约：上层看到
@@ -898,23 +902,21 @@ func (r *continueReader) finishStream(sawDone bool) {
 			// 有真实输出才补终态：零输出段不能补——否则 StreamHint 的 validEvents 从 0
 			// 变 1，空流本该收敛的 502 观测会被伪装成「有内容的 200」。
 			if r.text.Len() > 0 || r.reason.Len() > 0 || r.toolSeen {
-				r.emitTruncationTerminal()
+				if f := r.truncationTerminalFrame(); f != "" {
+					terminal = append(terminal, f)
+				}
 			}
 		}
 	}
 	// 不续/续写失败：回放 tail（含 finish/末端帧，客户端行为与未接线时一致），
-	// 再补一条跨段合计 usage，最后 EOF（[DONE] 由 StreamHint 统一写出，恰好一条）。
-	for _, f := range r.tail {
-		r.emit(f)
-	}
+	// usage 跨段合计随最后一条终态帧下发，最后 EOF（[DONE] 由 StreamHint 统一写出，恰好一条）。
+	terminal = append(terminal, r.tail...)
 	r.tail = nil
 	if r.usage != nil {
-		// 空 choices 的纯 usage 帧：带上一个空 delta 的 choice（严格客户端见 [] 判整轮失败）。
-		// 不带 finish_reason——空值也像个终态，会污染按该字段计收尾的客户端与日志。
-		raw, _ := json.Marshal(map[string]any{"id": r.id, "object": "chat.completion.chunk",
-			"choices": []any{map[string]any{"index": 0, "delta": map[string]any{}}},
-			"usage":   r.usage})
-		r.emit(string(raw))
+		terminal = attachUsageToTerminal(terminal, r.usage, r.id)
+	}
+	for _, f := range terminal {
+		r.emit(f)
 	}
 	// 末段上游显式发了 [DONE]（正常收尾）就把它交给下游：StreamHint 只在「没见到 [DONE] 也
 	// 没见到终态」时补截断终态。中间各段的 [DONE] 照旧吞掉（续写接缝），唯独末段这一条是
@@ -948,7 +950,7 @@ func (r *continueReader) cutNoFinish(sawDone bool) bool {
 	return !sawDone && r.finish == "" && !r.errSeen
 }
 
-// emitTruncationTerminal 补一条截断终态帧（finish_reason=length）。
+// truncationTerminalFrame 构造一条截断终态帧（finish_reason=length），由 finishStream 下发。
 //
 // 本层是三条适配器（chat / responses / messages）共用的唯一接缝，所以补在这一处就能
 // 让三边同时如实标截断——它们各自早已把 length 映射正确（responses →
@@ -956,9 +958,10 @@ func (r *continueReader) cutNoFinish(sawDone bool) bool {
 // 缺的只是「这段没正常收尾」这个事实没被说出来。若在三个适配器各写一份，既重复又
 // 迟早漂移。取值口径见 upstream.TruncationFinishReason。
 //
-// 位置：必须在 tail 回放之后、usage 帧之前（OpenAI 惯例：终态帧在前，纯 usage 帧收尾）。
-// 断流分支下 tail 必为空（tail 只在见到 finish 后填充），故顺序天然正确。
-func (r *continueReader) emitTruncationTerminal() {
+// 位置：由 finishStream 排在 tail 回放之前（OpenAI 惯例：终态帧在前）。断流分支下
+// tail 必为空（tail 只在见到 finish 后填充），故顺序天然正确；usage 合计随后并入它。
+// 返回空串表示序列化失败（不下发，与原 emit 版静默跳过同口径）。
+func (r *continueReader) truncationTerminalFrame() string {
 	raw, err := json.Marshal(map[string]any{
 		"id":     r.id,
 		"object": "chat.completion.chunk",
@@ -969,9 +972,61 @@ func (r *continueReader) emitTruncationTerminal() {
 			"finish_reason": upstream.TruncationFinishReason,
 		}},
 	})
-	if err == nil {
-		r.emit(string(raw))
+	if err != nil {
+		return ""
 	}
+	return string(raw)
+}
+
+// attachUsageToTerminal 把跨段合计 usage 并入 frames 里**最后一条带 finish_reason 的
+// 终态帧**（就地改写该帧后返回）；一条终态帧都没有时，追加一条标准纯 usage 帧
+// （choices 为空数组）兜底。
+//
+// 为什么不再单独发「假 choice + usage」帧（2026-12-11，经 new-api 调 Claude 断流）：
+// OpenAI 兼容网关的 OpenAI→Claude 流转换只认两种收尾信号——
+//   (a) usage 帧的 choices 是空数组；
+//   (b) 带 finish_reason 的帧同帧带 usage。
+//
+// 此前这里发的是 `choices:[{index:0,delta:{}}] + usage`（为空 choices 帧补假 choice 的
+// 严格客户端兼容改动引入），两条都不满足：网关因此既不补 message_delta 也不补
+// message_stop，Claude Code 报 "Connection lost mid-response"、usage 与输出 token 全丢。
+// 合并后走 (b)：new-api 正常收尾，Antigravity 类严格客户端也见不到空 choices 帧。
+// 兜底路径（截断/异常、全程无终态帧）才回到 (a) 的标准纯 usage 帧。
+func attachUsageToTerminal(frames []string, usage map[string]any, id string) []string {
+	for i := len(frames) - 1; i >= 0; i-- {
+		var obj map[string]any
+		if json.Unmarshal([]byte(frames[i]), &obj) != nil {
+			continue
+		}
+		chs, _ := obj["choices"].([]any)
+		isTerminal := false
+		for _, ci := range chs {
+			c, _ := ci.(map[string]any)
+			if c == nil {
+				continue
+			}
+			if fr, ok := c["finish_reason"].(string); ok && fr != "" {
+				isTerminal = true
+				break
+			}
+		}
+		if !isTerminal {
+			continue
+		}
+		obj["usage"] = usage
+		raw, err := json.Marshal(obj)
+		if err != nil {
+			break // 序列化失败不该丢 usage：落到下面的纯 usage 帧兜底
+		}
+		frames[i] = string(raw)
+		return frames
+	}
+	raw, err := json.Marshal(map[string]any{"id": id, "object": "chat.completion.chunk",
+		"choices": []any{}, "usage": usage})
+	if err != nil {
+		return frames
+	}
+	return append(frames, string(raw))
 }
 
 // totalOutput 累计输出 token（跨段求和；mergeUsage 已按段累加 completion_tokens）。
