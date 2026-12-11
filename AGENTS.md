@@ -7,6 +7,7 @@
 | 要做的事 | 先读这里 |
 |---|---|
 | 了解目录、入口和模块职责 | 下方「项目结构速查」 |
+| 文件该放哪、临时产物怎么归档 | 「文件分类与仓库整洁」 |
 | 改签到 / 成长任务 / 账号类型分支 | 「面板与引擎判据同源」与「踩过的坑」按关键词检索 |
 | 提交、开 PR、处理 issue | 「Git / GitHub 协作规则」 |
 | 改 AutoBot 流水线 | 「AutoBot 协作规则」及 `AutoBot.yml` / `.github/workflows/autobot.yml` |
@@ -16,11 +17,13 @@
 | 合并上游更新 | 「Git / GitHub 协作规则」→「合并上游更新」（含语义冲突核查清单） |
 | 验证 / 起服务 / 跑测试 | 「验证与验收」（Docker、node、GOPROXY、浏览器冒烟的具体命令与坑） |
 
-> **当前基线**：Go 1.26.10，全部包跑 `go build ./...` + `go test ./...`（523 个 `*_test.go` 遍布 cmd 与 internal 各包）。执行事实以当前代码为准；历史记录用于追溯，不用旧结果替代本轮验收。
+> **当前基线**：Go 1.26.10，全部包跑 `go build ./...` + `go test ./...`（2026-12-11 计数：532 个 `*_test.go`、32 个测试包；以后写新文件后按 `git ls-files '*_test.go' | wc -l` 更新，别沿用过时数字）。执行事实以当前代码为准；历史记录用于追溯，不用旧结果替代本轮验收。
 
 > **当前进度（2026-12-11）**：已合入上游 `misakano7545/workbuddy2api-panel` 截至 `eab0324` 的全部提交（上游 0 落后）。本地相对上游多出的功能：域级派发闸（`hold401.go` + `restrict.go` 的 401 失效潮 / 11140 连坐）、代理出口租约与批量分配（`lease.go` / `distribute.go`）、代理订阅自动拉取与每日限次换线（`subscriptions.go` / `switchrepair.go`）、数据竞争修复（`*Value()` 访问器）、协议层修复（三处静默丢内容 + usage 并入终态帧收尾，见踩坑 24）、安全加固（弱密钥拒启动 / 配置回显脱敏 / 面板限流）。上游本轮（12-11）带来的能力：`renew_dead_kind` 区分 refresh token 死法、重登/热重载换上新凭证即撤 `renew_dead` 与 12153 连坐计数（issue #370）、补回余额趋势色板 `--bh-1..7` 并新增 CSS 变量「定义 vs 引用」一致性测试 `TestCSSVarsAllDefined`（issue #347）。上一轮（12-09，`eb900ff`）带来的能力：限流事件账本（`ratelimit/events.go`）、账号备注改存服务端 `state.json`、额度扫描配置页与热生效修正、`FillMissingConfigKeys` 升级自动补配置键、空 choices 帧补空 delta（严格客户端兼容，本轮已按踩坑 24 收窄）、DSML 闭标签残片剪除（issue #346）、统计层模型别名归并（默认关）、11140 连坐暂停一键解除。
 >
 > **`restrictionGate` 有两个解除入口，语义不同不可合并**：`release()`（上游，解除**所有域**，返回 `map[域]剩余时长`，接 `POST /panel/api/restriction/release` 与额度扫描页按钮）与 `releaseRealm(realm)`（本地，解除**单个域**，返回 bool，接 `POST /panel/api/holds/release` 与账号池「派发暂停」卡片）。合并上游时若再出现同名 `release`，按此区分。
+>
+> **本轮验收记录（2026-12-11，分支 `check/upstream-2026-12-11` → main）**：合并上游 `eab0324` + 修复 usage 收尾帧（踩坑 24）。Docker（golang:1.26 + node v20.19.2）下 `go build ./...`、`go test -v ./...`（32 包 ok / 0 FAIL / 69 个 `TestAppJS*` 真实执行 / 23 个环境性 SKIP）、`go test -race ./...`（32 包 ok）全过；协议修复做了**变异验证**（回退旧实现 → 新用例全红 → 恢复）；真实二进制 curl 冒烟 + 真实浏览器（agent-browser）12 页签、双色板、6 曲线异色、`renew_dead_kind` 标签、派发暂停与代理池控件均正常。**未覆盖**：真实 new-api 实例（用其收尾判据复刻验证）、真实 OpenAI SDK / Antigravity 客户端、真实账号与上游流量；23 个 SKIP 属环境性跳过而非通过。后续补真机链路时优先复核「panel → new-api → Claude Code」的 `content_block_stop → message_delta(含 usage) → message_stop` 收尾序列。
 
 ## 上游边界（红线）
 
@@ -79,6 +82,30 @@
 - 根目录 `AutoBot.yml` — AutoBot 流水线配置（第 132 行起「硬禁项」段：给执行者的线，不是软约束）
 - `internal/upstream/testdata/` — 真实上游响应头样本（official_*_head.txt 等），钉解析行为的测试素材
 - `internal/scheduler/` — 定时任务核心：`growth.go`（成长任务，阶段 0 快照跳过已完成项）、`scheduler.go`（签到/保活调度）、`enterprise_gate_test.go`（企业版分支判据测试，判据同源的执行端）
+
+### 文件分类与仓库整洁
+
+2026-12-11 整理结论：**现有目录分类已经合理，不要为「看起来整齐」去挪动源码包或改 Go 包路径**——`internal/` 742 个文件、`cmd/` 39 个按职责分包，移动只会制造巨大 diff 并打断上游合并。真正要管的是**新产生的文件落在哪**：
+
+| 类别 | 应该放哪 | 禁止 |
+|---|---|---|
+| 命令入口 | `cmd/<name>/`（server / login / signin / credit / trial） | 在根目录新建 `.go` |
+| 业务代码 | `internal/<领域>/`，与现有包同域；测试用同包 `xxx_test.go` | 跨域新建平行包、把测试塞进 `testdata/` |
+| 辅助脚本 | `scripts/`，沿用既有前缀（`autobot_` / `probe_` / `task_` / `cache_`） | 另起命名风格、把一次性脚本留在根目录 |
+| 工作流 | `.github/workflows/` | 在别处放 workflow 期望被 CI 发现 |
+| 钉行为的样本数据 | 所属包的 `testdata/`（如 `internal/upstream/testdata/`） | 提交真实账号响应里的凭证/正文 |
+| 项目文档 | 根目录只留 `README.md`（定位 + 快速开始 + 入口）与 `AGENTS.md`（AI 协作唯一真源，`CLAUDE.md` 仅 `@AGENTS.md` 导入） | 在根目录堆 `NOTES.md` / `TODO.md` / 临时分析稿 |
+| 一次性验证脚本、容器内产物 | **容器 `/tmp`**（脚本走 stdin 传入，源码 `:ro` 挂载），不落工作区 | 把冒烟脚本/输出提交进仓库 |
+| 运行态与浏览器产物 | `.omc/`、`.idea/`、`.remember/`、`.playwright-mcp/`、`auths/`、`data/`、`config.json` 等**已被 `.gitignore` 覆盖的运行目录** | 入库；Playwright 快照含面板表单明文（踩坑 13） |
+
+收尾自检（一轮改动结束时跑，几秒钟）：
+
+```bash
+git status --short                 # 只应出现本轮真要提交的文件
+git ls-files --others --exclude-standard   # 未跟踪文件：空才算干净
+```
+
+发现临时产物时**先看清是什么再处理**：本轮实测未跟踪文件为 0、根目录无散落脚本，所以**一个文件都没移动**——「整理」不等于必须挪动东西，更不允许把历史备份回搬进工作区（见「通用协作与交付纪律」）。
 
 ### 账号文件命名约定（热重载的硬前提）
 
@@ -219,9 +246,9 @@ AutoBot（`scripts/autobot.py` + `AutoBot.yml` + `.github/workflows/autobot.yml`
 
 ## 验证与验收
 
-- 改动后至少跑 `go build ./...`；有测试的包跑 `go test ./...`（518 个测试文件，别只跑自己改的那个包）。
-- **本机（Windows / 开发机）没有 Go 工具链，也没有 node**：`go build` / `go test` 必须走 Docker（`golang:1.26` 镜像，实际 1.26.11 满足 `go 1.26.10`）。**不要**因为本机 `go: command not found` 就跳过编译与测试，也不要把「没跑」说成「跑过了」。
-- **用 Docker 跑测试必须装 node，否则前端测试会被静默跳过**：`internal/panel` 有 70 处 `exec.LookPath("node")` 兜底 `t.Skip`，`golang` 官方镜像里**没有 node**，所以裸跑 `go test ./...` 会输出 `ok ... 32s`（退出码 0）却把整批 `TestAppJS*` 前端渲染用例跳过。装了 node 后 SKIP 应只剩 1 个（`TestUpgBinaryUpgradeSmoke`，它需要 `WB2API_UPGRADE_OLD_SRC` 指向旧版源码才跑）。
+- 改动后至少跑 `go build ./...`；有测试的包跑 `go test ./...`（全仓跑，别只跑自己改的那个包）。
+- **本机（Windows / 开发机）没有 Go 工具链，但 `node.exe` 在 PATH 里**（2026-12-11 实测更正，旧文写成"没有 node"是错的）：`go build` / `go test` 仍必须走 Docker（`golang:1.26` 镜像，实际 1.26.11 满足 `go 1.26.10`），而**浏览器冒烟可以直接用宿主机的 node + agent-browser**，不必为浏览器再装一套。**不要**因为本机 `go: command not found` 就跳过编译与测试，也不要把「没跑」说成「跑过了」。每次先 `where node` / `docker version` 实测，别照抄旧结论。
+- **用 Docker 跑测试必须装 node，否则前端测试会被静默跳过**：`internal/panel` 有大量 `exec.LookPath("node")` 兜底 `t.Skip`，`golang` 官方镜像里**没有 node**，所以裸跑 `go test ./...` 会输出 `ok ... 32s`（退出码 0）却把整批 `TestAppJS*` 前端渲染用例跳过。**不要再写死「SKIP 应只剩 1 个」**——2026-12-11 装好 node 后实测是 **23 个 SKIP**，全部有合理原因：root 下权限用例 4 个（`TestSaveConfigWhenDirNotWritable` / `TestLoadDirReportDirErrors` / `TestSaveAtomicPermissionHint` / `TestFaultReadOnlyDirPOSIX`）、升级冒烟 1 个（`TestUpgBinaryUpgradeSmoke`，需 `WB2API_UPGRADE_OLD_SRC`）、updater fixture 3 个、需真实账号/真实网络的 live 探针 15 个。验收口径是**逐个列出 SKIP 并说明原因**，而不是拿旧数字比对；同时打印 `--- PASS: TestAppJS` 的条数证明 JS 真跑了（本轮 69 个）。
 - **Debian 官方源会 502，node 从 npmmirror 下 tarball 更可靠**（2026-12-09 实测）：`apt-get install nodejs` 连续失败（`Connection failed` / `502 Bad Gateway`，换阿里云镜像又 404）。可用做法：`curl -fsSL -o /tmp/node.tar.gz https://npmmirror.com/mirrors/node/v20.19.2/node-v20.19.2-linux-x64.tar.gz && tar -xzf /tmp/node.tar.gz -C /usr/local && ln -sf /usr/local/node-v20.19.2-linux-x64/bin/node /usr/local/bin/node`。**别用 `.tar.xz`**——`golang:1.26` 镜像里没有 `xz`，`tar` 会直接失败。
 - **依赖下载失败要换 GOPROXY，别当成代码问题**：`proxy.golang.org` 在本机网络下会 `EOF`，导致整批包报 `[setup failed]`（不是编译错误，很容易误判）。加 `-e GOPROXY=https://goproxy.cn,direct` 重跑即可。
 - **`set -e` + 只读挂载会让测试"静默不跑"**：`go mod download all` 在 `:ro` 挂载下写 `go.sum` 失败，`set -e` 会把整个脚本中断，`go test` 压根没执行，输出却是 `EXIT=0`、FAIL/SKIP 全空——和"全绿"长得一模一样（同族踩坑 9 的假绿）。验证脚本里别对 `go mod download` 用 `set -e`，并且**跑完必须打印 `ok` 包数与 SKIP 数**，两者都对才算真跑过。
@@ -233,6 +260,8 @@ AutoBot（`scripts/autobot.py` + `AutoBot.yml` + `.github/workflows/autobot.yml`
   - 服务默认只绑 `127.0.0.1`，容器内要改 `WB2A_LISTEN=0.0.0.0:7863`（**不是** `LISTEN`——环境变量名以 `cmd/server/config.go` 的 `os.Getenv` 为准，猜错会静默回落配置文件值）。
   - 配置不存在时会**自动生成并写入随机 `api_key`**；脚本里要读回该值再带 `Authorization: Bearer`，否则全是 `invalid_api_key`。
   - 关容器用 `docker rm -f <name>`，冒烟容器命名固定（如 `wb-smoke`）便于清理。
+  - **冒烟端口先查占用，别默认 7863 空闲**（2026-12-11 实测）：宿主机 7863 当时已被一个**本任务之外的现有进程**占用（`netstat -ano | grep 7863` 能看到 PID），而容器映射到已占用端口时 `docker run` 仍会成功、`docker port` 却打不出映射。此时 curl 打到的是**那个旧实例**：`/panel/` 404、带新 key 的 overview 401，很容易被误判成「本次改动把鉴权改坏了」。正确做法：`netstat -ano | grep <端口>` 先看，被占就换一个（本轮用 17863）；**绝不按进程名去杀那个占用者**，它不是本任务派生的（同 OMC 进程安全线）。判别信号：同一 key 在**容器内** `wget` 自测能通、宿主机不通，就说明打错地方了。
+  - **Windows 上 `docker exec <容器> ls /tmp/...` 也要加 `MSYS_NO_PATHCONV=1`**：否则容器内路径会被 Git Bash 改写成本机临时目录，报 `cannot access 'C:/Users/.../AppData/Local/Temp/wbhome'`——这是路径转换问题，不是文件真不存在。同样地，`curl -o /tmp/x.json` 写到的是 Git Bash 的 `/tmp`（不是 Windows Python 看到的那个），**JSON 结果直接管道进 `python -I` 读 stdin**，别跨程序传 `/tmp` 路径。
 **远端服务器（Docker 部署）的升级流程**（2026-12-05 实证，服务器 `100.114.203.61`）：
 
 ```bash
@@ -264,7 +293,11 @@ docker run -d --name wb2api-panel --restart unless-stopped --user 10001:10001 \
 - 面板行为改动要实际起服务、开页面做真实渲染冒烟；改判定函数必须对应改 UI 展示，两侧口径一致（见「面板与引擎判据同源」）。
 - **浏览器真实渲染冒烟属于「合并前必做」，且必须在分支上完成**（2026-12-09 实测教训）：合并上游或较大面板改动时，先把服务真实起起来、用 Playwright 打开页面逐个点过**再**合 main。顺序不能反——「先合 main、再说稍后补冒烟」会把未验证的 UI 直接推到线上分支。起服务的做法：`golang:1.26` 容器里 `go build -o /tmp/wb ./cmd/server`，`WB2A_LISTEN=0.0.0.0:7863` 起进程，宿主机 `-p <端口>:7863` 暴露；配置不存在时服务会自动生成并写入随机 `api_key`，读回它再注入 `localStorage['wb2api.key']` 并重载页面免登录。
 - **冒烟要覆盖「有数据」的渲染路径，不能只看空态**：空账号池下很多卡片/表格本来就隐藏（如「派发暂停」`holdsBox` 无暂停时 `hidden`），只看空页会漏掉渲染缺陷。做法是真实点击每个页签/视图，再对纯前端渲染函数（如 `renderHolds`）直接喂构造数据，确认表格行数、按钮文案、格式化后的时间/计数都对。
-- **切视图要用真实点击，不要在 evaluate 里直接改 `location.hash`**：hash 赋值不触发 `hashchange` 监听时，视图 `hidden` 仍为 true，会误判成"导航坏了"。用 `browser_click` 点导航项，或点完等一帧再读 `section.view` 的 `hidden`。
+- **切视图要用真实点击，不要在 evaluate 里直接改 `location.hash`**：hash 赋值不触发 `hashchange` 监听时，视图 `hidden` 仍为 true，会误判成"导航坏了"。用 `browser_click` / agent-browser 的 `document.querySelectorAll('[data-view]')[i].click()` 点导航项，点完等一帧再读 `section.view` 的 `hidden`。
+- **agent-browser 是 Playwright 的可用替代，本机已装**（2026-12-11 首次实测跑通）：`agent-browser skills get core` 先看用法，然后 `open` / `snapshot -i` / `eval` / `close` 即可驱动真实 Chrome。两个实测坑：Chrome 自动拉起失败（`exit code 3 ... DevToolsActivePort`）时 **`--args "--no-sandbox"`** 就能开；`eval` 传 JS 时**别用单行 `if (x) a=1; else a=2;`**（CLI 会报 `Invalid left-hand side in assignment`），改成 `x ? (a=1) : (a=2)` 或完整 if/else 块。面板 key 同样注入 `localStorage['wb2api.key']` 后重载。
+- **验证「值真的生效」要读计算样式，不能只读属性字符串**：余额趋势色板那类 bug 的现场就是「DOM 里 6 条 `<path>` 都在、`stroke` 属性写着 `var(--bh-1)`，但变量没定义」。正确断言是 `getComputedStyle(path).stroke` 去重后有 6 个不同颜色（本轮实测 `rgb(240,224,112)` / `rgb(167,250,112)` …），而不是 `path.getAttribute('stroke')` 非空。**深/浅两套主题要分别测**：先把 `data-theme` 原值存下来，测完还原；`document.documentElement` 初始没有 `data-theme` 属性时代表深色（`:root`），设成 `light` 才走浅色块——只测当前主题等于另一半没验。同理，配色/曲线类改动要**喂构造数据**调用渲染函数（`renderBalanceChart(series)` / `renderAccounts(list)` / `renderHolds(rows)`），空态看不到任何曲线。
+- **页面控件「没找到」先查它是不是在折叠的 `<details>` 里**：代理池的租约 / 国家偏好 / 单节点账号上限都在默认收起的「高级」区块，`innerText` 查不到关键词不代表控件丢了。用 `el.closest('details').open = true` 展开后再断言；`index.html` 里 grep 到、浏览器里"没有"，多半是这个原因，而不是合并时被删了。
+- **改动协议形态 / 收尾帧时，测试必须带「变异判据」**（2026-12-11 实测）：本仓自己的测试全绿也漏掉了「假 choice 帧让 new-api 收不了尾」（踩坑 24），因为旧断言本身就是按旧行为写的。有效做法两步：① 把对端的收尾契约写成断言（这里复刻 new-api 只认「空 choices 的 usage 帧」或「finish+usage 同帧」两条）；② **把实现临时回退成旧版（测试保留）跑一遍，新用例必须红**，并留下旧形态确实收不了尾的对照组，然后恢复修复版。只写「新行为应该长这样」的正向断言，抓不住「对端根本不认这个形态」这类缺陷。回退/恢复用 `git checkout HEAD -- <文件>` 前先备份修复版到临时目录，恢复后 `git diff --stat` 确认与预期一致。
 - 定时任务/签到类改动：核对「企业版 / API Key 账号不签到」之类账号类型分支。
 - 网络/代理层改动（`internal/upstream` / `internal/proxypool`）优先用真实连接写钉行为的测试（参考 `internal/upstream/testdata` 的做法：用真实 TLS 连接钉死 Connection 头不破坏连接复用）。
 - CI 与发布改动先在分支上验证工作流语法，再合 main。
