@@ -128,4 +128,30 @@ func TestConfigExampleIsValid(t *testing.T) {
 	if c.Subscriptions.SSRFAllowHosts == nil {
 		t.Error("subscriptions.ssrf_allow_hosts 示例应存在（空数组即可）")
 	}
+	// 2026-12-13 合上游新增的对外旋钮：都必须在示例里可见，否则用户只能从 README
+	// 反推。默认值刻意全部「零变化」——新增功能不配就等于没开。
+	if !strings.Contains(string(raw), `"pseudo_stream"`) {
+		t.Error("server.pseudo_stream 示例应存在（默认 false）")
+	}
+	if c.Server.PseudoStream {
+		t.Error("server.pseudo_stream 示例值应为 false（伪流式默认关）")
+	}
+	if c.Pool.ReserveCreditsSoft != 0 {
+		t.Errorf("pool.reserve_credits_soft 示例应为 0（默认关闭），得到 %d", c.Pool.ReserveCreditsSoft)
+	}
+	if c.Pool.ReserveCreditsByUID == nil {
+		t.Error("pool.reserve_credits_by_uid 示例应存在（空对象即可）")
+	}
+	if c.Pool.DailyCreditLimit != 0 {
+		t.Errorf("pool.daily_credit_limit 示例应为 0（默认关闭），得到 %v", c.Pool.DailyCreditLimit)
+	}
+	if c.Pool.DispatchMaxWait != "2s" {
+		t.Errorf("pool.dispatch_max_wait 示例应为 2s（排队上限缺省），得到 %q", c.Pool.DispatchMaxWait)
+	}
+	if c.Models.Routes == nil {
+		t.Error("models.routes 示例应存在（空数组即可）")
+	}
+	if c.CN.BillingFallback == nil {
+		t.Error("cn.billing_fallback 示例应存在（空数组即可）")
+	}
 }

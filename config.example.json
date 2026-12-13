@@ -6,7 +6,8 @@
   "server": {
     "read_timeout": "300s",
     "shutdown_timeout": "30s",
-    "max_payload_bytes": 67108864
+    "max_payload_bytes": 67108864,
+    "pseudo_stream": false
   },
   "panel": {
     "package_detail_limit": 5,
@@ -74,7 +75,9 @@
     "billing_base": ""
   },
   "cn": {
-    "chat_base": ""
+    "chat_base": "",
+    "billing_base": "",
+    "billing_fallback": []
   },
   "upstream": {
     "timeout_seconds": 120,
@@ -126,6 +129,7 @@
     "hidden": [],
     "allowed": [],
     "bare_realm": "",
+    "routes": [],
     "merge_aliases_in_usage": false
   },
   "security": {
@@ -178,6 +182,12 @@
     "credit_floor": 100,
     "model_quota_skip_percent": 0,
     "reserve_credits": 10,
+    "reserve_credits_soft": 0,
+    "reserve_credits_by_uid": {},
+    "daily_credit_limit": 0,
+    "min_dispatch_interval": "0",
+    "min_dispatch_jitter": "0",
+    "dispatch_max_wait": "2s",
     "model_fallback": {},
     "_comment_quotascan": "主动配额扫描：真计费请求（每条线一次最小对话），默认关闭。只扫每个账号近期实测过的模型，每轮最多 quota_scan_batch 条。",
     "quota_scan_enabled": false,
