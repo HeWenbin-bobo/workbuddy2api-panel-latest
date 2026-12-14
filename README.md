@@ -597,6 +597,18 @@ DMG 未公证，首次打开需要右键 →「打开」。
 
 | 能力 | 说明 |
 |---|---|
+| **Responses 有状态** | `store:true` 归档 + `previous_response_id` 续链回放；进程内 TTL 表（24h/512 条/64MB），重启即丢、不跨副本，链断明确回 `404 previous_response_not_found`。子资源 `GET`/`DELETE`/`cancel`/`input_items`；`cancel` 只取消在途，已完成回 409。默认「每轮带全量 input」的 Codex 形态零变化 |
+| **伪流式** | `server.pseudo_stream`（默认关）：先聚合成功再合成 SSE，断流/空完成可在客户端零内容阶段无损换号；代价是首帧等到整段生成完成 |
+| **模型路由表** | `models.routes`：有序首命中、`match` 对裸名通配、`target` 可带 `cn:`/`global:` 锁域，`override_catalog` 控制是否劫持目录已有模型。与 `models.aliases` 分工：后者改名并回显原名，前者改道且回显上游实际值 |
+| **每账号每日积分预算** | `pool.daily_credit_limit`（默认关）：单账号当日累计实扣 `usage.credit` 到线即让位，CST 自然日切日、持久化跨重启；面板账号行显示「今日已用/上限」 |
+| **保留积分软线 / 账号级阈值** | `reserve_credits_soft`：跌破软线只停**新会话**，已绑定会话烧到硬线才换号（保上游账号级前缀缓存）；`reserve_credits_by_uid`：按 uid 覆盖阈值，`0` = 该号清仓 |
+| **每账号出站节拍** | `pool.min_dispatch_interval` / `min_dispatch_jitter` / `dispatch_max_wait`（默认关）：同号两次出站的最小间隔 + 随机抖动，避免固定节拍被识别为脚本 |
+| **客户端接入页** | 面板「客户端接入」：按 Claude Code / Codex / opencode / dsh / crush / zcode / hermes 生成可粘贴配置片段。**只生成文本、不写盘**（面板可能跑在远端容器里） |
+| **会话成本归集** | 请求归档带 conversation key，`GET /panel/api/usage/conversations` 按会话聚合用量与积分（受归档保留期与扫描预算限制，超预算标 `partial`） |
+| **真实能力探针** | 面板「测试」改为真实能力探针：带工具、要求模型必须真调一次 `Read` 并回传随机 token，只对名字不对 token 不算通过 |
+| **导入导出增强** | 导出支持 `?uids=` 子集与 `?format=zip`（一号一 JSON + `_manifest.tsv`）；导入收 JSON/ZIP、`selectedIndexes` 逐个勾选、`duplicatePolicy=replace\|skip`，落盘前留批次备份可整批回滚 |
+| **CN 计费换域** | `cn.billing_fallback`：主 billing 域 401 时按序换备用官方主机（默认空 = 不换；显式配 `billing_base` 时自动关闭，防凭证外发） |
+| **11-128 同 body 重发** | 渠道级「请求被拦截，请重新发送」按同号同 body 退避重发（最多 2 次，400ms/800ms）；内容审核类 11-128 靠文案区分、不重发 |
 | **Web 控制台** | `internal/panel`，前端 go:embed 单文件进二进制，零外部依赖。账号池可视化（健康色条 / 积分量条 / 冷却倒计时）、积分到期分布、单号运维、批量任务、日志查看、明暗主题 |
 | **请求指标与脱敏日志** | 面板展示完成成功率 / HTTP 成功率 / 平均耗时 / 最近请求，响应带 `X-Request-Id`；JSONL 只归档请求元数据，不写提示词、响应正文或凭证。请求记录表带**调用来源**（客户端 IP / User-Agent，按 `logging.request_client_info` 可关），支持按 IP / UA / 模型 / 账号 / 请求 ID 与结果筛选 |
 | **浏览器内 OAuth 添加账号** | 面板「添加账号」按钮完成设备授权 → 凭证落盘 → **热加载进池（免重启）**，替代命令行 `login.sh` 流程 |
@@ -633,6 +645,8 @@ DMG 未公证，首次打开需要右键 →「打开」。
 | **领养前置修复** | 上游 `travelAdopt` 缺 report 前置导致领养恒失败于 `first_buddy task not completed yet`；本分支修正后实测 +300 到账（3/3 账号） |
 | **原生工具调用标记还原** | 上游（DeepSeek 系）的工具调用原生语法是带全角竖线的标记文本，**仅在请求声明了 `tools` 时**才被上游解析成结构化 `tool_calls`。实测 `tools` 声明在中转环节（Responses → chat/completions 等）丢失是常态，此时模型仍想调工具，标记就以纯文本落进 `content`——Codex 这类只执行结构化 `function_call` 的客户端会把它当普通正文写进会话历史，回合直接结束、工具一次都没跑。网关在出站响应里识别并还原成 `tool_calls`（流式与非流式都覆盖，见下文） |
 | **零输出守卫** | 上游「收下请求却零输出」（HTTP 200 + `finish_reason=length` + 正文/思考/工具全空，典型成因：输入越过模型**真实**窗口，声明的 `context_length` 被虚报）此前被当成一次成功：客户端拿到空正文，网关零日志零计数，下一次照旧挑同一个号撞同一面墙。现在流式在**写出第一个字节之前**判出来（首帧否决窗口延长到首个**可见输出**帧，role 帧不提交响应头）→ 换号重发一次，客户端完全无痕；非流式在聚合体上判定，同样重发一次。全池都撞则如实回 `502 zero_output_length` + 可行动 hint（缩短输入 / 调大 `max_tokens`），**不罚账号、不冷却**（这是请求形态问题，不是账号健康问题） |
+| **Responses 有状态（`store` / `previous_response_id`）** | `POST /v1/responses` 支持 `store:true` 落库与 `previous_response_id` 续链回放：只有显式 `store:true`（或带 `previous_response_id`）才存档，默认「每轮带全量 input」的 Codex 形态**零行为变化**。档案是**进程内 TTL 表**（24h / 512 条 / 64MB，单条 4MB 不落库、回放上限 8MB、链深 64），**重启即丢、不跨副本**——多副本部署时链断会明确回 `404 previous_response_not_found`（文案写明 TTL/副本原因），绝不静默当新会话。配套子资源：`GET` / `DELETE /v1/responses/{id}`、`POST /v1/responses/{id}/cancel`（只取消在途；已完成回 409 `response_not_cancellable`）、`GET /v1/responses/{id}/input_items`。回给客户端的 id 是网关自己生成的 `resp_<24hex>`（上游 id 跨账号轮转会重复）。 |
+| **伪流式 `server.pseudo_stream`（默认关）** | 流式请求先把上游完整聚合成非流式体，成功后再合成 SSE 下发。代价是首个内容帧要等整段生成完成（配合 `server.head_keepalive` 喂活连接，聚合期间只发 SSE 注释帧）；收益是**断流/空完成发生在客户端零内容阶段，可以无损换号重试**（普通透传路径一旦写出字节就改不了状态码）。聚合失败 / 空完成（零正文零推理零工具 + `finish_reason=stop`）都按账号轮转换号，客户端只看到注释帧。 |
 | **整体不可用模型提升** | 11102「该后端无此模型」原是逐账号负缓存：模型整体下架时每个号都要白撞一次，期间 `/v1/models` 照旧列出它。现在同一 realm 有 **≥2 个不同账号**都被上游明确回 11102 → 记为整体不可用（**只凭上游阳性证据，绝不从「远端目录里没有」反推**；11158「号型不允许」是账号权限差异，不参与提升）→ `/v1/models` 不再列出、点名调用在打上游之前 `400 model_unavailable` 指去换模型；面板「整体不可用模型」单列一张表（与「模型锁池」分清：那是限流等就有，这是等不到），给命中账号数 / 复检时刻 / 上游原话 + 逐条与一键恢复（恢复同时清掉各号的 11102 负缓存，否则「恢复了但请求永远挑不到号」）。24h 自动复检，随 `state.json` 持久化 |
 | **账号备份 / 迁移（未实现，待做设计）** | 面板「添加账号 → 备份 / 迁移」：导出为自包含快照（凭据原文 + 备注 + realm + 企业 id + device token），支持**逐个勾选**子集；可选口令加密，**加密在浏览器侧完成**（PBKDF2-SHA256 200k + AES-GCM），口令与明文都不经过网关落盘与日志。导入两种模式取**白名单**（未知值一律 400，不静默回落）：`merge` **只增加**——池中已有的 uid 一个字节都不写（从别人的老备份导入不会用陈旧 token 打断本机活跃号）；`replace` 覆盖/新增，但**快照外的账号一律保留**（刻意不提供「整体替换」，删凭证不可逆）。判重三层：池内 uid → 文件内重复 uid → 规范化（trim + 小写）后重复。备份**不含**本机配置、模型黑名单、保留积分阈值、排程与告警设置，导出文件里用 `note` 写清这条。**当前 main 上没有这个实现**（全树无 PBKDF2 / AES-GCM / `crypto.subtle`，账号导入只有 cockpit 格式一条路），别按这行去面板里找按钮。**已落地的版本**：面板「账号池 → 导出账号」= `GET /panel/api/accounts/export`，输出明文 JSON `{"accounts":[…]}`（凭据原文 + nickname/domain/realm/enterprise_id/expires_at + group/remark，**不含**暂停/禁用这类运行态），`?uids=a,b` 只导子集、`?format=zip` 打成一号一 JSON 加 `_manifest.tsv`；与导入同形，导出的文件直接喂回 `POST /panel/api/import/cockpit` 就能搬到另一台。导入收 JSON 或 ZIP（内存解包）、`selectedIndexes` 逐个勾选、`duplicatePolicy=replace|skip`，落盘前在 `auth_dir` 同级留批次备份，`GET /panel/api/accounts/transfer/backups` 列出、`POST /panel/api/accounts/transfer/rollback` 按 `backup_id` 整批还原（冷却剩余时间与熔断计数不还原）；仍没有口令加密，也没有浏览器侧 PBKDF2/AES-GCM（issue #287 的加密部分照上面那行做设计）。要加密快照或子集导出仍按上面那行做设计；眼下迁移账号按实际 `auth_dir` 与 `state_file` 目录搬迁（传统部署仍是 `auths/` + `data/`；Windows 桌面默认在 %APPDATA%\workbuddy2api），见「账号管理」与「凭据管理（auths）」两节
 | **生图 / 改图端点** | `POST /v1/images/generations`、`POST /v1/images/edits`：目录里的 image 模型单列进 `/v1/models`（`image_generation=true`），上游 `/v2/images/generations`、`/v2/images/edits` 透传；`image` 支持公网 URL / `data:` URL / multipart；回执原样透传（含 `usage.credit`），不转存字节 |
