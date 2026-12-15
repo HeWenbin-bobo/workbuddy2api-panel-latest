@@ -17,11 +17,13 @@
 | 合并上游更新 | 「Git / GitHub 协作规则」→「合并上游更新」（含语义冲突核查清单） |
 | 验证 / 起服务 / 跑测试 | 「验证与验收」（Docker、node、GOPROXY、浏览器冒烟的具体命令与坑） |
 
-> **当前基线**：Go 1.26.10，全部包跑 `go build ./...` + `go test ./...`（2026-12-14 计数：539 个 `*_test.go`、33 个测试包；以后写新文件后按 `git ls-files '*_test.go' | wc -l` 与 `git ls-files '*_test.go' | xargs -n1 dirname | sort -u | wc -l` 更新，别沿用过时数字）。执行事实以当前代码为准；历史记录用于追溯，不用旧结果替代本轮验收。
+> **当前基线**：Go 1.26.10，全部包跑 `go build ./...` + `go test ./...`（2026-12-15 计数：539 个 `*_test.go`、33 个测试包；以后写新文件后按 `git ls-files '*_test.go' | wc -l` 与 `git ls-files '*_test.go' | xargs -n1 dirname | sort -u | wc -l` 更新，别沿用过时数字）。执行事实以当前代码为准；历史记录用于追溯，不用旧结果替代本轮验收。
 
-> **当前进度（2026-12-14）**：已合入上游 `misakano7545/workbuddy2api-panel` 截至 `6cc1616` 的全部提交（上游 0 落后；merge commit `2c91289`，62 提交 / 22 PR / 94 文件 +10509/−500）。本地相对上游多出的功能：域级派发闸（`hold401.go` + `restrict.go` 的 401 失效潮 / 11140 连坐）、代理出口租约与批量分配（`lease.go` / `distribute.go`）、代理订阅自动拉取与每日限次换线（`subscriptions.go` / `switchrepair.go`）、数据竞争修复（`*Value()` 访问器）、协议层修复（三处静默丢内容 + usage 并入终态帧收尾，见踩坑 24）、安全加固（弱密钥拒启动 / 配置回显脱敏 / 面板限流）。
+> **当前进度（2026-12-15）**：已合入上游 `misakano7545/workbuddy2api-panel` 截至 `6cc1616` 的全部提交（上游 0 落后；merge commit `2c91289`，62 提交 / 22 PR / 94 文件 +10509/−500）。本地相对上游多出的功能：域级派发闸（`hold401.go` + `restrict.go` 的 401 失效潮 / 11140 连坐）、代理出口租约与批量分配（`lease.go` / `distribute.go`）、代理订阅自动拉取与每日限次换线（`subscriptions.go` / `switchrepair.go`）、数据竞争修复（`*Value()` 访问器）、协议层修复（三处静默丢内容 + usage 并入终态帧收尾，见踩坑 24）、安全加固（弱密钥拒启动 / 配置回显脱敏 / 面板限流）。
 >
-> **上游本轮（12-14，`6cc1616`）带来的能力**：`/v1/responses` **有状态**（`store` 归档、`previous_response_id` 回放、`GET/DELETE /v1/responses/{id}` / `cancel` / `input_items`；进程内 TTL 表 24h/512 条/64MB，**不是** Redis）；伪流式 `server.pseudo_stream`（先聚合再合成 SSE，断流可无损换号，默认关）；非流式 200 内错误帧换号 + 流式转号窗口延后；`models.routes` 有序路由表；`cn.billing_fallback` 换域（默认空 = 关，防凭证外发）；`pool.daily_credit_limit` / `reserve_credits_soft` / `reserve_credits_by_uid`；每账号出站最小间隔与抖动（默认关）；面板「客户端接入」页（`internal/agentcfg`，**只生成文本不写盘**）；会话成本归集 `usage/conversations`；能力探针（必须真调一次 Read）；导入导出 ZIP / 逐个子集 / 批次备份回滚；出站指纹跟版 CN 5.12.3 / GL 5.12.4 / CLI 2.181.0；11-128 同 body 重发；`cached_tokens` 为 null 不伪造 0。
+> **12-15 本轮（`7d454f1`，仅版本常量 + 注释 + 测试，无协议/逻辑改动）**：出站指纹跟版官方分发包到 **CN 5.13.1（commit `61cd03a9…`，releaseDate `1796898248490`）/ GL 5.12.5（commit `fa32a818…`，releaseDate `1797266420316`）**，CN 内置 CLI 升到 **2.185.0**，GL 内置 CLI 保持 **2.181.0**。改的常量分四处：`internal/loginsite/loginsite.go`（`ClientVersionWorkBuddyCN/GL`、`ClientVersionBuiltinCLICN/GL`）、`internal/upstream/headers.go`（`defaultClientVersionCN/Global`、`defaultCliVersionCN/Global`，出站 UA / X-Client-Version / X-IDE-Version 从这里取）、`internal/upstream/desktop.go`（CN/GL 桌面三元组）、以及 9 个测试文件（`loginsite` 的 `version_pin_test.go` / `loginsite_test.go`，`upstream` 的 `cn_contract_test.go` / `gl_contract_test.go` / `fingerprint_test.go` / `ua_family_test.go` / `useragent_test.go` / `client_identity_test.go` / `official_fixture_test.go`）。**注意 CN/GL 的 CLI 已不同步，不能全局替换 `2.181.0 → 2.185.0`**；`loginsite.ClientVersion = "2.176.0"` 是 CodeBuddy CLI 登录兜底版本，不是桌面 CLI，别动。本轮验收：Docker（golang:1.26 + node v20.19.2）`go build ./...` 通过、`go test -count=1 ./...` 33 包 ok / 0 FAIL / 3617 PASS / 24 SKIP / 71 个 TestAppJS、`go test -race ./internal/loginsite ./internal/upstream ./internal/panel` 全 ok；`agent-browser` 隔离冒烟（合成 2 账号、关全部定时任务、端口 17865）13 个视图切换正常、版本显示 `v2026.12.15.1400`、0 JS 错误。**版本常量只做静态/契约测试，未在真机上游账号复测；上游 `misakano7545` 未改版本，本仓 `origin/main` 现为 `7d454f1`。**
+>
+> **上游本轮（12-14，`6cc1616`）带来的能力**：`/v1/responses` **有状态**（`store` 归档、`previous_response_id` 回放、`GET/DELETE /v1/responses/{id}` / `cancel` / `input_items`；进程内 TTL 表 24h/512 条/64MB，**不是** Redis）；伪流式 `server.pseudo_stream`（先聚合再合成 SSE，断流可无损换号，默认关）；非流式 200 内错误帧换号 + 流式转号窗口延后；`models.routes` 有序路由表；`cn.billing_fallback` 换域（默认空 = 关，防凭证外发）；`pool.daily_credit_limit` / `reserve_credits_soft` / `reserve_credits_by_uid`；每账号出站最小间隔与抖动（默认关）；面板「客户端接入」页（`internal/agentcfg`，**只生成文本不写盘**）；会话成本归集 `usage/conversations`；能力探针（必须真调一次 Read）；导入导出 ZIP / 逐个子集 / 批次备份回滚；出站指纹跟版 CN 5.12.3 / GL 5.12.4 / CLI 2.181.0（**12-15 已升到 CN 5.13.1 / GL 5.12.5 / CN CLI 2.185.0，见上**）；11-128 同 body 重发；`cached_tokens` 为 null 不伪造 0。
 >
 > **本轮合入的语义决策**：本地原有一条 `previous_response_id` **显式 400 拒绝**（协议审查 M6，理由是「无状态网关静默丢弃引用 → 模型只看最后一轮」）。上游把「网关无法保存历史」这个前提删掉了——回放失败是**显式 404 `previous_response_not_found`**，恰好满足 M6 想要的「客户端能立刻发现」。故**删除本地 400 与 `hasNonEmptyKey`，接受上游有状态实现**。以后改 `/v1/responses` 时按这个结论走，不要再把无状态守卫加回来。
 >
@@ -98,7 +100,7 @@
 
 ### 文件分类与仓库整洁
 
-2026-12-11 整理结论：**现有目录分类已经合理，不要为「看起来整齐」去挪动源码包或改 Go 包路径**——`internal/` 742 个文件、`cmd/` 39 个按职责分包，移动只会制造巨大 diff 并打断上游合并。真正要管的是**新产生的文件落在哪**：
+2026-12-15 复查：**现有目录分类仍然合理，一个文件都没有移动**——根目录 16 个文件全部被跟踪（无散落脚本 / NOTES / 临时分析稿），`git ls-files --others --exclude-standard` 为空；运行态目录 `.omc/`（598K）、`.idea/`（17K）、`.remember/`（3.5M）都在 `.gitignore` 覆盖内，**不要入库也不要当成仓库文件整理**；空的 `.cache/` 目录（0 字节、无引用）已删除。2026-12-11 的原始结论继续有效：**不要为「看起来整齐」去挪动源码包或改 Go 包路径**——`internal/` 753 个文件、`cmd/` 40 个按职责分包，移动只会制造巨大 diff 并打断上游合并。真正要管的是**新产生的文件落在哪**：
 
 | 类别 | 应该放哪 | 禁止 |
 |---|---|---|
@@ -118,7 +120,7 @@ git status --short                 # 只应出现本轮真要提交的文件
 git ls-files --others --exclude-standard   # 未跟踪文件：空才算干净
 ```
 
-发现临时产物时**先看清是什么再处理**：本轮实测未跟踪文件为 0、根目录无散落脚本，所以**一个文件都没移动**——「整理」不等于必须挪动东西，更不允许把历史备份回搬进工作区（见「通用协作与交付纪律」）。
+发现临时产物时**先看清是什么再处理**：2026-12-15 复查未跟踪文件为 0、根目录无散落脚本，仅删掉一个空的 `.cache/` 目录，其余一个文件都没移动——「整理」不等于必须挪动东西，更不允许把历史备份回搬进工作区（见「通用协作与交付纪律」）。
 
 ### 账号文件命名约定（热重载的硬前提）
 
@@ -379,9 +381,9 @@ git push origin "v$VERSION"
 
 ## 踩过的坑（Bug 教训，勿重蹈）
 
-> 编号是历史交叉引用的稳定标识，不因整理而重排。新增教训从当前最大编号 +1 开始（当前下一条为 30）。按函数名、提交号或错误文本全文检索。
+> 编号是历史交叉引用的稳定标识，不因整理而重排。新增教训从当前最大编号 +1 开始（当前下一条为 32）。按函数名、提交号或错误文本全文检索。
 >
-> **分段索引**：1～3 判据同源 / 账号分支｜4～6 鉴权 / 兜底 / 幂等｜7 网络与代理｜8 AutoBot｜9～10 验收假绿（依赖缺失 / ok 不等于做成）｜11～15 并发 / 作用域 / 批量操作与测试有效性｜16～17 随机粒度与判据时效｜18～19 指针字段与文案一致性｜20～22 配置校验 / 远程部署 / 代理出口真实性｜23 验证流程（合并前必做项）｜24 协议字段兼容性（对端收尾契约）｜25 本机中文编码（GBK vs UTF-8）｜26 本机代理与浏览器（Tailscale 段绕过）｜27 合并上游的「提前 return」语义回退｜28 真机旁路测试的隔离判据｜29 远端构建与密钥外显（apk 源 / agent 脱敏）。
+> **分段索引**：1～3 判据同源 / 账号分支｜4～6 鉴权 / 兜底 / 幂等｜7 网络与代理｜8 AutoBot｜9～10 验收假绿（依赖缺失 / ok 不等于做成）｜11～15 并发 / 作用域 / 批量操作与测试有效性｜16～17 随机粒度与判据时效｜18～19 指针字段与文案一致性｜20～22 配置校验 / 远程部署 / 代理出口真实性｜23 验证流程（合并前必做项）｜24 协议字段兼容性（对端收尾契约）｜25 本机中文编码（GBK vs UTF-8）｜26 本机代理与浏览器（Tailscale 段绕过）｜27 合并上游的「提前 return」语义回退｜28 真机旁路测试的隔离判据｜29 远端构建与密钥外显（apk 源 / agent 脱敏）｜30 客户端版本跟版（4 处常量 / CN-GL CLI 不同步 / 安装包静态取证）｜31 浏览器冒烟（agent-browser 登录与清理）。
 
 1. **签到判据两处漂移**（`f6c4a45`）：面板登录入口的签到判据没对齐 `SupportsPersonalGrowth`，同一账号「能不能签到」在 UI 显示和实际执行不一致。**凡「某账号该不该做某事」的判据，只许一份实现，UI 与引擎必须同源。**
 
@@ -438,6 +440,10 @@ git push origin "v$VERSION"
 27. **合并上游时，上游新增的「提前 return」会静默回退本地的补偿逻辑**（2026-12-14）：`NoteModelCost` 里上游加了 `if tokens <= 0 { return }`（「没 token 就不记单价账本」），而本地 H-6 的语义是「tokens=0 的 3D 按次计费**仍然扣余额**」。文本合并零冲突、编译通过，只有 `TestNoteModelCostZeroTokensStillDeducts` 变红才暴露。**看到上游新增 early return 时，先问「本地有没有依赖后半段副作用的路径」**；合并后第一时间跑全量测试而不是只跑编译。同族：踩坑 12（缩进漂移把语句挪出作用域），都是「代码还在，但语义被挪走了」。
 28. **真机旁路测试的隔离判据要「可证明」，不能靠「我没动」**（2026-12-14）：在 `100.114.203.61` 上做合并验证时，隔离要素逐项钉住——测试容器 **另一个名字**（`wb2api-test-merge`）、**另一个宿主端口**（7865，且额外绑 Tailscale IP 以便本机浏览器访问）、**独立 config/data**（`/root/wbtest-run`）、**生产 auths 只读挂载**（`docker inspect` 里 `RW=false` 可证）、**关闭全部 schedule 主动任务**（启动日志逐个打印「已禁用」可证）。验收时还要反向证明生产没被碰：`docker inspect` 的 `StartedAt`/`RestartCount`、`healthz`、`overview` 账号数、`config.json` 的 mtime、以及生产日志里 `Fatal|panic|拒绝启动` 计数为 0。**「我小心了」不是证据，「容器启动时间还是两天前」才是。** 同族：踩坑 23（写了未验证项不等于处置了风险）。
 29. **远端构建卡住与密钥外显，两个都会伪装成别的问题**（2026-12-14）：① 在服务器上 `docker build` 时，`alpine:3.20` 的 `apk add` 在国内网络下极慢（几分钟才下几个包），表现为「构建没报错但一整天不动」。改用 `sed -i s#dl-cdn.alpinelinux.org#mirrors.aliyun.com#g /etc/apk/repositories` 的 `Dockerfile.test` 后数分钟完成；同时要确认没有**两个构建并行跑**（QwenPaw 的 agent 会自己补启动一条，`ps -ef | grep "docker build"` 能看到）。② 经 QwenPaw 的 `execute_shell_command` 读 `config.json` 的 `api_key` 会被 agent **脱敏**（`sk-***`），拿不到原值；`base64` 也会被识别。**正确做法是本地生成一个已知测试密钥写进测试实例的配置**（只影响测试容器），而不是想办法绕过脱敏。同族：踩坑 25（GBK 编码伪装成接口错误）——都是「先怀疑自己的取值/连接方式，别急着逆向对方」。另记：QwenPaw 的 `session_id` 串行，同一 session 有任务在跑时再提交返回 **409 `A task is already running for this chat`**，换一个 `session_id` 即可并行。
+
+30. **客户端版本跟版要改四处常量，且 CN/GL 的 CLI 已不同步**（2026-12-15，`7d454f1`）：官方分发包 CN `5.13.1` 内置 CLI `2.185.0`、GL `5.12.5` 内置 CLI 仍是 `2.181.0`——**不能全局替换 `2.181.0 → 2.185.0`**，必须按 realm 分别改：`internal/loginsite/loginsite.go`（`ClientVersionWorkBuddyCN/GL`、`ClientVersionBuiltinCLICN/GL`）、`internal/upstream/headers.go`（`defaultClientVersionCN/Global`、`defaultCliVersionCN/Global`——出站 UA / X-Client-Version / X-IDE-Version 从这里取，漏了它测试会红）、`internal/upstream/desktop.go`（CN/GL 桌面三元组 version/commit/releaseDate）、以及 9 个测试文件（`loginsite` 的 `version_pin_test.go` / `loginsite_test.go`，`upstream` 的 `cn_contract_test.go` / `gl_contract_test.go` / `fingerprint_test.go` / `ua_family_test.go` / `useragent_test.go` / `client_identity_test.go` / `official_fixture_test.go`）。`loginsite.ClientVersion = "2.176.0"` 是 CodeBuddy CLI 登录兜底版本，不是桌面 CLI，别动。**取证方法**：官方更新接口 `https://www.workbuddy.cn/v2/update?platform=workbuddy-win32-x64-user` 与 `.ai` 返回 version/url/sha256；下载 exe 后用 7zr 可解出 `versions/<ver>/resources/install-manifest.json`（appVersion）、`cli/product.json`（genieVersion/commit/date→毫秒）、`cli/package.json`（version 即内置 CLI）。**本轮只做了静态取证与契约测试，未在真机账号上复测出站指纹**；版本号对齐不等于协议层变更（协议/逻辑零改动）。
+
+31. **agent-browser 冒烟的三个实测坑**（2026-12-15）：① `agent-browser open` 首次启动可能超过 120s 才返回（后台继续，`get url` / `snapshot` 已可用），别急着判失败；启动参数用 `--args "--no-sandbox"`。② 面板未登录时前端每 5s 轮询会刷一批 `401 密钥无效或未填写` console 日志——这是预期行为；**登录后先 `console --clear` + `errors --clear` 再 `reload` 复检**，才能证明 0 JS 错误。登录方式：打开页面后在密钥输入框 `fill` 测试 key 并点击「进入」（key 会存 `localStorage['wb2api.key']`），不需要手动注入。③ 隔离冒烟用合成账号（`auth_dir` 指向容器内 `/tmp/smoke/auths`，文件名必须 `workbuddy*.json`）、关闭全部 `schedule.*_enabled`、`pool.quota_scan_enabled=false`、`accounts.reload_interval=0s`、`update.auto_enabled=false`，端口先 `netstat -ano | grep <端口>` 确认空闲（本轮 7863 被 electerm 占用，用 17865）。
 
 ## 用户偏好
 
