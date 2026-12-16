@@ -17,10 +17,10 @@
 | 合并上游更新 | 「Git / GitHub 协作规则」→「合并上游更新」（含语义冲突核查清单） |
 | 验证 / 起服务 / 跑测试 | 「验证与验收」（Docker、node、GOPROXY、浏览器冒烟的具体命令与坑） |
 
-> **当前基线**：Go 1.26.10，全部包跑 `go build ./...` + `go test ./...`（2026-12-15 计数：539 个 `*_test.go`、33 个测试包；以后写新文件后按 `git ls-files '*_test.go' | wc -l` 与 `git ls-files '*_test.go' | xargs -n1 dirname | sort -u | wc -l` 更新，别沿用过时数字）。执行事实以当前代码为准；历史记录用于追溯，不用旧结果替代本轮验收。
+> **当前基线**：Go 1.26.10，全部包跑 `go build ./...` + `go test ./...`（2026-12-16 计数：548 个 `*_test.go`、33 个测试包；以后写新文件后按 `git ls-files '*_test.go' | wc -l` 与 `git ls-files '*_test.go' | xargs -n1 dirname | sort -u | wc -l` 更新，别沿用过时数字）。执行事实以当前代码为准；历史记录用于追溯，不用旧结果替代本轮验收。
 
-> **当前进度（2026-12-15）**：已合入上游 `misakano7545/workbuddy2api-panel` 截至 `6cc1616` 的全部提交（上游 0 落后；merge commit `2c91289`，62 提交 / 22 PR / 94 文件 +10509/−500）。本地相对上游多出的功能：域级派发闸（`hold401.go` + `restrict.go` 的 401 失效潮 / 11140 连坐）、代理出口租约与批量分配（`lease.go` / `distribute.go`）、代理订阅自动拉取与每日限次换线（`subscriptions.go` / `switchrepair.go`）、数据竞争修复（`*Value()` 访问器）、协议层修复（三处静默丢内容 + usage 并入终态帧收尾，见踩坑 24）、安全加固（弱密钥拒启动 / 配置回显脱敏 / 面板限流）。
->
+> **当前进度（2026-12-16）**：上游 `misakano7545/workbuddy2api-panel` 的 `upstream/main` 已推进到 `a00743c`（比上次合入的 `6cc1616` 多 23 个提交）。本仓**没有全量 merge**，而是逐项选择性吸收（`974a9e0` + `95e2b83` 两个提交）：上游 PR #387 / #381 / #384（含 `25d2f84` 口径修正）/ #389、#394/#395 积分包单位过滤（`CapacityUnit=point` 资源点包不计入余额，issue #392/#390）、issue #391 国际版签到启用、12-16 动态抓包指纹更新（`v3ProbeUA` 三段 RPC UA + `X-Requested-With`、`checkinUA` Electron 全串、billing 资源包三条路径 `Accept-Language` zh/en）、hub 吸收批次（媒体保留线 `PickExcludingForRealmCost`/`mediaReserveBlocked`、出站剔除 `store`/`prompt_cache_retention`、异常 `finish_reason` 补 `error`/`network_error`、裸 HTTP 500 不 `NoteError`、`WWW-Authenticate` 诊断头、`upstream.model_idle_timeout_seconds`）、媒体模型下线（14401 `MarkModelGone` + 窄表 `knownMediaModel` 兜底）；以及本地自修：`/panel/api/packages` 并发 3→8 + 90s 服务端缓存 + 前端 120s 超时。**上游新增的大功能（#378 prompt 双向脱敏 +1013 行、#386 账号池多选、#385 到期提醒三档）与本地 `app.js`/配置冲突大或属产品决策，本轮未合**；`upstream/main` 仍领先本地（未 merge），下次合上游时要按「合并上游更新」的语义冲突清单逐项核。**未做真机上游账号复测**，全部由 3647 个单测/契约测试 + 隔离浏览器冒烟覆盖。
+
 > **12-15 本轮（`7d454f1`，仅版本常量 + 注释 + 测试，无协议/逻辑改动）**：出站指纹跟版官方分发包到 **CN 5.13.1（commit `61cd03a9…`，releaseDate `1796898248490`）/ GL 5.12.5（commit `fa32a818…`，releaseDate `1797266420316`）**，CN 内置 CLI 升到 **2.185.0**，GL 内置 CLI 保持 **2.181.0**。改的常量分四处：`internal/loginsite/loginsite.go`（`ClientVersionWorkBuddyCN/GL`、`ClientVersionBuiltinCLICN/GL`）、`internal/upstream/headers.go`（`defaultClientVersionCN/Global`、`defaultCliVersionCN/Global`，出站 UA / X-Client-Version / X-IDE-Version 从这里取）、`internal/upstream/desktop.go`（CN/GL 桌面三元组）、以及 9 个测试文件（`loginsite` 的 `version_pin_test.go` / `loginsite_test.go`，`upstream` 的 `cn_contract_test.go` / `gl_contract_test.go` / `fingerprint_test.go` / `ua_family_test.go` / `useragent_test.go` / `client_identity_test.go` / `official_fixture_test.go`）。**注意 CN/GL 的 CLI 已不同步，不能全局替换 `2.181.0 → 2.185.0`**；`loginsite.ClientVersion = "2.176.0"` 是 CodeBuddy CLI 登录兜底版本，不是桌面 CLI，别动。本轮验收：Docker（golang:1.26 + node v20.19.2）`go build ./...` 通过、`go test -count=1 ./...` 33 包 ok / 0 FAIL / 3617 PASS / 24 SKIP / 71 个 TestAppJS、`go test -race ./internal/loginsite ./internal/upstream ./internal/panel` 全 ok；`agent-browser` 隔离冒烟（合成 2 账号、关全部定时任务、端口 17865）13 个视图切换正常、版本显示 `v2026.12.15.1400`、0 JS 错误。**版本常量只做静态/契约测试，未在真机上游账号复测；上游 `misakano7545` 未改版本，本仓 `origin/main` 现为 `7d454f1`。**
 >
 > **上游本轮（12-14，`6cc1616`）带来的能力**：`/v1/responses` **有状态**（`store` 归档、`previous_response_id` 回放、`GET/DELETE /v1/responses/{id}` / `cancel` / `input_items`；进程内 TTL 表 24h/512 条/64MB，**不是** Redis）；伪流式 `server.pseudo_stream`（先聚合再合成 SSE，断流可无损换号，默认关）；非流式 200 内错误帧换号 + 流式转号窗口延后；`models.routes` 有序路由表；`cn.billing_fallback` 换域（默认空 = 关，防凭证外发）；`pool.daily_credit_limit` / `reserve_credits_soft` / `reserve_credits_by_uid`；每账号出站最小间隔与抖动（默认关）；面板「客户端接入」页（`internal/agentcfg`，**只生成文本不写盘**）；会话成本归集 `usage/conversations`；能力探针（必须真调一次 Read）；导入导出 ZIP / 逐个子集 / 批次备份回滚；出站指纹跟版 CN 5.12.3 / GL 5.12.4 / CLI 2.181.0（**12-15 已升到 CN 5.13.1 / GL 5.12.5 / CN CLI 2.185.0，见上**）；11-128 同 body 重发；`cached_tokens` 为 null 不伪造 0。
@@ -100,7 +100,7 @@
 
 ### 文件分类与仓库整洁
 
-2026-12-15 复查：**现有目录分类仍然合理，一个文件都没有移动**——根目录 16 个文件全部被跟踪（无散落脚本 / NOTES / 临时分析稿），`git ls-files --others --exclude-standard` 为空；运行态目录 `.omc/`（598K）、`.idea/`（17K）、`.remember/`（3.5M）都在 `.gitignore` 覆盖内，**不要入库也不要当成仓库文件整理**；空的 `.cache/` 目录（0 字节、无引用）已删除。2026-12-11 的原始结论继续有效：**不要为「看起来整齐」去挪动源码包或改 Go 包路径**——`internal/` 753 个文件、`cmd/` 40 个按职责分包，移动只会制造巨大 diff 并打断上游合并。真正要管的是**新产生的文件落在哪**：
+2026-12-16 复查：**现有目录分类仍然合理，一个文件都没有移动**——根目录 16 个文件全部被跟踪（无散落脚本 / NOTES / 临时分析稿），`git ls-files --others --exclude-standard` 为空；运行态目录 `.omc/`（610K）、`.idea/`（17K）、`.remember/`（4.0M）都在 `.gitignore` 覆盖内，**不要入库也不要当成仓库文件整理**。2026-12-11 的原始结论继续有效：**不要为「看起来整齐」去挪动源码包或改 Go 包路径**——`internal/` 761 个文件、`cmd/` 41 个按职责分包（全仓 836 个跟踪文件），移动只会制造巨大 diff 并打断上游合并。真正要管的是**新产生的文件落在哪**：
 
 | 类别 | 应该放哪 | 禁止 |
 |---|---|---|
@@ -120,7 +120,7 @@ git status --short                 # 只应出现本轮真要提交的文件
 git ls-files --others --exclude-standard   # 未跟踪文件：空才算干净
 ```
 
-发现临时产物时**先看清是什么再处理**：2026-12-15 复查未跟踪文件为 0、根目录无散落脚本，仅删掉一个空的 `.cache/` 目录，其余一个文件都没移动——「整理」不等于必须挪动东西，更不允许把历史备份回搬进工作区（见「通用协作与交付纪律」）。
+发现临时产物时**先看清是什么再处理**：2026-12-16 复查未跟踪文件为 0、根目录无散落脚本，一个文件都没移动——「整理」不等于必须挪动东西，更不允许把历史备份回搬进工作区（见「通用协作与交付纪律」）。
 
 ### 账号文件命名约定（热重载的硬前提）
 
@@ -381,9 +381,9 @@ git push origin "v$VERSION"
 
 ## 踩过的坑（Bug 教训，勿重蹈）
 
-> 编号是历史交叉引用的稳定标识，不因整理而重排。新增教训从当前最大编号 +1 开始（当前下一条为 32）。按函数名、提交号或错误文本全文检索。
+> 编号是历史交叉引用的稳定标识，不因整理而重排。新增教训从当前最大编号 +1 开始（当前下一条为 34）。按函数名、提交号或错误文本全文检索。
 >
-> **分段索引**：1～3 判据同源 / 账号分支｜4～6 鉴权 / 兜底 / 幂等｜7 网络与代理｜8 AutoBot｜9～10 验收假绿（依赖缺失 / ok 不等于做成）｜11～15 并发 / 作用域 / 批量操作与测试有效性｜16～17 随机粒度与判据时效｜18～19 指针字段与文案一致性｜20～22 配置校验 / 远程部署 / 代理出口真实性｜23 验证流程（合并前必做项）｜24 协议字段兼容性（对端收尾契约）｜25 本机中文编码（GBK vs UTF-8）｜26 本机代理与浏览器（Tailscale 段绕过）｜27 合并上游的「提前 return」语义回退｜28 真机旁路测试的隔离判据｜29 远端构建与密钥外显（apk 源 / agent 脱敏）｜30 客户端版本跟版（4 处常量 / CN-GL CLI 不同步 / 安装包静态取证）｜31 浏览器冒烟（agent-browser 登录与清理）。
+> **分段索引**：1～3 判据同源 / 账号分支｜4～6 鉴权 / 兜底 / 幂等｜7 网络与代理｜8 AutoBot｜9～10 验收假绿（依赖缺失 / ok 不等于做成）｜11～15 并发 / 作用域 / 批量操作与测试有效性｜16～17 随机粒度与判据时效｜18～19 指针字段与文案一致性｜20～22 配置校验 / 远程部署 / 代理出口真实性｜23 验证流程（合并前必做项）｜24 协议字段兼容性（对端收尾契约）｜25 本机中文编码（GBK vs UTF-8）｜26 本机代理与浏览器（Tailscale 段绕过）｜27 合并上游的「提前 return」语义回退｜28 真机旁路测试的隔离判据｜29 远端构建与密钥外显（apk 源 / agent 脱敏）｜30 客户端版本跟版（4 处常量 / CN-GL CLI 不同步 / 安装包静态取证）｜31 浏览器冒烟（agent-browser 登录与清理）｜32 选择性吸收上游提交（cherry-pick 冲突与 reset --merge 陷阱）｜33 积分包单位过滤（CapacityUnit=point 资源点包不算积分）。
 
 1. **签到判据两处漂移**（`f6c4a45`）：面板登录入口的签到判据没对齐 `SupportsPersonalGrowth`，同一账号「能不能签到」在 UI 显示和实际执行不一致。**凡「某账号该不该做某事」的判据，只许一份实现，UI 与引擎必须同源。**
 
@@ -443,7 +443,11 @@ git push origin "v$VERSION"
 
 30. **客户端版本跟版要改四处常量，且 CN/GL 的 CLI 已不同步**（2026-12-15，`7d454f1`）：官方分发包 CN `5.13.1` 内置 CLI `2.185.0`、GL `5.12.5` 内置 CLI 仍是 `2.181.0`——**不能全局替换 `2.181.0 → 2.185.0`**，必须按 realm 分别改：`internal/loginsite/loginsite.go`（`ClientVersionWorkBuddyCN/GL`、`ClientVersionBuiltinCLICN/GL`）、`internal/upstream/headers.go`（`defaultClientVersionCN/Global`、`defaultCliVersionCN/Global`——出站 UA / X-Client-Version / X-IDE-Version 从这里取，漏了它测试会红）、`internal/upstream/desktop.go`（CN/GL 桌面三元组 version/commit/releaseDate）、以及 9 个测试文件（`loginsite` 的 `version_pin_test.go` / `loginsite_test.go`，`upstream` 的 `cn_contract_test.go` / `gl_contract_test.go` / `fingerprint_test.go` / `ua_family_test.go` / `useragent_test.go` / `client_identity_test.go` / `official_fixture_test.go`）。`loginsite.ClientVersion = "2.176.0"` 是 CodeBuddy CLI 登录兜底版本，不是桌面 CLI，别动。**取证方法**：官方更新接口 `https://www.workbuddy.cn/v2/update?platform=workbuddy-win32-x64-user` 与 `.ai` 返回 version/url/sha256；下载 exe 后用 7zr 可解出 `versions/<ver>/resources/install-manifest.json`（appVersion）、`cli/product.json`（genieVersion/commit/date→毫秒）、`cli/package.json`（version 即内置 CLI）。**本轮只做了静态取证与契约测试，未在真机账号上复测出站指纹**；版本号对齐不等于协议层变更（协议/逻辑零改动）。
 
-31. **agent-browser 冒烟的三个实测坑**（2026-12-15）：① `agent-browser open` 首次启动可能超过 120s 才返回（后台继续，`get url` / `snapshot` 已可用），别急着判失败；启动参数用 `--args "--no-sandbox"`。② 面板未登录时前端每 5s 轮询会刷一批 `401 密钥无效或未填写` console 日志——这是预期行为；**登录后先 `console --clear` + `errors --clear` 再 `reload` 复检**，才能证明 0 JS 错误。登录方式：打开页面后在密钥输入框 `fill` 测试 key 并点击「进入」（key 会存 `localStorage['wb2api.key']`），不需要手动注入。③ 隔离冒烟用合成账号（`auth_dir` 指向容器内 `/tmp/smoke/auths`，文件名必须 `workbuddy*.json`）、关闭全部 `schedule.*_enabled`、`pool.quota_scan_enabled=false`、`accounts.reload_interval=0s`、`update.auto_enabled=false`，端口先 `netstat -ano | grep <端口>` 确认空闲（本轮 7863 被 electerm 占用，用 17865）。
+31. **agent-browser 冒烟的三个实测坑**（2026-12-15）：① `agent-browser open` 首次启动可能超过 120s 才返回（后台继续，`get url` / `snapshot` 已可用），别急着判失败；启动参数用 `--args "--no-sandbox"`。② 面板未登录时前端每 5s 轮询会刷一批 `401 密钥无效或未填写` console 日志——这是预期行为；**登录后先 `console --clear` + `errors --clear` 再 `reload` 复检**，才能证明 0 JS 错误。登录方式：打开页面后在密钥输入框 `fill` 测试 key 并点击「进入」（key 会存 `localStorage['wb2api.key']`），不需要手动注入。③ 隔离冒烟用合成账号（`auth_dir` 指向容器内 `/tmp/smoke/auths`，文件名必须 `workbuddy*.json`）、关闭全部 `schedule.*_enabled`、`pool.quota_scan_enabled=false`、`accounts.reload_interval=0s`、`update.auto_enabled=false`，端口先 `netstat -ano | grep <端口>` 确认空闲（本轮 7863 被 electerm 占用，用 17865/17866）。
+
+32. **选择性吸收上游提交时，cherry-pick 的冲突不能靠 `git reset --merge` 处理**（2026-12-16）：上游 `a00743c` 有 23 个提交，本地用 `git cherry-pick -n <sha>` 逐项吸收（无冲突的直接进 index；`3cd9f52` 在 `handler.go` 有 1 处文本冲突，手工保留 `abnormalFinishReason` 版本后 `git add`）。`4065421`（CN 指纹）与本地 12-15 的 `7d454f1` 冲突面很大（11 个文件 UU），此时 `git cherry-pick --abort` 报 "no cherry-pick in progress"（因为 `-n` 不写 CHERRY_PICK_HEAD），而 `git reset --merge` 会把**之前已 cherry-pick 进 index 的全部改动一起清掉**——本轮因此丢过一次工作并重做。**正确做法**：① `-n` cherry-pick 中途想放弃冲突文件，用 `git checkout HEAD -- <冲突文件>` + `git reset HEAD -- <冲突文件>` 逐个还原（或把已成功的提交先 `git commit` 落盘再试下一个）；② 冲突面大的「跟版类」提交（指纹/版本/面板大改）**别硬 cherry-pick**，直接 `git show upstream/main:<file>` 取上游文件、再手工合并本地差异（本轮 CN/GL 指纹就是手工改 `headers.go`/`client.go` + 取上游 4 个测试文件 + 改 `headorder.go`/fixture）。**同一个功能上游可能后续又修了口径**（#384 合入后又出 `25d2f84` 口径修正：`accStateOf` 保留服务端非 ok 的 auth_state、只把 paused 单列），cherry-pick 前先看该功能之后还有没有 follow-up 提交，别只挑第一个。
+
+33. **余额聚合必须按 `CapacityUnit` 过滤，`point` 资源点包不是积分**（2026-12-16，#394/#395）：上游 12-16 起 `get-user-resource` 的 `Accounts[]` 与 global summary/明细里会混入 `CapacityUnit: "point"` 的「15000 体验版资源点包」，它不能用于对话计费。判据 `isCreditUnit(unit)`：空 / `credit` / `credits`（大小写不敏感）才算积分，其余（`point`）跳过；`CreditPackages`、`UserResourceSnapshot`、`globalUserResource` 的 summary 与 paid/free 明细、`cmd/credit` 五处都要过滤——只过滤 summary 不够，明细按同码带回的 point 包仍会进到期桶（上游变异测试实测桶变 15124）。测试见 `internal/upstream/billing_unit_filter_test.go` 与 `sse_test.go` 的 `TestResourcePointPacksAreNotCredits`。
 
 ## 用户偏好
 
