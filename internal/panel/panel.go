@@ -192,6 +192,16 @@ type Panel struct {
 	modelsCacheAt time.Time
 	modelsCache   *modelsCacheEntry
 
+	// packagesMu/packagesCache* /panel/api/packages 的短 TTL 结果缓存：该接口对每个
+	// 账号实时打一次上游 billing，账号多时一轮几十秒；切页/多标签页会重复触发。
+	// key 为账号 uid + 凭据快照（重登换 token 即失效）；?refresh=1 绕过并刷新缓存。
+	// packagesFetchMu 串行化实际取数，避免冷缓存时多个并发请求各跑一轮全池查询。
+	packagesMu       sync.Mutex
+	packagesFetchMu  sync.Mutex
+	packagesCacheKey string
+	packagesCacheAt  time.Time
+	packagesCache    []packageRow
+
 	// convMu/convCache* 对话归集的短 TTL 缓存。归集要读整个归档（上限 100MB），
 	// 面板却是秒级轮询；没有缓存等于每轮都把归档读一遍。键含窗口与 limit，
 	// TTL 见 usageConversations。
@@ -1897,23 +1907,95 @@ func (p *Panel) usageConversations(w http.ResponseWriter, r *http.Request) {
 //
 // 逐个账号向上游查（并发有上限，避免瞬时打满上游限流），失败只在对应账号上
 // 标 error，不影响其它账号——一个号 token 失效不该让整页空白。
+// 结果有短 TTL 缓存（packagesCacheTTL），?refresh=1 强制重查。
 func (p *Panel) packages(w http.ResponseWriter, r *http.Request) {
 	accts := p.cfg.Pool.List()
-	type row struct {
-		UID      string                   `json:"uid"`
-		Nickname string                   `json:"nickname"`
-		Realm    string                   `json:"realm"`
-		Remain   int64                    `json:"remain"`
-		Size     int64                    `json:"size"`
-		Packages []upstream.CreditPackage `json:"packages"`
-		// Plan/PlanEvidence 账号套餐分类（见 pool.ClassifyPlan）：包名派生，无包时 unknown。
-		Plan         pool.PlanKind `json:"plan"`
-		PlanEvidence string        `json:"plan_evidence,omitempty"`
-		Error        string        `json:"error,omitempty"`
+	key := p.packagesKeyFor(accts)
+	refresh := r.URL.Query().Get("refresh") == "1"
+	if !refresh {
+		if rows, at, ok := p.loadPackagesCache(key); ok {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"accounts": rows, "cached": true, "age_sec": int(time.Since(at).Seconds()),
+			})
+			return
+		}
 	}
-	out := make([]row, len(accts))
+	// 同一时刻只跑一轮全池查询：并发到达的冷缓存请求排队后直接复用刚写入的缓存。
+	p.packagesFetchMu.Lock()
+	defer p.packagesFetchMu.Unlock()
+	if !refresh {
+		if rows, at, ok := p.loadPackagesCache(key); ok {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"accounts": rows, "cached": true, "age_sec": int(time.Since(at).Seconds()),
+			})
+			return
+		}
+	}
+	out := p.collectPackages(accts)
+	p.storePackagesCache(key, out)
+	writeJSON(w, http.StatusOK, map[string]any{"accounts": out, "cached": false})
+}
 
-	sem := make(chan struct{}, 3)
+// packagesCacheTTL /panel/api/packages 的服务端短缓存时长（测试可注入短值）。
+// 该接口逐账号实时打上游 billing，账号多时一轮几十秒；TTL 内直接复用，
+// ?refresh=1（「刷新」按钮）绕过并刷新缓存。
+var packagesCacheTTL = 90 * time.Second
+
+// packagesConcurrency 一轮积分包查询的账号并发上限（原 3 对上百号太慢：
+// 126 号 × ~2s ÷ 3 ≈ 86s，超过前端超时；8 并发约 30s 内）。
+var packagesConcurrency = 8
+
+// packageRow 积分构成视图的单账号行。
+type packageRow struct {
+	UID      string                   `json:"uid"`
+	Nickname string                   `json:"nickname"`
+	Realm    string                   `json:"realm"`
+	Remain   int64                    `json:"remain"`
+	Size     int64                    `json:"size"`
+	Packages []upstream.CreditPackage `json:"packages"`
+	// Plan/PlanEvidence 账号套餐分类（见 pool.ClassifyPlan）：包名派生，无包时 unknown。
+	Plan         pool.PlanKind `json:"plan"`
+	PlanEvidence string        `json:"plan_evidence,omitempty"`
+	Error        string        `json:"error,omitempty"`
+}
+
+// packagesKeyFor 按账号列表 + 凭据快照构造缓存键：账号增删、重登换 token
+// （旧 401 行必须作废）都会改变 key；值只在内存中比较，不落盘不写日志。
+func (p *Panel) packagesKeyFor(accts []pool.Status) string {
+	var b strings.Builder
+	for _, s := range accts {
+		b.WriteString(s.UID)
+		b.WriteByte('\t')
+		b.WriteString(s.Realm)
+		b.WriteByte('\t')
+		if a := p.cfg.Pool.AuthByUID(s.UID); a != nil {
+			b.WriteString(a.AccessTokenValue())
+		}
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+func (p *Panel) loadPackagesCache(key string) ([]packageRow, time.Time, bool) {
+	p.packagesMu.Lock()
+	defer p.packagesMu.Unlock()
+	if p.packagesCache == nil || p.packagesCacheKey != key || time.Since(p.packagesCacheAt) >= packagesCacheTTL {
+		return nil, time.Time{}, false
+	}
+	return p.packagesCache, p.packagesCacheAt, true
+}
+
+func (p *Panel) storePackagesCache(key string, rows []packageRow) {
+	p.packagesMu.Lock()
+	defer p.packagesMu.Unlock()
+	p.packagesCacheKey = key
+	p.packagesCache = rows
+	p.packagesCacheAt = time.Now()
+}
+
+func (p *Panel) collectPackages(accts []pool.Status) []packageRow {
+	out := make([]packageRow, len(accts))
+	sem := make(chan struct{}, packagesConcurrency)
 	var wg sync.WaitGroup
 	for i, s := range accts {
 		wg.Add(1)
@@ -1922,7 +2004,7 @@ func (p *Panel) packages(w http.ResponseWriter, r *http.Request) {
 			sem <- struct{}{}
 			defer func() { <-sem }()
 
-			it := row{UID: s.UID, Nickname: s.Nickname, Realm: s.Realm}
+			it := packageRow{UID: s.UID, Nickname: s.Nickname, Realm: s.Realm}
 			a := p.cfg.Pool.AuthByUID(s.UID)
 			if a == nil {
 				it.Error = "account not loaded"
@@ -1950,7 +2032,7 @@ func (p *Panel) packages(w http.ResponseWriter, r *http.Request) {
 
 	// 余额降序：多的在前，便于和少的对比。
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Remain > out[j].Remain })
-	writeJSON(w, http.StatusOK, map[string]any{"accounts": out})
+	return out
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

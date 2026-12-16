@@ -2,6 +2,7 @@ package panel
 
 import (
 	"bytes"
+	"encoding/json"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -32,6 +33,110 @@ func TestAppJSSyntax(t *testing.T) {
 	out, err := exec.Command(node, "--check", path).CombinedOutput()
 	if err != nil {
 		t.Fatalf("app.js syntax error:\n%s", out)
+	}
+}
+
+// TestAppJSThemeCycle 主题按钮三态循环（跟随系统 → 浅色 → 深色 → 跟随系统，issue #389），
+// 且系统深浅色变化时 auto 档实时跟随（监听 MediaQueryList 而非 window）。
+func TestAppJSThemeCycle(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; theme cycle test skipped")
+	}
+	script := `const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const start = src.indexOf('/* ── 主题 ──');
+const end = src.indexOf('/* ── 手机抽屉导航');
+if (start < 0 || end < 0) throw new Error('theme block not found');
+const store = {};
+let systemLight = true;
+let mqHandler = null;
+const btn = { title: '', attrs: {}, setAttribute(k, v) { this.attrs[k] = v; } };
+const ico = { innerHTML: '' };
+const ctx = {
+  document: { documentElement: { dataset: {} } },
+  localStorage: {
+    getItem: k => (k in store ? store[k] : null),
+    setItem: (k, v) => { store[k] = String(v); },
+    removeItem: k => { delete store[k]; },
+  },
+  matchMedia: () => ({
+    get matches() { return systemLight; },
+    addEventListener(ev, fn) { if (ev === 'change') mqHandler = fn; },
+  }),
+  $: id => (id === 'btnTheme' ? btn : id === 'icoTheme' ? ico : null),
+  addEventListener: () => { throw new Error('window change listener must not be used'); },
+};
+vm.createContext(ctx);
+vm.runInContext("'use strict';\nconst LS_KEY = 'wb2api.key', LS_THEME = 'wb2api.theme';\nlet theme = 'auto';\n" + src.slice(start, end) +
+  '\nthis.getTheme=()=>theme;this.applyTheme=applyTheme;', ctx);
+const snap = () => ({
+  theme: ctx.getTheme(),
+  stored: store['wb2api.theme'] || null,
+  eff: ctx.document.documentElement.dataset.theme,
+  title: btn.title,
+});
+const out = {};
+out.initial = snap();
+btn.onclick(); out.after1 = snap();
+btn.onclick(); out.after2 = snap();
+btn.onclick(); out.after3 = snap();
+systemLight = false;
+if (mqHandler) mqHandler();
+out.autoFollow = snap();
+btn.onclick(); out.lightStored = snap();
+systemLight = true;
+if (mqHandler) mqHandler();
+out.manualUnaffected = snap();
+process.stdout.write(JSON.stringify(out));`
+	f, err := os.CreateTemp(t.TempDir(), "theme-cycle-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("theme cycle node test failed: %v\n%s", err, out)
+	}
+	var got map[string]struct {
+		Theme  string  `json:"theme"`
+		Stored *string `json:"stored"`
+		Eff    string  `json:"eff"`
+		Title  string  `json:"title"`
+	}
+	if err := json.Unmarshal(out, &got); err != nil {
+		t.Fatalf("bad json: %v\n%s", err, out)
+	}
+	str := func(p *string) string {
+		if p == nil {
+			return ""
+		}
+		return *p
+	}
+	if got["initial"].Theme != "auto" || str(got["initial"].Stored) != "" || got["initial"].Eff != "light" {
+		t.Errorf("初始应为 auto/未存储/浅色，实际 %+v", got["initial"])
+	}
+	if got["after1"].Theme != "light" || str(got["after1"].Stored) != "light" || got["after1"].Eff != "light" {
+		t.Errorf("auto 点一次应到 light，实际 %+v", got["after1"])
+	}
+	if got["after2"].Theme != "dark" || str(got["after2"].Stored) != "dark" || got["after2"].Eff != "dark" {
+		t.Errorf("light 点一次应到 dark，实际 %+v", got["after2"])
+	}
+	if got["after3"].Theme != "auto" || str(got["after3"].Stored) != "" || got["after3"].Eff != "light" {
+		t.Errorf("dark 点一次应回到 auto 并删存储键，实际 %+v", got["after3"])
+	}
+	if got["autoFollow"].Eff != "dark" {
+		t.Errorf("auto 档下系统切深色应实时跟随，实际 %+v", got["autoFollow"])
+	}
+	if got["lightStored"].Theme != "light" || got["manualUnaffected"].Eff != "light" {
+		t.Errorf("手动浅色不应被系统变化影响，实际 %+v / %+v", got["lightStored"], got["manualUnaffected"])
+	}
+	if !strings.Contains(got["initial"].Title, "跟随系统") {
+		t.Errorf("按钮 title 应随三态描述，实际 %q", got["initial"].Title)
 	}
 }
 
@@ -1491,6 +1596,7 @@ const stubs = {
   document: { activeElement: null },
   lastAccountsList: [], accRealmFilter: 'all',
   accGroupFilter: '', lastVisibleAccounts: [], syncGroupFilter: () => {}, syncStateFilter: () => {}, ACC_STATES: [], accStateFilter: '',
+  accStateOf: s => (s.auth_state || ''),
   esc: x => String(x == null ? '' : x),
   remarkName: (uid, name) => name,
   rateLimitRowsHtml: () => '',
@@ -2016,11 +2122,12 @@ let failNext = false;
 const ctx = {
   Date: FakeDate, Math, JSON, Promise, Number, String,
   $: el,
-  api: async (p) => {
+  api: async (p, opts) => {
     calls.push(p);
-    if (p === 'packages' && failNext) { failNext = false; throw new Error('boom'); }
-    return p === 'packages' ? { accounts: [{ uid: 'u1' }], stamp: calls.length } : { config: {} };
+    if (p.startsWith('packages') && failNext) { failNext = false; throw new Error('boom'); }
+    return p.startsWith('packages') ? { accounts: [{ uid: 'u1' }], stamp: calls.length } : { config: {} };
   },
+  packagesAPITimeoutMs: 120000,
   renderPackages: (d, limit) => rendered.push([d.stamp, limit]),
   pkDetailLimit: () => 7,
   esc: (s) => String(s),
@@ -2065,6 +2172,7 @@ vm.runInContext("'use strict';\n" + src.slice(start, src.indexOf('const PROXY_ST
 	// calls 每轮 +2（packages + config）；渲染里的 stamp = 取自第几次调用，用来判「渲染的是哪一份数据」。
 	// 末段：强刷失败后**再进入视图仍吃上一次成功的缓存**（stamp 仍是 5，不是失败那轮的 7）——
 	// 失败响应若被写进缓存，这里就会渲染 7。
+	// 首次进入打 packages（无 refresh）并带 120s 超时；强刷（force/按钮）带 ?refresh=1 走服务端绕过缓存。
 	want := `{"cold":{"calls":2,"rendered":[[1,7]]},` +
 		`"warm":{"calls":2,"rendered":[[1,7],[1,7]],"note":` + strconv.Quote("1 个账号 · 3 分钟前的数据，点「刷新」更新") + `},` +
 		`"forced":{"calls":4,"rendered":[[1,7],[1,7],[3,7]]},` +
@@ -2751,6 +2859,128 @@ process.stdout.write(JSON.stringify({
 		`"openedOk":true`, `"closedOk":true`} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("expiry frozen 输出缺少 %q: %s", want, got)
+		}
+	}
+}
+
+// TestAppJSAccStateOf 状态下拉的归类：已禁用一律「其它禁用」（不按服务端原因拆），
+// 未禁用的鉴权债务（续期失效 / 疑似登录失效）优先于「已暂停」，暂停选号单列「已暂停」，
+// 其余才是「正常」。行内标签与 CSV 仍读服务端 auth_state，不受影响。
+func TestAppJSAccStateOf(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; acc state of test skipped")
+	}
+	script := `const fs = require('fs'); const vm = require('vm');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const s = src.indexOf('/* accStateOf 状态下拉的归类');
+const e = src.indexOf('/* syncStateFilter 重建状态下拉');
+if (s < 0 || e < 0) throw new Error('accStateOf block not found');
+const ctx = { String };
+vm.createContext(ctx);
+vm.runInContext("'use strict';\n" + src.slice(s, e) + '\nthis.f=accStateOf;', ctx);
+const rows = [
+  { uid: 'ok', auth_state: 'ok' },
+  { uid: 'paused', auth_state: 'ok', paused: true },
+  { uid: 'off', auth_state: 'disabled', disabled: true },
+  { uid: 'reauthOff', auth_state: 'reauth', disabled: true },
+  { uid: 'restrictedOff', auth_state: 'restricted', disabled: true },
+  { uid: 'renew', auth_state: 'renew_dead' },
+  { uid: 'renewPaused', auth_state: 'renew_dead', paused: true },
+  { uid: 'sdead', auth_state: 'session_dead' },
+];
+process.stdout.write(JSON.stringify({
+  map: rows.map(r => r.uid + '=' + ctx.f(r)).join(' '),
+}));`
+	f, err := os.CreateTemp(t.TempDir(), "acc-state-of-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("acc state of node test failed: %v\n%s", err, out)
+	}
+	got := strings.TrimSpace(string(out))
+	want := `"map":"ok=ok paused=paused off=disabled reauthOff=disabled restrictedOff=disabled ` +
+		`renew=renew_dead renewPaused=renew_dead sdead=session_dead"`
+	if !strings.Contains(got, want) {
+		t.Fatalf("acc state of 输出不对: %s", got)
+	}
+}
+
+// TestAppJSAccGroupFilterEmptyPoolGuard 分组筛选和鉴权状态筛选是同款回退逻辑：
+// 选中值不在新列表里就退回「全部分组」，但 5s 轮询的空快照（d.accounts || []）
+// 不能算「组消失」——否则用户选的分组会被一次空 payload 静默清掉（分组没有持久化）。
+func TestAppJSAccGroupFilterEmptyPoolGuard(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; acc group filter guard test skipped")
+	}
+	script := `const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const start = src.indexOf('/* syncGroupFilter 按当前账号列表');
+const end = src.indexOf('function renderAccounts(list)');
+if (start < 0 || end < 0) throw new Error('syncGroupFilter block not found');
+function make(list, filter) {
+  const sel = { value: '', innerHTML: '' };
+  const ctx = {
+    Array, String, Set,
+    esc: s => String(s),
+    setHTML: (el, html) => { el.innerHTML = html; },
+    lastAccountsList: list,
+    accGroupFilter: filter,
+    $: id => (id === 'accGroupFilter' ? sel : null),
+  };
+  vm.createContext(ctx);
+  vm.runInContext("'use strict';\n" + src.slice(start, end) +
+    '\nthis.syncGroupFilter=syncGroupFilter;', ctx);
+  return { ctx, sel };
+}
+// 1) 正常：分组还在 → 选中值保持，下拉带组内计数。
+const r = make([{ group: 'A' }, { group: 'A' }, { group: 'B' }], 'A');
+r.ctx.syncGroupFilter();
+// 2) 真消失：非空池里已经没有 A → 退回「全部分组」。
+const s = make([{ group: 'B' }], 'A');
+s.ctx.syncGroupFilter();
+// 3) 空快照：轮询偶发空 payload → 不能把选中值当陈旧值清掉。
+const e = make([], 'A');
+e.ctx.syncGroupFilter();
+process.stdout.write(JSON.stringify({
+  keepFilter: r.ctx.accGroupFilter === 'A',
+  keepOpts: r.sel.innerHTML.includes('A (2)') && r.sel.innerHTML.includes('B (1)'),
+  keepValue: r.sel.value === 'A',
+  staleReset: s.ctx.accGroupFilter === '',
+  staleValue: s.sel.value === '',
+  staleOpts: s.sel.innerHTML.includes('B (1)') && !s.sel.innerHTML.includes('A (2)'),
+  emptyKept: e.ctx.accGroupFilter === 'A',
+  emptyOptsOnly: e.sel.innerHTML === '<option value="">全部分组</option>',
+  wired: src.includes('lastAccountsList.length && accGroupFilter'),
+}));`
+	f, err := os.CreateTemp(t.TempDir(), "acc-group-guard-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("acc group guard node test failed: %v\n%s", err, out)
+	}
+	got := strings.TrimSpace(string(out))
+	for _, want := range []string{
+		`"keepFilter":true`, `"keepOpts":true`, `"keepValue":true`,
+		`"staleReset":true`, `"staleValue":true`, `"staleOpts":true`,
+		`"emptyKept":true`, `"emptyOptsOnly":true`, `"wired":true`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("acc group guard 输出缺少 %q: %s", want, got)
 		}
 	}
 }

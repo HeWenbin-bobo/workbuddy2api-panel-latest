@@ -40,7 +40,7 @@ let reqRangeState = null; // 请求记录的时间范围（用量页的见 trang
 const $ = id => document.getElementById(id);
 
 /* ── 主题 ─────────────────────────────────────────────────────────── */
-/* 两态翻转（浅/深），首次访问跟随系统偏好；点击总是切换可见外观，符合直觉。 */
+/* 三态循环（跟随系统 → 浅色 → 深色 → 跟随系统）；首次访问跟随系统偏好。 */
 function effTheme() {
   return theme === 'auto' ? (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark') : theme;
 }
@@ -50,12 +50,24 @@ function applyTheme() {
   $('icoTheme').innerHTML = eff === 'light'
     ? '<circle cx="8" cy="8" r="3"/><path d="M8 1v2M8 13v2M1 8h2M13 8h2M3.2 3.2l1.4 1.4M11.4 11.4l1.4 1.4M12.8 3.2l-1.4 1.4M4.6 11.4l-1.4 1.4"/>'
     : '<path d="M13.2 9.6A5.6 5.6 0 0 1 6.4 2.8a5.6 5.6 0 1 0 6.8 6.8z"/>';
-  $('btnTheme').title = eff === 'light' ? '切换到深色' : '切换到浅色';
+  const btn = $('btnTheme');
+  if (btn) {
+    btn.title = theme === 'auto'
+      ? '跟随系统（当前：' + (eff === 'light' ? '浅色' : '深色') + '）· 点击切到浅色'
+      : theme === 'light' ? '浅色 · 点击切到深色' : '深色 · 点击回到跟随系统';
+    btn.setAttribute('aria-label', btn.title);
+  }
 }
-addEventListener('change', applyTheme);
+/* 系统深浅色变化只在 MediaQueryList 上派发，window 的 change 收不到（issue #389）。 */
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+  if (theme === 'auto') applyTheme();
+});
 $('btnTheme').onclick = () => {
-  theme = effTheme() === 'light' ? 'dark' : 'light';
-  localStorage.setItem(LS_THEME, theme);
+  theme = theme === 'auto' ? 'light' : theme === 'light' ? 'dark' : 'auto';
+  try {
+    if (theme === 'auto') localStorage.removeItem(LS_THEME);
+    else localStorage.setItem(LS_THEME, theme);
+  } catch (e) { /* 隐私模式：退回跟随系统 */ }
   applyTheme();
 };
 applyTheme();
@@ -81,18 +93,22 @@ addEventListener('keydown', e => { if (e.key === 'Escape') navSet(false); });
  * 为什么必须有（2026-12-03 审查）：api() 原先没有超时，反代/上游挂住时 Promise
  * 永不 settle，调用方的 `finally { btn.disabled = false }` 不执行 —— 按钮永久变灰。
  * 组内批量还是 300 次串行 await，一次卡住整批停摆且无进度、无取消。
- * 30s 覆盖正常接口（配置保存含落盘 fsync 也在秒级）；长任务走各自接口不受影响。 */
+ * 30s 覆盖正常接口（配置保存含落盘 fsync 也在秒级）；长任务走各自接口不受影响。
+ * packages 是逐账号实时查上游，账号多时首轮可能 >30s，单独放宽到 120s。 */
 const panelAPITimeoutMs = 30000;
+const packagesAPITimeoutMs = 120000;
 
 async function api(path, opts = {}) {
+  const timeoutMs = opts.timeoutMs || panelAPITimeoutMs;
   const h = Object.assign({}, opts.headers || {});
   const k = localStorage.getItem(LS_KEY);
   if (k) h['Authorization'] = 'Bearer ' + k;
   if (opts.body) h['Content-Type'] = 'application/json';
   // 调用方已自带 signal 时尊重它（不叠加）；否则加一个超时信号。
   const init = Object.assign({}, opts, { headers: h });
+  delete init.timeoutMs;
   if (!init.signal && typeof AbortSignal !== 'undefined' && AbortSignal.timeout) {
-    init.signal = AbortSignal.timeout(panelAPITimeoutMs);
+    init.signal = AbortSignal.timeout(timeoutMs);
   }
   let r;
   try {
@@ -100,7 +116,7 @@ async function api(path, opts = {}) {
   } catch (e) {
     // AbortError/TimeoutError 的原始文案（"signal timed out"）对运维没意义。
     if (e && (e.name === 'TimeoutError' || e.name === 'AbortError')) {
-      const t = new Error('请求超时（' + (panelAPITimeoutMs / 1000) + 's）：' + path + '，服务可能无响应');
+      const t = new Error('请求超时（' + (timeoutMs / 1000) + 's）：' + path + '，服务可能无响应');
       t.status = 0;
       throw t;
     }
@@ -570,9 +586,24 @@ let lastVisibleAccounts = [];
    刷新/重开保持该选择——运营常用「正常」视图，不必每次重选。空值 = 删键 = 全部。 */
 const ACC_STATES = [
   ['reauth', '待重登'], ['restricted', '上游封禁'], ['renew_dead', '续期失效'],
-  ['session_dead', '疑似登录失效'], ['disabled', '其它禁用'], ['ok', '正常'],
+  ['session_dead', '疑似登录失效'], ['disabled', '其它禁用'], ['paused', '已暂停选号'],
+  ['ok', '正常'],
 ];
 let accStateFilter = prefGet('accState');
+
+/* accStateOf 状态下拉的归类（只在前端多一层，不改服务端 auth_state）：
+   - 已禁用 → 一律「其它禁用」（服务端按原因给的是 reauth / restricted / disabled，这里不拆）；
+   - 未禁用但 RT 已死 / 疑似登录失效 → 保持原枚举（债务优先：别把要处理的号藏进「已暂停」）；
+   - 未禁用且暂停选号 → 「已暂停」（新增伪状态：暂停只是临时让位，与禁用不是一回事）；
+   - 其余 → 服务端 auth_state（正常）。
+   这样「正常」= 真正在选号池里的号，暂停号不再混在里面数。 */
+function accStateOf(s) {
+  if (s.disabled) return 'disabled';
+  const st = s.auth_state || '';
+  if (st === 'renew_dead' || st === 'session_dead') return st;
+  if (s.paused) return 'paused';
+  return st;
+}
 
 /* syncStateFilter 重建状态下拉（数量按全池算，与 realm 页签同口径：筛了国内版也能看到
    全池有 6 个待重登）。选中值在新池里没有就退回「全部状态」，否则会筛出永远空表。
@@ -582,7 +613,7 @@ function syncStateFilter() {
   const sel = $('accStateFilter');
   if (!sel) return;
   const cnt = {};
-  lastAccountsList.forEach(s => { const k = s.auth_state || ''; cnt[k] = (cnt[k] || 0) + 1; });
+  lastAccountsList.forEach(s => { const k = accStateOf(s); cnt[k] = (cnt[k] || 0) + 1; });
   const opts = ACC_STATES.filter(([k]) => cnt[k]);
   if (lastAccountsList.length && accStateFilter && !opts.some(([k]) => k === accStateFilter)) {
     accStateFilter = '';
@@ -594,13 +625,15 @@ function syncStateFilter() {
 }
 
 /* syncGroupFilter 按当前账号列表重建分组下拉（组是自由标签，没有独立的组表可查）。
-   选中值不在新列表里就退回「全部分组」——否则筛到一个已清空的组会看到永远空表。 */
+   选中值不在新列表里就退回「全部分组」——否则筛到一个已清空的组会看到永远空表。
+   与 syncStateFilter 同款空池守卫：renderAccounts 会被 5s 轮询用 d.accounts || []
+   调用，一次空快照不能把选中值清掉（分组没有持久化，清了就得重选）。 */
 function syncGroupFilter() {
   const sel = $('accGroupFilter');
   if (!sel) return;
   const groups = [...new Set(lastAccountsList.map(s => s.group).filter(Boolean))]
     .sort((a, b) => a.localeCompare(b, 'zh'));
-  if (accGroupFilter && !groups.includes(accGroupFilter)) accGroupFilter = '';
+  if (lastAccountsList.length && accGroupFilter && !groups.includes(accGroupFilter)) accGroupFilter = '';
   setHTML(sel, '<option value="">全部分组</option>' + groups.map(g =>
     '<option value="' + esc(g) + '">' + esc(g) + ' (' +
     lastAccountsList.filter(s => s.group === g).length + ')</option>').join(''));
@@ -642,7 +675,7 @@ function renderAccounts(list) {
   syncStateFilter();
   // 鉴权状态筛选与 realm/分组是「与」关系：筛了待重登再筛国内版，看的是国内的待重登。
   if (accStateFilter) {
-    filtered = filtered.filter(s => (s.auth_state || '') === accStateFilter);
+    filtered = filtered.filter(s => accStateOf(s) === accStateFilter);
   }
   lastVisibleAccounts = filtered;
   // 组内批量只在「筛到某一组」时才露出来：全部分组下这几个按钮等于第二个「全部签到」，
@@ -5279,13 +5312,16 @@ async function loadPackages(force) {
   $('pkExpiry').innerHTML = '<div class="pk-expiry-empty">查询中…</div>';
   try {
     const [d, c] = await Promise.all([
-      api('packages'),
+      api('packages' + (force ? '?refresh=1' : ''), { timeoutMs: packagesAPITimeoutMs }),
       api('config').catch(() => null),
     ]);
     lastPackages = d;
     lastPackagesAt = Date.now();
     lastPkLimit = pkDetailLimit(c && c.config);
     renderPackages(d, lastPkLimit);
+    if (d && d.cached && d.age_sec > 0) {
+      $('pkNote').textContent = lastPackages.accounts.length + ' 个账号 · ' + Math.floor(d.age_sec / 60) + ' 分钟前的数据，点「刷新」更新';
+    }
   } catch (e) {
     $('pkSummary').innerHTML = '<div class="empty">读取失败：' + esc(e.message) + '</div>';
     $('pkExpiry').innerHTML = '<div class="pk-expiry-empty">读取失败：' + esc(e.message) + '</div>';
