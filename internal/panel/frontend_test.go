@@ -2905,7 +2905,7 @@ process.stdout.write(JSON.stringify({
 		t.Fatalf("acc state of node test failed: %v\n%s", err, out)
 	}
 	got := strings.TrimSpace(string(out))
-	want := `"map":"ok=ok paused=paused off=disabled reauthOff=disabled restrictedOff=disabled ` +
+	want := `"map":"ok=ok paused=paused off=disabled reauthOff=reauth restrictedOff=restricted ` +
 		`renew=renew_dead renewPaused=renew_dead sdead=session_dead"`
 	if !strings.Contains(got, want) {
 		t.Fatalf("acc state of 输出不对: %s", got)

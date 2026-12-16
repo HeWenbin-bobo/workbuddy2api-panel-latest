@@ -227,26 +227,20 @@ func (c *Client) defaultWorkBuddyUA() string {
 
 // v3ProbeUA /v3/config 目录探测的官方 UA（真机实测形态）。
 //
-// 2026-10-30 双版本真机抓包（当时国际 5.9.4 / 国内 5.9.3）**两版同一形态**：
-//
-//	CN 5.13.1    → WorkBuddy/5.13.1 CLI/2.185.0
-//	global 5.12.5 → WorkBuddy/5.12.5 CLI/2.181.0
-//
-// 形态结论（两段、单品牌）来自那轮；版本段按当前分发包走，2026-12-02 本机
-// 2026-12-15 按最新分发包静态更新版本段。
-// 都是两段、单品牌。旧实现在 CN 下发三段重复品牌（`WorkBuddy/<ver> WorkBuddy/<ver>
-// CLI/<cli>`），依据是 5.8.3 时代的抓包——那条结论在 5.9.3 上已不成立：同一账号
-// 同一 token 用三段 / 两段分别打 /v3/config，返回**逐字节相同**的 64866 字节
-// （61 个模型、agents=cli/16），UA 家族对该端点已不再区分模型集合。
+// 2026-12-16 CN 5.13.1 与 GL 5.12.5 动态抓包：/v3/config 均改为 RPC 层三段式
+// （CN `WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0`；
+//  GL `workbuddy-ai/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0`），并带 X-Requested-With。
 //
 // 历史反例（保留警示）：更早的 `CodeBuddyIDE/4.12.0 CodeBuddy/4.12.0` 与
 // `CLI/2.63.2 CodeBuddy/2.63.2` 是从旧版 IDE 客户端抄的，WorkBuddy 分发包里
 // 根本不存在这两个串，属于最显眼的非官方指纹。
 func (c *Client) v3ProbeUA(a *auth.Auth) string {
-	return c.v3ProbeUALite(a)
+	ver := c.clientVersion(a)
+	brand := uaBrandFor(a)
+	return brand + "/" + ver + " " + brand + "/" + ver + " CLI/" + c.cliVersion(a)
 }
 
-// v3ProbeUALite /v3/config 第二路探测 UA：单品牌两段式（= 真机唯一形态）。
+// v3ProbeUALite /v3/config 第二路探测 UA：单品牌两段式（旧形态，保留作多路探测）。
 //
 // 保留双路探测只是为了让 global 的既有「取并集」调用链零改动（两路同串时并集
 // 退化为重复请求，无害）。**不要**据此认为存在「按 UA 分族的第三族模型」：
@@ -314,20 +308,23 @@ func isCheckinPath(p string) bool {
 
 // checkinUA 签到族的出站 UA；空串表示沿用 billingUA。
 //
-// 5.12.0 起客户端只给这两条路径换 UA：`resolveCheckinClientUserAgent` 按
-// `isClientVersionAtLeast(ver,5,12,0)` 判定，命中后用客户端自身串（`WorkBuddy/<ver>`）
-// 覆盖 buildHeaders 的默认值，其余 billing 调用仍是 axios 实例。
+// 5.12.0 起客户端只给这两条路径换 UA：`resolveCheckinClientUserAgent` 按版本门限
+// （≥5.12.0）取 `app.userAgentFallback`（Chromium + WorkBuddy/<ver> + Chrome/Electron），
+// 其余 billing 调用仍是 axios 实例。2026-12-16 动态抓包实测（checkin-activity-status）：
 //
-// 对齐它是**指纹口径**、不是功能修复：2026-12-12 实测，同一账号同一 token 下
-// axios 与 WorkBuddy 两种 UA 打 daily-checkin 都返回 200（第二次是 10001 已签到），
-// 即上游并不强制这一形态。第三方报的 403 code=10085 只在「裸 4 头」请求上复现，
-// 与本仓 BillingHeaders 发的全套头族无关。
-// 只动 CN：global 签到没有该分发包的实测支撑。
+//	CN: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddy/5.13.1 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36
+//	GL: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) WorkBuddyAI/5.12.5 workbuddy-ai/5.12.5 Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36
 func (c *Client) checkinUA(a *auth.Auth) string {
-	if c == nil || c.globalOn(a) || c.attributionClientName() == "SaaS" {
+	if c == nil || c.attributionClientName() == "SaaS" {
 		return ""
 	}
-	return "WorkBuddy/" + c.clientVersion(a)
+	ver := c.clientVersion(a)
+	const suffix = " Chrome/138.0.7204.251 Electron/37.10.3 Safari/537.36"
+	const head = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+	if c.globalOn(a) {
+		return head + "WorkBuddyAI/" + ver + " workbuddy-ai/" + ver + suffix
+	}
+	return head + "WorkBuddy/" + ver + suffix
 }
 
 // resolveDeviceToken 解析本次请求的 X-Device-Token 取值。
@@ -1046,8 +1043,18 @@ func (c *Client) BillingHeaders(req *http.Request, a *auth.Auth) {
 	// X-Request-ID：5.9.3 真机 billing 族必带（checkin 23 条、resource-summary 等全部有）。
 	// 值为纯随机 32 hex（无时间前缀）。
 	req.Header.Set("X-Request-ID", session.NewTraceID())
-	// X-CodeBuddy-Request / Accept-Language：客户端 billing 族**都不发**，故不注入。
-	//（旧实现两个都发，是多出来的形态。）
+	// X-CodeBuddy-Request：billing 族**不发**。Accept-Language 只在
+	// get-user-resource-{summary,paid-packages,free-packages} 三条上出现（2026-12-16
+	// CN/GL 5.13.1/5.12.5 动态抓包：CN zh、GL en）；其余 billing 路径不发。
+	if p := req.URL.Path; strings.HasSuffix(p, "/billing/meter/get-user-resource-summary") ||
+		strings.HasSuffix(p, "/billing/meter/get-user-resource-paid-packages") ||
+		strings.HasSuffix(p, "/billing/meter/get-user-resource-free-packages") {
+		lang := "zh"
+		if c != nil && c.globalOn(a) {
+			lang = "en"
+		}
+		req.Header.Set("Accept-Language", lang)
+	}
 	if c != nil && c.UserAgent != "" {
 		req.Header.Set("User-Agent", c.UserAgent)
 	} else if ua := c.checkinUA(a); ua != "" && isCheckinPath(req.URL.Path) {

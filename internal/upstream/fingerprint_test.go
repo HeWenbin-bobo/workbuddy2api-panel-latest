@@ -24,16 +24,15 @@ func globalAuth() *auth.Auth {
 
 // v3ProbeUACNForTest 国内版 /v3/config 实测 UA（默认 Client、CN 账号）。
 //
-// 2026-10-30 国内 5.9.3 抓包复核：真机 /v3/config 是**两段式**
-// （版本段跟当前分发包，现 5.13.1 / CLI 2.185.0）。同一账号同一 token 用三段 / 两段分别打，
-// 返回逐字节相同的 64866 字节（61 模型 / agents=cli:16）——UA 家族不再分流。
-const v3ProbeUACNForTest = "WorkBuddy/5.13.1 CLI/2.185.0"
+// 2026-12-16 国内 5.13.1 动态抓包：真机 /v3/config 改为三段式 RPC UA
+// （并带 X-Requested-With），不再是旧的两段式。
+const v3ProbeUACNForTest = "WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0"
 
 // TestUARealmBrand 首段恒驼峰 WorkBuddy，只有第二段品牌随 realm 变。
 //
 // 2026-10-30 双版本真机抓包（chat 链 /v2/chat/completions）：
 //
-//	CN 5.11.3    → WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0
+//	CN 5.13.1    → WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0
 //	global 5.12.5 → WorkBuddy/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0
 //
 // 关键：首段永远是驼峰 `WorkBuddy`——官方 chat 走 OpenAI SDK 的 buildUserAgent，
@@ -59,22 +58,21 @@ func TestUARealmBrand(t *testing.T) {
 
 // TestV3ProbeUAOfficial 目录探测 UA 必须是官方真实形态，不能是 CodeBuddy 家族。
 //
-// 2026-10-30 双版本真机 /v3/config UA **同一形态**（两段、单品牌）：
+// 2026-12-16 CN 5.13.1 与 GL 5.12.5 动态抓包：/v3/config 均为三段 RPC UA：
 //
-//	CN 5.9.3     → WorkBuddy/5.13.1 CLI/2.185.0
-//	global 5.12.5 → WorkBuddy/5.12.5 CLI/2.181.0
+//	CN 5.13.1    → WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0
+//	global 5.12.5 → workbuddy-ai/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0
 //
-// 旧实现给 CN 发三段重复品牌（5.8.3 时代的抓包结论），5.9.3 已不成立：同 token
-// 三段/两段返回逐字节相同。更早的 `CodeBuddyIDE/4.12.0 CodeBuddy/4.12.0` /
+// 更早的 `CodeBuddyIDE/4.12.0 CodeBuddy/4.12.0` /
 // `CLI/2.63.2 CodeBuddy/2.63.2` 两个串在 WorkBuddy 分发包里根本不存在。
 func TestV3ProbeUAOfficial(t *testing.T) {
 	c := New()
 	cn := &auth.Auth{UID: "u-c", AccessToken: "at"}
 
-	if got, want := c.v3ProbeUA(cn), "WorkBuddy/5.13.1 CLI/2.185.0"; got != want {
+	if got, want := c.v3ProbeUA(cn), "WorkBuddy/5.13.1 WorkBuddy/5.13.1 CLI/2.185.0"; got != want {
 		t.Errorf("CN v3ProbeUA=%q want %q", got, want)
 	}
-	if got, want := c.v3ProbeUA(globalAuth()), "WorkBuddy/5.12.5 CLI/2.181.0"; got != want {
+	if got, want := c.v3ProbeUA(globalAuth()), "workbuddy-ai/5.12.5 workbuddy-ai/5.12.5 CLI/2.181.0"; got != want {
 		t.Errorf("global v3ProbeUA=%q want %q", got, want)
 	}
 	// 第二路与主路同串（真机只有这一种形态；双路只为沿用 global 的并集调用链）。
@@ -244,7 +242,7 @@ func TestDesktopReportDomainIsHost(t *testing.T) {
 // 2026-10-20 双版本真机抓包（同一台机器）：
 //
 //	CN     ideVersion 5.13.1 commit 61cd03a9… releaseDate 1796898248490，**带** qimei36
-//	global ideVersion 5.12.5 commit fa32a818… releaseDate 1797266420316，**无** qimei36
+//	global ideVersion 5.8.4 commit 73952edb48da… releaseDate 1792063084107，**无** qimei36
 //
 // 键数差集恰好只有 qimei36（CN 28 键 / GL 27 键）。此前不分档、恒用 GL 的三元组，
 // 等于给每个国内号都盖了国际版的包指纹；给 GL 补 qimei36 则是无中生有。
