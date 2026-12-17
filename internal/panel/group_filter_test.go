@@ -35,7 +35,8 @@ const ctx = {
   rateLimitRowsHtml: () => '', formatTokenCount: () => '0',
   formatLatency: () => '-', formatRate: () => '-', accountProxyHTML: () => '',
   syncGroupFilter: () => {}, syncStateFilter: () => {}, ACC_STATES: [], accStateFilter: '',
-  // 下拉重建只碰 DOM，本测试关心筛选与批量作用域
+   accSel: new Set(), syncAccSelBar: () => {},
+ // 下拉重建只碰 DOM，本测试关心筛选与批量作用域
   accRealmFilter: 'all', lastAccountsList: [],
   accGroupFilter: '', lastVisibleAccounts: [],
 };
