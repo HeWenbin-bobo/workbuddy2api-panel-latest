@@ -64,7 +64,10 @@ func (m *Manager) PickForLogin() string {
 	// 注意：这里不加随机 tie-break——pickBest 的 ID 序保证确定性，且优先级/
 	// 负载已经把「总挑第一条」的问题解决了（旧注释担心的场景）。
 	pick := func(list []node) string {
-		in := pickInput{nodes: list, load: load, exit: m.exit, settings: m.data.Settings}
+		in := pickInput{nodes: list, load: load, exit: m.exit, settings: m.data.Settings, now: now}
+		if m.data.Settings.MaxAccountsPerExitIP > 0 {
+			in.exitLoad = exitLoadOf(m.data.Nodes, load, m.exit, now)
+		}
 		if id, ok := in.pickBest(); ok {
 			return id
 		}

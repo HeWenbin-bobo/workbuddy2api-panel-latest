@@ -3311,3 +3311,69 @@ func stripJSCommentsAndStrings(src string) string {
 	}
 	return b.String()
 }
+
+// TestAppJSSubscriptionsPolicyZeroAndSummary 钉住：
+//   - max_switch_per_day=0 时策略行明确显示「自动换线：关闭（0 = 关闭）」，不回退成 1；
+//   - 待修复/阻塞/剩余容量摘要行按 Snapshot 字段渲染；
+//   - 今日换线表含原因列，空态 colspan 与列数一致（6）。
+func TestAppJSSubscriptionsPolicyZeroAndSummary(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; subscriptions policy test skipped")
+	}
+	script := `const fs = require('fs'), vm = require('vm'), assert = require('assert');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const s = src.indexOf('function renderSubscriptions()');
+const e = src.indexOf('async function loadProxies(');
+assert.ok(s >= 0 && e > s, 'renderSubscriptions block not found');
+const els = {};
+const el = k => (els[k] = els[k] || { textContent: '', innerHTML: '', className: '' });
+const ctx = {
+  Array, Object, String, JSON,
+  $: el,
+  esc: x => String(x == null ? '' : x),
+  fmtLocalDateTime: () => '12-17 10:00',
+  proxyData: null,
+};
+vm.createContext(ctx);
+vm.runInContext("'use strict';\n" + src.slice(s, e) + '\nthis.renderSubscriptions=renderSubscriptions;', ctx);
+ctx.proxyData = {
+  subscriptions: [], refresh_hours: 6, ssrf_mode: 'strict',
+  max_switch_per_day: 0, auto_switch_enabled: false, switch_unhealthy_grace_minutes: 30,
+  switch_summary: { retired_pending: 1, unhealthy_pending: 2, blocked_cap: 0, blocked_no_capacity: 2, blocked_country: 0, blocked_no_candidate: 0, blocked_mass_outage: 0 },
+  capacity_headroom: 0,
+  proxies: [{ id: 'p1', name: 'P1' }],
+  switches: { u1: { day: '2026-12-17', count: 1, at: '2026-12-17T10:00:00Z', from: 'p0', to: 'p1', reason: 'retired' } },
+};
+ctx.renderSubscriptions();
+const note = el('subPolicyNote');
+assert.ok(note.textContent.includes('自动换线：关闭（0 = 关闭）'), 'cap=0 应显示关闭，得到: ' + note.textContent);
+assert.ok(!/最多换 0 次/.test(note.textContent), 'cap=0 不应显示「最多换 0 次」');
+assert.ok(note.className.includes('warn'), '关闭状态应带警示样式');
+const ss = el('subSwitchSummary');
+assert.ok(ss.textContent.includes('退役/孤儿 1') && ss.textContent.includes('持续不健康 2'), '待修复摘要: ' + ss.textContent);
+assert.ok(ss.textContent.includes('容量满 2'), '阻塞摘要: ' + ss.textContent);
+assert.ok(ss.textContent.includes('剩余容量：0'), '剩余容量: ' + ss.textContent);
+const body = el('switchBody').innerHTML;
+assert.ok(body.includes('<td>订阅已下线</td>'), '今日换线表应含原因列: ' + body);
+// 空态 colspan 与列数一致（6）。
+ctx.proxyData.switches = {};
+ctx.renderSubscriptions();
+assert.ok(el('switchBody').innerHTML.includes('colspan="6"'), '空态 colspan 应为 6');
+// cap>0 时显示次数。
+ctx.proxyData.max_switch_per_day = 1; ctx.proxyData.auto_switch_enabled = true;
+ctx.renderSubscriptions();
+assert.ok(el('subPolicyNote').textContent.includes('每账号每日最多换 1 次出口'), 'cap=1 文案: ' + el('subPolicyNote').textContent);
+console.log('OK');`
+	f, err := os.CreateTemp(t.TempDir(), "subpolicy-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput(); err != nil {
+		t.Fatalf("subscriptions policy test failed: %v\n%s", err, out)
+	}
+}

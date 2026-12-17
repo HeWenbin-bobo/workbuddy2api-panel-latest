@@ -99,8 +99,17 @@ func TestSwitchFallsBackToOtherSubscription(t *testing.T) {
 }
 
 // TestSwitchDailyCap 一天换一次；第二次拒绝，且 selectLocked 报专门的文案。
+//
+// 注意：退役修复默认与每日额度解耦（repair_retired=true）——这里关掉它才能验证
+// 旧的「退役也受额度约束」语义；新语义（退役不受额度阻塞）见 TestRepairSwitchesRetiredCapZero。
 func TestSwitchDailyCap(t *testing.T) {
 	m, a, b, _ := setupSwitchPool(t)
+	off := false
+	if err := m.ConfigureSubscriptions(SubscriptionConfig{
+		RefreshInterval: time.Hour, SSRFMode: SSRFModeLenient, MaxSwitchPerDay: 1, RepairRetired: &off,
+	}); err != nil {
+		t.Fatal(err)
+	}
 	m.mu.Lock()
 	for i := range m.data.Nodes {
 		if m.data.Nodes[i].ID == a {
@@ -318,11 +327,13 @@ func TestSwitchLeavesRandomAndDirect(t *testing.T) {
 	}
 }
 
-// TestSwitchMaxZeroDisables MaxSwitchPerDay=0 时完全退回旧行为。
+// TestSwitchMaxZeroDisables MaxSwitchPerDay=0 时完全退回旧行为（repair_retired=false
+// 时连退役也不迁；默认 repair_retired=true 的新语义见 TestRepairSwitchesRetiredCapZero）。
 func TestSwitchMaxZeroDisables(t *testing.T) {
 	m, a, _, _ := setupSwitchPool(t)
+	off := false
 	if err := m.ConfigureSubscriptions(SubscriptionConfig{
-		RefreshInterval: time.Hour, SSRFMode: SSRFModeLenient, MaxSwitchPerDay: 0,
+		RefreshInterval: time.Hour, SSRFMode: SSRFModeLenient, MaxSwitchPerDay: 0, RepairRetired: &off,
 	}); err != nil {
 		t.Fatal(err)
 	}

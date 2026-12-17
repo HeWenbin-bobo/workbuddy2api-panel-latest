@@ -55,15 +55,38 @@ type SubscriptionConfig struct {
 	// SwitchUnhealthyGrace 节点被判 unhealthy 后要「持续」这么久才允许迁走账号。
 	// <=0 时取 DefaultSwitchUnhealthyGrace。
 	SwitchUnhealthyGrace time.Duration
+	// RepairRetired 退役节点（订阅里消失）的绑定强制修复，不受 MaxSwitchPerDay
+	// 阻塞。用 *bool + 缺键归一（同 LeaseMinutes / upstream.auth_hold_enabled）：
+	// nil = 默认 true；显式 false = 退回「0 额度连退役也不迁」的旧行为。
+	RepairRetired *bool
+	// SwitchMaxAccountsPerTick 单轮「不健康换线」最多迁几个账号（0 = 不限制）。
+	// 超过时本轮不执行不健康换线并记 blocked_mass_outage（退役修复不受限）。
+	SwitchMaxAccountsPerTick int
+	// SwitchMinHealthyNodes 健康候选节点数低于该值时暂停不健康换线（0 = 不启用）。
+	SwitchMinHealthyNodes int
+	// FailoverAllowOverflow 容量满时是否允许临时超 max_accounts_per_node 1 个号
+	// （默认 false；仅用于退役/不健康修复，不用于批量分配）。
+	FailoverAllowOverflow bool
 }
 
-// DefaultSubscriptionConfig 零值安全的默认策略：6 小时、strict、每日一次、防抖 10 分钟。
+// repairRetired 退役修复是否开启（nil = 开启）。
+func (c SubscriptionConfig) repairRetired() bool {
+	if c.RepairRetired == nil {
+		return true
+	}
+	return *c.RepairRetired
+}
+
+// DefaultSubscriptionConfig 零值安全的默认策略：6 小时、strict、每日一次、防抖 10 分钟、
+// 退役修复开启、不限制单轮数量、不熔断、不允许溢出。
 func DefaultSubscriptionConfig() SubscriptionConfig {
+	v := true
 	return SubscriptionConfig{
 		RefreshInterval:      6 * time.Hour,
 		SSRFMode:             SSRFModeStrict,
 		MaxSwitchPerDay:      1,
 		SwitchUnhealthyGrace: DefaultSwitchUnhealthyGrace,
+		RepairRetired:        &v,
 	}
 }
 
@@ -83,6 +106,12 @@ func (m *Manager) ConfigureSubscriptions(c SubscriptionConfig) error {
 	}
 	if c.SwitchUnhealthyGrace <= 0 {
 		c.SwitchUnhealthyGrace = DefaultSwitchUnhealthyGrace
+	}
+	if c.SwitchMaxAccountsPerTick < 0 {
+		c.SwitchMaxAccountsPerTick = 0
+	}
+	if c.SwitchMinHealthyNodes < 0 {
+		c.SwitchMinHealthyNodes = 0
 	}
 	c.AllowHosts = append([]string(nil), c.AllowHosts...)
 	m.mu.Lock()

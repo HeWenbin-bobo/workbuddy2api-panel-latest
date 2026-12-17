@@ -162,7 +162,11 @@
     "ssrf_mode": "strict",
     "ssrf_allow_hosts": [],
     "max_switch_per_day": 1,
-    "switch_unhealthy_grace_minutes": 10
+    "switch_unhealthy_grace_minutes": 10,
+    "repair_retired": true,
+    "switch_max_accounts_per_tick": 0,
+    "switch_min_healthy_nodes": 0,
+    "failover_allow_overflow": false
   },
   "pool": {
     "max_in_flight": 3,

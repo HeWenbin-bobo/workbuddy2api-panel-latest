@@ -1594,11 +1594,17 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
           <button type="button" class="primary" id="subAdd">添加订阅</button>
           <div class="proxy-result" id="subResult" role="status"></div>
           <div class="note" id="subPolicyNote"></div>
+          <div class="note" id="subSwitchSummary" role="status"></div>
+          <div class="proxy-actions" style="margin-top:8px">
+            <button type="button" class="xs" id="proxyRepairPreview">预览修复</button>
+            <button type="button" class="xs primary" id="proxyRepairApply">立即修复</button>
+          </div>
+          <div class="proxy-result" id="proxyRepairResult" role="status"></div>
           <h4 style="margin:14px 0 6px">今日换线</h4>
           <div class="tbl-wrap">
             <table class="acc">
               <thead><tr>
-                <th>账号</th><th>从</th><th>到</th><th>时间</th><th class="num">今日次数</th>
+                <th>账号</th><th>从</th><th>到</th><th>原因</th><th>时间</th><th class="num">今日次数</th>
               </tr></thead>
               <tbody id="switchBody"></tbody>
             </table>
@@ -1620,6 +1626,15 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
               <span class="hint">达上限的节点不再被分配/换线选中；全满时会报错而不是超额</span></label>
             <label>国家偏好<input id="proxyCountries" type="text" placeholder="JP, SG（留空 = 不限）">
               <span class="hint">ISO 两位码。优先挑命中的节点；出口画像未知的节点会被跳过——<b>必须先打开 <code>features.proxy_exit_lookup</code></b>，否则保存会被拒绝（画像全未知 = 一个候选都没有）</span></label>
+            <label>单出口 IP 账号上限<input id="proxyMaxPerExitIP" type="number" min="0" placeholder="0 = 不启用">
+              <span class="hint">同一出口 IP 最多承担几个账号；0 = 不启用。需要出口画像新鲜（打开 <code>features.proxy_exit_lookup</code>），画像未知不排除</span></label>
+            <label class="switch" style="grid-column:1/-1"><span class="lb">换线排除同出口 IP</span>
+              <input type="checkbox" id="proxyPreferDistinctExit"></label>
+            <label>多探针 URL（逗号分隔，留空 = 用上面的检测 URL）<input id="proxyProbeURLs" type="text" placeholder="https://www.workbuddy.cn/, https://www.workbuddy.ai/"></label>
+            <label>多探针模式<select id="proxyProbeMode">
+              <option value="any">any（任一成功即健康）</option>
+              <option value="all">all（全部成功才健康）</option>
+            </select></label>
           </div>
           <div class="note">租约：账号行选「默认随机」时，同一账号在租约期内固定走同一条节点，到期才换一条（尽量换不同的）。
             这是为了不让同一个号的出口在请求之间漂——风控看的是「这个账号的出口在变」。设 0 可退回每个请求重抽（不推荐）。</div>
@@ -2389,6 +2404,20 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
               <label class="fld"><span class="lb">不健康持续多久才换线（分钟）</span>
                 <input name="subscriptions_switch_unhealthy_grace_minutes" type="number" min="1" max="1440" placeholder="10">
                 <span class="hint">默认 10，上限 1440。防探测抖动烧掉当天唯一一次换线额度；调大更稳、调小换得更快</span></label>
+              <label class="fld"><span class="lb">退役节点强制修复</span>
+                <span class="switch" style="padding:0"><span class="lb">开启（不受每日额度阻塞）</span>
+                  <input type="checkbox" name="subscriptions_repair_retired"></span>
+                <span class="hint">默认开启：节点已从订阅消失时绑定必然失效，即使 max_switch_per_day=0 也迁走；关闭 = 退回旧行为</span></label>
+              <label class="fld"><span class="lb">单轮不健康换线上限</span>
+                <input name="subscriptions_switch_max_accounts_per_tick" type="number" min="0" max="1000" placeholder="0 = 不限制">
+                <span class="hint">大面积故障熔断：单轮要迁的账号超过此值时本轮不迁，避免全池同时换 IP</span></label>
+              <label class="fld"><span class="lb">健康候选下限</span>
+                <input name="subscriptions_switch_min_healthy_nodes" type="number" min="0" max="1000" placeholder="0 = 不启用">
+                <span class="hint">健康候选节点数低于此值时暂停不健康换线</span></label>
+              <label class="fld"><span class="lb">容量满时允许溢出</span>
+                <span class="switch" style="padding:0"><span class="lb">仅退役/不健康修复临时多 1 个</span>
+                  <input type="checkbox" name="subscriptions_failover_allow_overflow"></span>
+                <span class="hint">默认关闭；开启会破坏「每节点最多 N 号」约束，仅作为容量满时的受控溢出</span></label>
             </div>
             <label class="fld"><span class="lb">允许的订阅主机</span>
               <input name="subscriptions_ssrf_allow_hosts" placeholder="air.example.com, .cdn.example.net">

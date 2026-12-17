@@ -61,6 +61,47 @@ type Settings struct {
 	// 出口画像未知（proxy_exit_lookup 关着或 ip-api 查不到）的节点**跳过**——
 	// 不知道在哪就不算命中，避免「配了偏好等于没配」。
 	PreferredCountries []string `json:"preferred_countries"`
+	// MaxAccountsPerExitIP 单个出口 IP 最多承担几个账号（0 = 不启用，保持兼容）。
+	// 只在出口画像新鲜（proxy_exit_lookup 有数据）时生效；画像未知的节点不排除。
+	MaxAccountsPerExitIP int `json:"max_accounts_per_exit_ip,omitempty"`
+	// PreferDistinctExitIP 换线时排除与旧节点相同出口 IP 的候选（默认 false；
+	// 只在出口画像新鲜时生效，开启后画像参与选号，不再只是观测）。
+	PreferDistinctExitIP bool `json:"prefer_distinct_exit_ip,omitempty"`
+	// ProbeURLs 多探针 URL；空 = 只用 URL（老配置行为不变）。
+	ProbeURLs []string `json:"probe_urls,omitempty"`
+	// ProbeMode 多探针成功语义："any"（默认，任一成功即健康）/ "all"（全部成功才健康）。
+	ProbeMode string `json:"probe_mode,omitempty"`
+}
+
+// probeURLs 实际参与健康检查的 URL 列表：ProbeURLs 为空时回落 [URL]。
+func (s Settings) probeURLs() []string {
+	if len(s.ProbeURLs) == 0 {
+		return []string{s.URL}
+	}
+	out := make([]string, 0, len(s.ProbeURLs))
+	for _, u := range s.ProbeURLs {
+		if u = strings.TrimSpace(u); u != "" {
+			out = append(out, u)
+		}
+	}
+	if len(out) == 0 {
+		return []string{s.URL}
+	}
+	return out
+}
+
+// probeAll 报告多探针是否要求全部成功（"all"）；默认/空/非法值都是 "any"。
+func (s Settings) probeAll() bool {
+	return strings.EqualFold(strings.TrimSpace(s.ProbeMode), "all")
+}
+
+// validateProbeURL 单个探针 URL 的校验：http(s)、有主机名、无凭据/片段。
+func validateProbeURL(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Fragment != "" {
+		return errors.New("health URL must be an HTTP(S) URL without credentials or fragment")
+	}
+	return nil
 }
 
 func DefaultSettings() Settings {
@@ -72,9 +113,16 @@ func DefaultSettings() Settings {
 }
 
 func (s Settings) validate() error {
-	u, err := url.Parse(s.URL)
-	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Fragment != "" {
-		return errors.New("health URL must be an HTTP(S) URL without credentials or fragment")
+	if err := validateProbeURL(s.URL); err != nil {
+		return err
+	}
+	for _, u := range s.ProbeURLs {
+		if err := validateProbeURL(u); err != nil {
+			return err
+		}
+	}
+	if m := strings.ToLower(strings.TrimSpace(s.ProbeMode)); m != "" && m != "any" && m != "all" {
+		return errors.New("probe_mode must be any or all")
 	}
 	if s.IntervalSeconds < 1 || s.IntervalSeconds > 86400 || s.TimeoutSeconds < 1 || s.TimeoutSeconds > 300 ||
 		s.FailureThreshold < 1 || s.FailureThreshold > 100 || s.SuccessThreshold < 1 || s.SuccessThreshold > 100 {
@@ -85,6 +133,9 @@ func (s Settings) validate() error {
 	}
 	if s.MaxAccountsPerNode < 0 {
 		return errors.New("max_accounts_per_node must be >= 0 (0 = unlimited)")
+	}
+	if s.MaxAccountsPerExitIP < 0 {
+		return errors.New("max_accounts_per_exit_ip must be >= 0 (0 = disabled)")
 	}
 	for _, c := range s.PreferredCountries {
 		if len(strings.TrimSpace(c)) != 2 {
@@ -100,10 +151,13 @@ func (s Settings) validate() error {
 // 漏一个字段的表现是「面板显示保存成功，但磁盘与运行期都没变」——静默半生效，
 // 与踩坑 2 同族。加字段时顺手在这里加一行比较。
 func sameSettings(a, b Settings) bool {
-	return a.URL == b.URL && a.IntervalSeconds == b.IntervalSeconds && a.TimeoutSeconds == b.TimeoutSeconds &&
+	return a.URL == b.URL && sameStrings(a.ProbeURLs, b.ProbeURLs) &&
+		strings.EqualFold(strings.TrimSpace(a.ProbeMode), strings.TrimSpace(b.ProbeMode)) &&
+		a.IntervalSeconds == b.IntervalSeconds && a.TimeoutSeconds == b.TimeoutSeconds &&
 		a.FailureThreshold == b.FailureThreshold && a.SuccessThreshold == b.SuccessThreshold &&
 		a.leaseMinutes() == b.leaseMinutes() &&
-		a.MaxAccountsPerNode == b.MaxAccountsPerNode && sameStrings(a.PreferredCountries, b.PreferredCountries)
+		a.MaxAccountsPerNode == b.MaxAccountsPerNode && sameStrings(a.PreferredCountries, b.PreferredCountries) &&
+		a.MaxAccountsPerExitIP == b.MaxAccountsPerExitIP && a.PreferDistinctExitIP == b.PreferDistinctExitIP
 }
 
 // intp 取 *int 的便捷构造（Settings 默认值用）。
@@ -173,6 +227,37 @@ type switchRec struct {
 	At    time.Time `json:"at,omitempty"`
 	From  string    `json:"from,omitempty"` // 迁出节点 ID（诊断用）
 	To    string    `json:"to,omitempty"`   // 迁入节点 ID
+	// Reason 最近一次换线的原因：retired（订阅下线）/ unhealthy（持续不可用）/ manual（手动修复）。
+	Reason string `json:"reason,omitempty"`
+}
+
+// SwitchSummary 最近一次 RepairSwitches 的分类计数（面板与告警展示用）。
+type SwitchSummary struct {
+	RetiredPending     int `json:"retired_pending"`
+	UnhealthyPending   int `json:"unhealthy_pending"`
+	BlockedCap         int `json:"blocked_cap"`
+	BlockedNoCandidate int `json:"blocked_no_candidate"`
+	BlockedNoCapacity  int `json:"blocked_no_capacity"`
+	BlockedMassOutage  int `json:"blocked_mass_outage"`
+	BlockedCountry     int `json:"blocked_country"`
+}
+
+// addBlocked 按 pickBest 的排除原因累计对应分类；原因不明时归 no_candidate。
+func (s *SwitchSummary) addBlocked(reason string) {
+	switch reason {
+	case "capacity_full":
+		s.BlockedNoCapacity++
+	case "country_filter":
+		s.BlockedCountry++
+	case "no_healthy":
+		s.BlockedNoCandidate++
+	case "exit_ip_full":
+		s.BlockedNoCapacity++
+	case "exit_ip_same", "no_candidate":
+		s.BlockedNoCandidate++
+	default:
+		s.BlockedNoCandidate++
+	}
 }
 
 type disk struct {
@@ -252,7 +337,12 @@ type Snapshot struct {
 	// 「每 N 小时自动拉取 · SSRF：strict」这类只读提示）。
 	RefreshHours    int    `json:"refresh_hours,omitempty"`
 	SSRFMode        string `json:"ssrf_mode,omitempty"`
-	MaxSwitchPerDay int    `json:"max_switch_per_day,omitempty"`
+	// MaxSwitchPerDay **不加 omitempty**：0 是合法值（= 关闭自动换线），必须原样
+	// 返回，否则前端会把缺省当成 1（踩坑：界面显示与实际执行不一致）。
+	MaxSwitchPerDay    int           `json:"max_switch_per_day"`
+	AutoSwitchEnabled  bool          `json:"auto_switch_enabled"`
+	SwitchSummary      SwitchSummary `json:"switch_summary"`
+	CapacityHeadroom   int           `json:"capacity_headroom"`
 	// SwitchGraceMinutes 节点「持续不健康」多久才允许迁走账号（防抖时长）。
 	SwitchGraceMinutes int `json:"switch_unhealthy_grace_minutes,omitempty"`
 }
@@ -314,6 +404,11 @@ type Manager struct {
 	firstProbe   chan struct{}
 	probeStarted bool
 	probeDone    bool
+	// switchSummary 最近一次 RepairSwitches 的分类计数（受 m.mu 保护）。
+	switchSummary SwitchSummary
+	// lastCheckReq 按需探测去抖：节点 → 上次 requestCheckLocked 的时刻。
+	// 请求路径持锁触发探测只唤醒 Run 循环，不在锁内做网络 I/O（见 requestCheckLocked）。
+	lastCheckReq map[string]time.Time
 }
 
 func New(path string, base *http.Transport, dialer *net.Dialer) (*Manager, error) {
@@ -330,6 +425,7 @@ func New(path string, base *http.Transport, dialer *net.Dialer) (*Manager, error
 		transports: map[string]*http.Transport{}, wake: make(chan struct{}, 1), slots: make(chan struct{}, 8),
 		exit: map[string]ExitInfo{}, leases: map[string]lease{}, firstProbe: make(chan struct{}),
 		subCfg: DefaultSubscriptionConfig(), subWake: make(chan struct{}, 1),
+		lastCheckReq: map[string]time.Time{},
 	}
 	if path != "" {
 		raw, err := safefile.Read(path, nil)
@@ -475,9 +571,15 @@ func (m *Manager) Snapshot() Snapshot {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	d := m.copyLocked()
+	now := time.Now()
+	summary := m.switchSummary
+	summary.RetiredPending, summary.UnhealthyPending = pendingSwitchCounts(d, m.health, now, m.graceLocked())
 	s := Snapshot{Proxies: []View{}, Bindings: d.Bindings, Realms: d.Realms, Health: d.Settings,
 		Switches: d.Switches, RefreshHours: int(m.subCfg.RefreshInterval / time.Hour),
 		SSRFMode: m.subCfg.SSRFMode, MaxSwitchPerDay: m.subCfg.MaxSwitchPerDay,
+		AutoSwitchEnabled:  m.subCfg.MaxSwitchPerDay > 0,
+		SwitchSummary:      summary,
+		CapacityHeadroom:   capacityHeadroom(d, m.health),
 		SwitchGraceMinutes: int(m.subCfg.SwitchUnhealthyGrace / time.Minute)}
 	counts := map[string]int{}
 	for _, b := range d.Bindings {
@@ -815,6 +917,11 @@ func (m *Manager) Configure(s Settings) error {
 	if len(s.PreferredCountries) > 0 && !m.exitLookupOn {
 		return errors.New("preferred_countries 需要先打开 features.proxy_exit_lookup（出口画像默认关闭，未知画像的节点会被排除，否则一个候选都没有）")
 	}
+	// 同出口 IP 防护同样只在出口画像新鲜时生效：开关关着时配了等于静默无效，
+	// 与偏好同口径拒绝（界面显示与实际执行一致）。
+	if (s.MaxAccountsPerExitIP > 0 || s.PreferDistinctExitIP) && !m.exitLookupOn {
+		return errors.New("max_accounts_per_exit_ip / prefer_distinct_exit_ip 需要先打开 features.proxy_exit_lookup（出口画像默认关闭，画像未知时不会做同 IP 防护）")
+	}
 	d := m.copyLocked()
 	// Settings 里有 *int（LeaseMinutes），不能再用 == 比较：比的是指针，
 	// 每次面板保存都会判成「变了」→ 清空全部租约 → 所有账号重挑出口。
@@ -881,6 +988,9 @@ func (m *Manager) selectLocked(uid, realm string) (node, bool, error) {
 				return n, true, nil
 			}
 		}
+		// 按需探测：请求路径发现绑定节点不可用时，只标记并唤醒 Run 循环尽快探测
+		// （不在这里做网络 I/O——本函数持着全局锁）。不改变错误语义。
+		m.requestCheckLocked(b.ProxyID)
 		// 今天已经换过一次、新节点又不可用：额度用完，停在原地而不是再换。
 		// 与「池里没有可用线路」是两件不同的事，运维要能分清（踩坑 19：文案即判据）。
 		// 真正的迁移在后台 RepairSwitches 里做——本函数持着全局锁，不能写盘。
@@ -951,6 +1061,33 @@ func (m *Manager) noHealthyLocked(b Binding) *Error {
 	return &Error{ProxyID: b.ProxyID, Reason: fmt.Sprintf(
 		"no healthy proxy available (%d node(s): %d unhealthy, %d disabled, %d not probed yet)",
 		len(m.data.Nodes), unhealthy, disabled, unknown)}
+}
+
+// requestCheckLocked 请求 Run 循环尽快探测该节点。调用方必须已持 m.mu。
+//
+// 只设标记并唤醒，不做网络 I/O（selectLocked 在请求路径持全局锁，不能在这里
+// Probe）。去抖：正在探测中、或距上次请求不到 10 秒不重复请求；节点不存在也忽略。
+func (m *Manager) requestCheckLocked(id string) {
+	if m.checking[id] {
+		return
+	}
+	exists := false
+	for _, n := range m.data.Nodes {
+		if n.ID == id {
+			exists = true
+			break
+		}
+	}
+	if !exists {
+		return
+	}
+	now := time.Now()
+	if last, ok := m.lastCheckReq[id]; ok && now.Sub(last) < 10*time.Second {
+		return
+	}
+	m.lastCheckReq[id] = now
+	m.requested[id] = true
+	m.signal()
 }
 
 func (m *Manager) Close() {

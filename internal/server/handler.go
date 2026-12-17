@@ -604,14 +604,38 @@ func (h *Handler) healthzProxy(w http.ResponseWriter, r *http.Request) {
 	if configured && total > 0 && !warming && healthy*100 < total*80 {
 		status = http.StatusServiceUnavailable
 	}
-	w.Header().Set("X-Service", ServiceName)
-	writeJSON(w, status, map[string]any{
+	body := map[string]any{
 		"configured": configured,
 		"total":      total,
 		"healthy":    healthy,
 		"probed":     probed,
 		"warming_up": warming,
-	})
+	}
+	if configured {
+		// 换线阻塞可观测性：绑在不可用节点上的账号数、被阻塞的换线数、剩余容量。
+		// 只加键不改既有字段（零回归）；capacity_headroom = -1 表示 max_accounts_per_node=0（不限）。
+		if h.cfg.Upstream != nil && h.cfg.Upstream.ProxyPool != nil {
+			snap := h.cfg.Upstream.ProxyPool.Snapshot()
+			boundUnhealthy := 0
+			for _, b := range snap.Bindings {
+				if b.Mode != "fixed" {
+					continue
+				}
+				for _, p := range snap.Proxies {
+					if p.ID == b.ProxyID && p.Status != "healthy" && p.Status != "pending" {
+						boundUnhealthy++
+						break
+					}
+				}
+			}
+			body["bound_unhealthy_accounts"] = boundUnhealthy
+			body["switch_blocked_accounts"] = snap.SwitchSummary.BlockedCap + snap.SwitchSummary.BlockedNoCandidate +
+				snap.SwitchSummary.BlockedNoCapacity + snap.SwitchSummary.BlockedMassOutage + snap.SwitchSummary.BlockedCountry
+			body["capacity_headroom"] = snap.CapacityHeadroom
+		}
+	}
+	w.Header().Set("X-Service", ServiceName)
+	writeJSON(w, status, body)
 }
 
 func (h *Handler) status(w http.ResponseWriter, r *http.Request) {

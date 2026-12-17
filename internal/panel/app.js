@@ -2490,6 +2490,10 @@ const CFG_MAP = {
   subscriptions_ssrf_allow_hosts: ['subscriptions', 'ssrf_allow_hosts'],
   subscriptions_max_switch_per_day: ['subscriptions', 'max_switch_per_day'],
   subscriptions_switch_unhealthy_grace_minutes: ['subscriptions', 'switch_unhealthy_grace_minutes'],
+  subscriptions_repair_retired: ['subscriptions', 'repair_retired'],
+  subscriptions_switch_max_accounts_per_tick: ['subscriptions', 'switch_max_accounts_per_tick'],
+  subscriptions_switch_min_healthy_nodes: ['subscriptions', 'switch_min_healthy_nodes'],
+  subscriptions_failover_allow_overflow: ['subscriptions', 'failover_allow_overflow'],
   ttl: ['session_sticky', 'ttl'],
   timeout_seconds: ['upstream', 'timeout_seconds'], header_timeout_seconds: ['upstream', 'header_timeout_seconds'],
   idle_timeout_seconds: ['upstream', 'idle_timeout_seconds'], user_agent: ['upstream', 'user_agent'],
@@ -6725,6 +6729,10 @@ function renderProxies() {
     $('proxyLease').value = s.lease_minutes ?? 30;
     $('proxyMaxPerNode').value = s.max_accounts_per_node ?? 0;
     $('proxyCountries').value = (s.preferred_countries || []).join(', ');
+    if ($('proxyMaxPerExitIP')) $('proxyMaxPerExitIP').value = s.max_accounts_per_exit_ip ?? 0;
+    if ($('proxyPreferDistinctExit')) $('proxyPreferDistinctExit').checked = !!s.prefer_distinct_exit_ip;
+    if ($('proxyProbeURLs')) $('proxyProbeURLs').value = (s.probe_urls || []).join(', ');
+    if ($('proxyProbeMode')) $('proxyProbeMode').value = s.probe_mode || 'any';
   }
   renderSubscriptions();
 }
@@ -6760,15 +6768,37 @@ function renderSubscriptions() {
     }).join('');
   }
   // 只读策略行：真源在配置页，这里只展示生效值（两个写入路径改同一个键 = 漂移）。
+  // max_switch_per_day=0 是合法值（= 关闭自动换线）：不能再回退成 1（踩坑 19：
+  // 界面显示与实际执行必须一致）。
   const note = $('subPolicyNote');
   if (note) {
     const hours = proxyData && proxyData.refresh_hours ? proxyData.refresh_hours : 6;
     const mode = (proxyData && proxyData.ssrf_mode) || 'strict';
     const cap = proxyData && proxyData.max_switch_per_day != null ? proxyData.max_switch_per_day : 1;
     const grace = proxyData && proxyData.switch_unhealthy_grace_minutes ? proxyData.switch_unhealthy_grace_minutes : 10;
+    const auto = proxyData && proxyData.auto_switch_enabled != null ? !!proxyData.auto_switch_enabled : cap > 0;
+    const autoText = auto ? '每账号每日最多换 ' + cap + ' 次出口' : '自动换线：关闭（0 = 关闭）';
     note.textContent = '每 ' + hours + ' 小时自动拉取 · SSRF：' + mode +
-      ' · 不健康持续 ' + grace + ' 分钟后才换线 · 每账号每日最多换 ' + cap +
-      ' 次出口（在「配置」页的「代理订阅」块里修改）';
+      ' · 不健康持续 ' + grace + ' 分钟后才换线 · ' + autoText +
+      '（在「配置」页的「代理订阅」块里修改）';
+    note.className = auto ? 'note' : 'note warn';
+  }
+  // 待修复 / 阻塞原因 / 剩余容量（数据来自 Snapshot.switch_summary / capacity_headroom）。
+  const ss = $('subSwitchSummary');
+  if (ss) {
+    const sum = (proxyData && proxyData.switch_summary) || {};
+    const headroom = proxyData && proxyData.capacity_headroom != null ? proxyData.capacity_headroom : null;
+    const parts = [];
+    parts.push('待修复：退役/孤儿 ' + (sum.retired_pending || 0) + ' · 持续不健康 ' + (sum.unhealthy_pending || 0));
+    const blocked = [];
+    if (sum.blocked_cap) blocked.push('每日额度 ' + sum.blocked_cap);
+    if (sum.blocked_no_capacity) blocked.push('容量满 ' + sum.blocked_no_capacity);
+    if (sum.blocked_country) blocked.push('国家偏好 ' + sum.blocked_country);
+    if (sum.blocked_no_candidate) blocked.push('无健康候选 ' + sum.blocked_no_candidate);
+    if (sum.blocked_mass_outage) blocked.push('大面积故障熔断 ' + sum.blocked_mass_outage);
+    parts.push('阻塞：' + (blocked.length ? blocked.join(' / ') : '无'));
+    if (headroom != null) parts.push(headroom < 0 ? '剩余容量：不限' : '剩余容量：' + headroom);
+    ss.textContent = parts.join('；');
   }
   // 今日换线表
   const sb = $('switchBody');
@@ -6779,16 +6809,18 @@ function renderSubscriptions() {
   const rows = Object.keys(sw).sort().map(uid => {
     const r = sw[uid] || {};
     const when = r.at && !/^0001-/.test(r.at) ? fmtLocalDateTime(r.at) : '—';
+    const reason = ({ retired: '订阅已下线', unhealthy: '节点不可用', manual: '手动修复' })[r.reason] || '—';
     return '<tr>' +
       '<td class="mono">' + esc(String(uid).slice(0, 12)) + '</td>' +
       '<td>' + esc(names[r.from] || (r.from ? String(r.from).slice(0, 8) : '—')) + '</td>' +
       '<td>' + esc(names[r.to] || (r.to ? String(r.to).slice(0, 8) : '—')) + '</td>' +
+      '<td>' + esc(reason) + '</td>' +
       '<td>' + esc(when) + '</td>' +
       '<td class="num">' + String(r.count || 0) + '</td>' +
       '</tr>';
   });
   sb.innerHTML = rows.length ? rows.join('')
-    : '<tr><td colspan="5"><div class="empty">今天还没有账号换过出口</div></td></tr>';
+    : '<tr><td colspan="6"><div class="empty">今天还没有账号换过出口</div></td></tr>';
 }
 async function loadProxies(quiet = false) {
   if (proxyLoading) return;
@@ -6894,6 +6926,7 @@ $('proxyHealthSave').onclick = async () => {
   const button = $('proxyHealthSave');
   button.disabled = true;
   try {
+    const probeURLs = ($('proxyProbeURLs') ? $('proxyProbeURLs').value : '').split(/[,，\s]+/).filter(Boolean);
     await api('proxies/health', { method: 'PUT', body: JSON.stringify({
       url: $('proxyHealthURL').value, interval_seconds: Number($('proxyInterval').value), timeout_seconds: Number($('proxyTimeout').value),
       failure_threshold: Number($('proxyFailures').value), success_threshold: Number($('proxySuccesses').value),
@@ -6902,6 +6935,10 @@ $('proxyHealthSave').onclick = async () => {
       lease_minutes: $('proxyLease').value === '' ? 30 : Number($('proxyLease').value),
       max_accounts_per_node: Number($('proxyMaxPerNode').value || 0),
       preferred_countries: $('proxyCountries').value.split(/[,，\s]+/).filter(Boolean).map(x => x.toUpperCase()),
+      max_accounts_per_exit_ip: $('proxyMaxPerExitIP') ? Number($('proxyMaxPerExitIP').value || 0) : 0,
+      prefer_distinct_exit_ip: $('proxyPreferDistinctExit') ? $('proxyPreferDistinctExit').checked : false,
+      probe_urls: probeURLs,
+      probe_mode: $('proxyProbeMode') ? $('proxyProbeMode').value : 'any',
     }) });
     proxySettingsDirty = false;
     toast('测活设置已保存', 'ok');
@@ -6909,6 +6946,36 @@ $('proxyHealthSave').onclick = async () => {
   } catch (e) { toast(e.message, 'err'); }
   finally { button.disabled = false; }
 };
+
+// 手动修复（POST /panel/api/proxies/repair）：先 dry_run 预览计划，确认后再 apply。
+// dry_run 默认 true；apply 显式传 false。手工停用节点永不处理。
+if ($('proxyRepairPreview')) {
+  const fmtRepair = (d) => {
+    const moves = d.moves || [], skipped = d.skipped || [];
+    const out = ['预览：将迁移 ' + moves.length + ' 个账号 · 跳过 ' + skipped.length + ' 个'];
+    for (const m of moves) out.push('  ' + String(m.uid).slice(0, 12) + '：' + (m.from || '—') + ' -> ' + (m.to || '—') + '（' + m.reason + '）');
+    for (const s of skipped) out.push('  跳过 ' + String(s.uid).slice(0, 12) + '：' + s.reason);
+    return out.join('\n');
+  };
+  $('proxyRepairPreview').onclick = async () => {
+    const out = $('proxyRepairResult');
+    try {
+      const d = await api('proxies/repair', { method: 'POST', body: JSON.stringify({ dry_run: true, include_unhealthy: true, include_retired: true }) });
+      out.textContent = fmtRepair(d);
+    } catch (e) { out.textContent = '预览失败：' + e.message; toast(e.message, 'err'); }
+  };
+  $('proxyRepairApply').onclick = async () => {
+    const out = $('proxyRepairResult');
+    if (!confirm('立即修复：把绑在退役/持续不健康节点上的账号迁到健康节点？\n\n手工停用的节点不会被处理。')) return;
+    try {
+      const d = await api('proxies/repair', { method: 'POST', body: JSON.stringify({ dry_run: false, include_unhealthy: true, include_retired: true }) });
+      out.textContent = '已执行：' + fmtRepair(d).replace(/^预览：/, '迁移 ');
+      toast('已修复 ' + (d.moves || []).length + ' 个账号', 'ok');
+      await loadProxies();
+      await loadOverview(true);
+    } catch (e) { out.textContent = '修复失败：' + e.message; toast(e.message, 'err'); }
+  };
+}
 
 // 批量分配出口：把账号摊到**启用**的节点上，写成固定绑定（见 proxypool/distribute.go）。
 // 账号清单由**后端**从账号池取，前端只传范围与是否覆盖——面板一次只渲染一页，

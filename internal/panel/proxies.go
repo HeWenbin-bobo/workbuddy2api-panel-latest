@@ -28,6 +28,8 @@ func (p *Panel) proxyRoutes() {
 	p.mux.HandleFunc("PUT /panel/api/proxies/realm/{realm}", p.realmProxy)
 	// 批量分配：把（一批）账号摊到可用节点上，写成固定绑定。
 	p.mux.HandleFunc("POST /panel/api/proxies/distribute", p.proxyDistribute)
+	// 手动修复：把绑在退役/持续不健康节点上的账号立即迁走（默认 dry_run 只预览）。
+	p.mux.HandleFunc("POST /panel/api/proxies/repair", p.proxyRepair)
 	// 订阅：列表 / 增删改 / 立即刷新。URL 是秘密，列表只回脱敏形态。
 	p.mux.HandleFunc("GET /panel/api/subscriptions", p.subscriptions)
 	p.mux.HandleFunc("POST /panel/api/subscriptions", p.subscriptionAdd)
@@ -228,6 +230,97 @@ func (p *Panel) proxyDistribute(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": res})
+}
+
+// proxyRepair 手动修复（POST /panel/api/proxies/repair）。
+//
+// body：{"uids":[...]（省略 = 全部）,"realm":"cn"|"global"|"","include_unhealthy":bool,
+// "include_retired":bool,"dry_run":bool}。**dry_run 默认 true**（防误操作，UI 明确传
+// false 才落盘）；include_unhealthy / include_retired 默认 true。
+//
+// 只动 fixed 绑定；手工停用节点永远跳过；账号清单以服务端账号池为准（与 distribute
+// 同口径），uids 里不存在的账号在 skipped 里返回 not_found 而不是 404 整个请求。
+func (p *Panel) proxyRepair(w http.ResponseWriter, r *http.Request) {
+	if !p.proxyReady(w) {
+		return
+	}
+	var body struct {
+		UIDs             []string `json:"uids"`
+		Realm            string   `json:"realm"`
+		IncludeUnhealthy *bool    `json:"include_unhealthy"`
+		IncludeRetired   *bool    `json:"include_retired"`
+		DryRun           *bool    `json:"dry_run"`
+	}
+	if !proxyBody(w, r, &body) {
+		return
+	}
+	if body.Realm != "" && body.Realm != "cn" && body.Realm != "global" {
+		writeErr(w, http.StatusBadRequest, "realm must be empty, cn or global")
+		return
+	}
+	p.proxyAccountMu.Lock()
+	defer p.proxyAccountMu.Unlock()
+	only := map[string]bool{}
+	for _, uid := range body.UIDs {
+		only[uid] = true
+	}
+	var targets []proxypool.Target
+	known := map[string]bool{}
+	if p.cfg.Pool != nil {
+		for _, s := range p.cfg.Pool.List() {
+			known[s.UID] = true
+			if len(only) > 0 && !only[s.UID] {
+				continue
+			}
+			if body.Realm != "" && s.Realm != body.Realm {
+				continue
+			}
+			targets = append(targets, proxypool.Target{UID: s.UID, Realm: s.Realm})
+		}
+	}
+	opts := proxypool.RepairOptions{
+		Realm:            body.Realm,
+		IncludeUnhealthy: body.IncludeUnhealthy == nil || *body.IncludeUnhealthy,
+		IncludeRetired:   body.IncludeRetired == nil || *body.IncludeRetired,
+		DryRun:           body.DryRun == nil || *body.DryRun,
+	}
+	// uids 里不存在于账号池的账号：不 404 整个请求，按 skipped not_found 返回。
+	var missing []string
+	if len(only) > 0 {
+		for uid := range only {
+			if !known[uid] {
+				missing = append(missing, uid)
+			}
+		}
+	}
+	// 过滤条件（uids / realm）把目标全部排除时，**不能**传空 targets 给 Manager.Repair
+	// （空 targets 在 Manager 侧语义是「全部 fixed 绑定」）——直接返回空结果。
+	if len(targets) == 0 {
+		skipped := []proxypool.RepairSkipped{}
+		for _, uid := range missing {
+			skipped = append(skipped, proxypool.RepairSkipped{UID: uid, Reason: "not_found"})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok": true, "dry_run": opts.DryRun, "moves": []proxypool.RepairMove{},
+			"skipped": skipped, "summary": proxypool.SwitchSummary{},
+		})
+		return
+	}
+	res, err := p.cfg.ProxyPool.Repair(targets, opts)
+	if err != nil {
+		proxyError(w, err)
+		return
+	}
+	for _, uid := range missing {
+		res.Skipped = append(res.Skipped, proxypool.RepairSkipped{UID: uid, Reason: "not_found"})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"dry_run": res.DryRun,
+		"moves":   res.Moves,
+		"skipped": res.Skipped,
+		"summary": res.Summary,
+	})
 }
 
 // ── 订阅 ────────────────────────────────────────────────────────────────

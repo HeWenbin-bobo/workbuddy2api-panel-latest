@@ -411,20 +411,43 @@ func (m *Manager) Probe(ctx context.Context, id string) error {
 	checkCtx, cancel := context.WithTimeout(ctx, time.Duration(settings.TimeoutSeconds)*time.Second)
 	defer cancel()
 	start := time.Now()
-	req, _ := http.NewRequestWithContext(checkCtx, http.MethodGet, settings.URL, nil)
+	// 多探针：ProbeURLs 为空时等价于旧的单 URL 检查；非空时按 probe_mode 判定
+	// （any = 任一 2xx/3xx 即健康；all = 全部成功才健康）。
+	urls := settings.probeURLs()
+	allMode := settings.probeAll()
 	client := &http.Client{Transport: tr}
-	resp, checkErr := client.Do(req)
 	message := ""
-	if checkErr != nil {
-		message = "proxy connection failed"
-		if errors.Is(checkCtx.Err(), context.DeadlineExceeded) {
-			message = "health check timed out"
+	failed, successes := 0, 0
+	for _, u := range urls {
+		req, _ := http.NewRequestWithContext(checkCtx, http.MethodGet, u, nil)
+		resp, checkErr := client.Do(req)
+		if checkErr != nil {
+			msg := "proxy connection failed"
+			if errors.Is(checkCtx.Err(), context.DeadlineExceeded) {
+				msg = "health check timed out"
+			}
+			failed++
+			message = msg
+			continue
 		}
-	} else {
 		_ = resp.Body.Close()
 		if resp.StatusCode < 200 || resp.StatusCode >= 400 {
+			failed++
 			message = "health endpoint returned HTTP " + strconv.Itoa(resp.StatusCode)
+			continue
 		}
+		successes++
+		if !allMode {
+			break // any 模式：任一成功即健康
+		}
+	}
+	if allMode {
+		// 全部成功才健康：任一失败保留失败原因；全成功则清空。
+		if failed == 0 {
+			message = ""
+		}
+	} else if successes > 0 {
+		message = "" // any 模式：任一成功即健康
 	}
 	// 出口画像顺手刷新（过期才查，见 intel.go）。放在测速之后，且失败不影响健康判定：
 	// 一个查不到归属的代理照样能跑流量。用父 ctx 而不是 checkCtx——探测已经快把

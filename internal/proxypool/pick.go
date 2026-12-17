@@ -22,6 +22,7 @@ package proxypool
 import (
 	"sort"
 	"strings"
+	"time"
 )
 
 // pickInput 一次挑选的全部输入。
@@ -31,26 +32,80 @@ type pickInput struct {
 	health   map[string]health   // 节点 → 健康（只用于出口画像；空 map 安全）
 	exit     map[string]ExitInfo // 节点 → 出口画像（空 map 安全）
 	settings Settings
+	// fromExitIP 换线时的旧节点出口 IP（仅 PreferDistinctExitIP 开启时参与排除）。
+	fromExitIP string
+	// exitLoad 出口 IP → 已绑账号数（仅 MaxAccountsPerExitIP > 0 时参与排除）。
+	exitLoad map[string]int
+	// now 判断出口画像是否新鲜；零值按 time.Now() 处理。
+	now time.Time
 }
 
-// eligible 报告该节点是否**可被选中**（容量与画像两道硬性排除）。
-func (in pickInput) eligible(id string) bool {
-	if max := in.settings.MaxAccountsPerNode; max > 0 && in.load[id] >= max {
-		return false // 已达单节点账号上限
+// exitIPOf 该节点当前有效的出口 IP（画像为空或过期视为未知，返回空串）。
+func exitIPOf(id string, exit map[string]ExitInfo, now time.Time) string {
+	e := exit[id]
+	if e.IP == "" {
+		return ""
 	}
-	if len(in.settings.PreferredCountries) == 0 {
-		return true
+	if now.IsZero() {
+		now = time.Now()
 	}
-	cc := strings.ToUpper(strings.TrimSpace(in.exit[id].CountryCode))
-	if cc == "" {
-		return false // 出口画像未知：跳过（用户明确要求）
+	if !e.fresh(now) {
+		return ""
 	}
-	for _, want := range in.settings.PreferredCountries {
-		if strings.EqualFold(strings.TrimSpace(want), cc) {
-			return true
+	return e.IP
+}
+
+// exitLoadOf 统计每个有效出口 IP 已承担的固定绑定数（按节点负载累加）。
+func exitLoadOf(nodes []node, load map[string]int, exit map[string]ExitInfo, now time.Time) map[string]int {
+	out := map[string]int{}
+	for _, n := range nodes {
+		if ip := exitIPOf(n.ID, exit, now); ip != "" {
+			out[ip] += load[n.ID]
 		}
 	}
-	return false // 画像已知但不在偏好里
+	return out
+}
+
+// excludeReason 报告该节点**不能**被选中的原因；空串 = 可选中。
+//
+// 排除顺序与排序键一致：容量 → 国家偏好 → 同出口 IP。原因是稳定英文枚举
+// （capacity_full / country_filter / exit_ip_same / exit_ip_full），
+// 供换线汇总与手动修复结果展示。
+func (in pickInput) excludeReason(id string) string {
+	if max := in.settings.MaxAccountsPerNode; max > 0 && in.load[id] >= max {
+		return "capacity_full" // 已达单节点账号上限
+	}
+	if len(in.settings.PreferredCountries) > 0 {
+		cc := strings.ToUpper(strings.TrimSpace(in.exit[id].CountryCode))
+		if cc == "" {
+			return "country_filter" // 出口画像未知：跳过（用户明确要求）
+		}
+		matched := false
+		for _, want := range in.settings.PreferredCountries {
+			if strings.EqualFold(strings.TrimSpace(want), cc) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return "country_filter" // 画像已知但不在偏好里
+		}
+	}
+	// 同出口 IP 防护只在画像新鲜时生效：画像未知/过期不排除（保持旧行为）。
+	if ip := exitIPOf(id, in.exit, in.now); ip != "" {
+		if in.settings.PreferDistinctExitIP && in.fromExitIP != "" && ip == in.fromExitIP {
+			return "exit_ip_same"
+		}
+		if in.settings.MaxAccountsPerExitIP > 0 && in.exitLoad[ip] >= in.settings.MaxAccountsPerExitIP {
+			return "exit_ip_full"
+		}
+	}
+	return ""
+}
+
+// eligible 报告该节点是否**可被选中**（容量、画像与同出口 IP 硬性排除）。
+func (in pickInput) eligible(id string) bool {
+	return in.excludeReason(id) == ""
 }
 
 // pickBest 返回最优先的节点 ID。没有候选（全被排除）时 ok=false。
@@ -78,6 +133,35 @@ func (in pickInput) pickBest() (string, bool) {
 	return eligible[0].ID, true
 }
 
+// noCandidateCode 给「一个候选都没有」归类成稳定英文枚举（写入汇总/日志/接口）：
+// no_healthy（池里没有健康候选）/ capacity_full / country_filter / exit_ip_full / no_candidate。
+func (in pickInput) noCandidateCode() string {
+	if len(in.nodes) == 0 {
+		return "no_healthy"
+	}
+	counts := map[string]int{}
+	for _, n := range in.nodes {
+		r := in.excludeReason(n.ID)
+		if r == "" {
+			return "no_candidate"
+		}
+		counts[r]++
+	}
+	if counts["capacity_full"] == len(in.nodes) {
+		return "capacity_full"
+	}
+	if counts["country_filter"] == len(in.nodes) {
+		return "country_filter"
+	}
+	if counts["exit_ip_full"] > 0 {
+		return "exit_ip_full"
+	}
+	if counts["exit_ip_same"] > 0 {
+		return "exit_ip_same"
+	}
+	return "no_candidate"
+}
+
 // noCandidateReason 给「一个候选都没有」生成可操作的错误文案。
 //
 // 三种原因必须分开说（否则运维不知道是该加节点、调上限、还是关偏好）：
@@ -88,11 +172,12 @@ func (in pickInput) noCandidateReason() string {
 	}
 	byCap, byCountry := 0, 0
 	for _, n := range in.nodes {
-		if max := in.settings.MaxAccountsPerNode; max > 0 && in.load[n.ID] >= max {
+		switch in.excludeReason(n.ID) {
+		case "capacity_full":
 			byCap++
-			continue
+		case "country_filter":
+			byCountry++
 		}
-		byCountry++
 	}
 	if byCap == len(in.nodes) {
 		return "所有节点已达上限（max_accounts_per_node=" +
@@ -102,6 +187,13 @@ func (in pickInput) noCandidateReason() string {
 		return "所有节点都不符合国家偏好（preferred_countries=" +
 			strings.Join(in.settings.PreferredCountries, ",") +
 			"）：请放宽偏好，或先打开 proxy_exit_lookup 让出口画像可用"
+	}
+	if in.noCandidateCode() == "exit_ip_full" {
+		return "所有候选的出口 IP 都已达到 max_accounts_per_exit_ip=" +
+			itoa(in.settings.MaxAccountsPerExitIP) + " 上限：请加节点或调高上限"
+	}
+	if in.noCandidateCode() == "exit_ip_same" {
+		return "没有与旧节点出口 IP 不同的健康候选（prefer_distinct_exit_ip 开启中）：请加节点或关闭该开关"
 	}
 	return "没有可用的节点（全部停用/退役/探测不健康）"
 }

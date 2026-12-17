@@ -398,6 +398,12 @@ func main() {
 				"出口画像全部未知，分配/换线/加号会一个候选都没有。请打开该开关或清空偏好。",
 				s.PreferredCountries)
 		}
+		// 同出口 IP 防护同样需要出口画像：开关关着时配了不会生效，启动时提示。
+		if s := proxies.Snapshot().Health; s.MaxAccountsPerExitIP > 0 || s.PreferDistinctExitIP {
+			log.Printf("WARN: 代理池配了 max_accounts_per_exit_ip=%d / prefer_distinct_exit_ip=%v 但 features.proxy_exit_lookup 关闭——"+
+				"出口画像全部未知，同出口 IP 防护不会生效。请打开该开关或清空这两项。",
+				s.MaxAccountsPerExitIP, s.PreferDistinctExitIP)
+		}
 	}
 	// 订阅策略（刷新周期 / SSRF 模式 / 每日换线上限）：真源是 config.json，
 	// 面板保存时经 saveConfig 热更新（见 ConfigureSubscriptions 调用点）。
@@ -910,9 +916,13 @@ func main() {
 	}()
 	// 自动修复：订阅更新会把旧节点换掉，绑在已删节点上的号会自动迁到现有节点。
 	// 节流在 AutoRepair 内部（最小间隔 10 分钟），这里只需按测活节奏轮询。
+	// 告警监视器 mon 在下方创建（认证审计也要用它），这里先用闭包变量引用，
+	// 通过 switchAlert 在 mon 就绪后推送阻塞告警。
+	var switchAlert func(string)
 	go func() {
 		t := time.NewTicker(time.Minute)
 		defer t.Stop()
+		var lastSwitchAlert time.Time
 		for {
 			select {
 			case <-proxyCtx.Done():
@@ -927,8 +937,24 @@ func main() {
 				// 顺序在 AutoRepair 之后：前者管历史孤儿（不限次），后者管退役/不健康（限次）。
 				if n, skipped, err := proxies.RepairSwitches(); err != nil {
 					log.Printf("[proxypool] 换线修复失败：%v", err)
-				} else if n > 0 || skipped > 0 {
-					log.Printf("[proxypool] 换线：%d 个账号已迁到可用节点，%d 个因额度/无候选停留", n, skipped)
+				} else {
+					if n > 0 || skipped > 0 {
+						log.Printf("[proxypool] 换线：%d 个账号已迁到可用节点，%d 个因额度/容量/无候选停留", n, skipped)
+					}
+					// 被阻塞的换线（额度用完/容量满/无候选/大面积熔断）推到告警 webhook，
+					// 同一状态 5 分钟内不重复发（与 alerting.interval_seconds 取大者）。
+					if msg := proxies.SwitchBlockedAlert(); msg != "" {
+						gap := 5 * time.Minute
+						if d := time.Duration(cfg.Alerting.IntervalSeconds) * time.Second; d > gap {
+							gap = d
+						}
+						if time.Since(lastSwitchAlert) >= gap {
+							lastSwitchAlert = time.Now()
+							if switchAlert != nil {
+								switchAlert(msg)
+							}
+						}
+					}
 				}
 			}
 		}
@@ -976,6 +1002,7 @@ func main() {
 		ClearTicks:       cfg.Alerting.ClearTicks,
 		SendResolve:      cfg.Alerting.SendResolve,
 	}, alertSource{pool: p, h: gw})
+	switchAlert = mon.Notify
 	// 认证债务审计：5 分钟一次，状态变化才打日志/推送。重登、封禁、RT 失效倒计时
 	// 都从这里出，不再要求运维盯面板。
 	go authAudit(ctx, p, mon)
@@ -1240,11 +1267,15 @@ func subscriptionConfigOf(cfg *Config) proxypool.SubscriptionConfig {
 		return proxypool.DefaultSubscriptionConfig()
 	}
 	return proxypool.SubscriptionConfig{
-		RefreshInterval:      time.Duration(cfg.Subscriptions.RefreshHours) * time.Hour,
-		SSRFMode:             cfg.Subscriptions.SSRFMode,
-		AllowHosts:           cfg.Subscriptions.SSRFAllowHosts,
-		MaxSwitchPerDay:      cfg.Subscriptions.MaxSwitchPerDay,
-		SwitchUnhealthyGrace: time.Duration(cfg.Subscriptions.SwitchUnhealthyGraceMinutes) * time.Minute,
+		RefreshInterval:          time.Duration(cfg.Subscriptions.RefreshHours) * time.Hour,
+		SSRFMode:                 cfg.Subscriptions.SSRFMode,
+		AllowHosts:               cfg.Subscriptions.SSRFAllowHosts,
+		MaxSwitchPerDay:          cfg.Subscriptions.MaxSwitchPerDay,
+		SwitchUnhealthyGrace:     time.Duration(cfg.Subscriptions.SwitchUnhealthyGraceMinutes) * time.Minute,
+		RepairRetired:            cfg.Subscriptions.RepairRetired,
+		SwitchMaxAccountsPerTick: cfg.Subscriptions.SwitchMaxAccountsPerTick,
+		SwitchMinHealthyNodes:    cfg.Subscriptions.SwitchMinHealthyNodes,
+		FailoverAllowOverflow:    cfg.Subscriptions.FailoverAllowOverflow,
 	}
 }
 

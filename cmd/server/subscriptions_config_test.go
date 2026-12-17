@@ -9,15 +9,9 @@ import (
 )
 
 func TestNormalizeSubscriptionsDefaults(t *testing.T) {
-	c := Default()
-	// 模拟老配置：整个段缺失（JSON 缺键 → 零值）。
-	c.Subscriptions = struct {
-		RefreshHours                int      `json:"refresh_hours"`
-		SSRFMode                    string   `json:"ssrf_mode"`
-		SSRFAllowHosts              []string `json:"ssrf_allow_hosts"`
-		MaxSwitchPerDay             int      `json:"max_switch_per_day"`
-		SwitchUnhealthyGraceMinutes int      `json:"switch_unhealthy_grace_minutes"`
-	}{}
+	// 模拟老配置：整个段缺失（JSON 缺键 → 零值）。用零值 Config（不是 Default()）：
+	// 字段由类型系统保证同步，新增字段无需再手写匿名 struct。
+	var c Config
 	if err := c.normalizeSubscriptions(); err != nil {
 		t.Fatal(err)
 	}
@@ -31,6 +25,13 @@ func TestNormalizeSubscriptionsDefaults(t *testing.T) {
 		// 零值 0 = 关闭换线。注意：Default() 里写的是 1，只有「配置里显式省略」
 		// 才会走到 0——这是有意的：0 是合法值（关闭），不能钳成 1。
 		t.Logf("max_switch_per_day 零值保持 0（关闭）: %d", c.Subscriptions.MaxSwitchPerDay)
+	}
+	// repair_retired 缺键 = 默认开启（*bool 归一，同 auth_hold_enabled）。
+	if c.Subscriptions.RepairRetired == nil || !*c.Subscriptions.RepairRetired {
+		t.Errorf("repair_retired 缺键应归一成 true（默认开启退役修复），得到 %v", c.Subscriptions.RepairRetired)
+	}
+	if c.Subscriptions.SwitchMaxAccountsPerTick != 0 || c.Subscriptions.SwitchMinHealthyNodes != 0 || c.Subscriptions.FailoverAllowOverflow {
+		t.Errorf("熔断/溢出默认值应为 0/0/false: %+v", c.Subscriptions)
 	}
 }
 
@@ -81,13 +82,51 @@ func TestSubscriptionConfigOf(t *testing.T) {
 	c.Subscriptions.SSRFMode = "lenient"
 	c.Subscriptions.SSRFAllowHosts = []string{"a.example.com"}
 	c.Subscriptions.MaxSwitchPerDay = 2
+	c.Subscriptions.SwitchMaxAccountsPerTick = 5
+	c.Subscriptions.SwitchMinHealthyNodes = 3
+	c.Subscriptions.FailoverAllowOverflow = true
+	off := false
+	c.Subscriptions.RepairRetired = &off
 	got := subscriptionConfigOf(c)
 	if got.RefreshInterval.Hours() != 12 || got.SSRFMode != "lenient" ||
-		len(got.AllowHosts) != 1 || got.MaxSwitchPerDay != 2 {
+		len(got.AllowHosts) != 1 || got.MaxSwitchPerDay != 2 ||
+		got.SwitchMaxAccountsPerTick != 5 || got.SwitchMinHealthyNodes != 3 ||
+		!got.FailoverAllowOverflow || got.RepairRetired == nil || *got.RepairRetired {
 		t.Fatalf("subscriptionConfigOf 映射不对: %+v", got)
 	}
 	if def := subscriptionConfigOf(nil); def.SSRFMode != "strict" {
 		t.Fatalf("nil 配置应回落默认（strict），得到 %+v", def)
+	}
+	// 默认：repair_retired 缺键 = true（*bool 归一），由 Default() 填充。
+	def := Default()
+	if def.Subscriptions.RepairRetired == nil || !*def.Subscriptions.RepairRetired {
+		t.Fatalf("Default() 的 repair_retired 应为 true，得到 %v", def.Subscriptions.RepairRetired)
+	}
+}
+
+// TestNormalizeSubscriptionsFuseClamp 熔断/溢出配置的钳制：负数归零、超上限钳到 1000。
+func TestNormalizeSubscriptionsFuseClamp(t *testing.T) {
+	c := Default()
+	c.Subscriptions.SwitchMaxAccountsPerTick = -1
+	c.Subscriptions.SwitchMinHealthyNodes = 99999
+	if err := c.normalizeSubscriptions(); err != nil {
+		t.Fatal(err)
+	}
+	if c.Subscriptions.SwitchMaxAccountsPerTick != 0 {
+		t.Errorf("负的单轮上限应归零，得到 %d", c.Subscriptions.SwitchMaxAccountsPerTick)
+	}
+	if c.Subscriptions.SwitchMinHealthyNodes != 1000 {
+		t.Errorf("健康候选下限超上限应钳到 1000，得到 %d", c.Subscriptions.SwitchMinHealthyNodes)
+	}
+	// 显式 false 的 repair_retired 必须保留（不能被缺键归一改成 true）。
+	off := false
+	c2 := Default()
+	c2.Subscriptions.RepairRetired = &off
+	if err := c2.normalizeSubscriptions(); err != nil {
+		t.Fatal(err)
+	}
+	if c2.Subscriptions.RepairRetired == nil || *c2.Subscriptions.RepairRetired {
+		t.Errorf("显式 repair_retired=false 应保留，得到 %v", c2.Subscriptions.RepairRetired)
 	}
 }
 

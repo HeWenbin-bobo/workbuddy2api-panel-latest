@@ -128,6 +128,14 @@ func TestConfigExampleIsValid(t *testing.T) {
 	if c.Subscriptions.SSRFAllowHosts == nil {
 		t.Error("subscriptions.ssrf_allow_hosts 示例应存在（空数组即可）")
 	}
+	// 12-17 代理池自愈新增的配置键：示例必须可见并写出默认值（repair_retired=true，
+	// 熔断/溢出关闭）。否则用户既不知道有开关也不知道默认值。
+	if c.Subscriptions.RepairRetired == nil || !*c.Subscriptions.RepairRetired {
+		t.Error("subscriptions.repair_retired 示例应为 true（退役修复默认开启、不受每日额度阻塞）")
+	}
+	if c.Subscriptions.SwitchMaxAccountsPerTick != 0 || c.Subscriptions.SwitchMinHealthyNodes != 0 || c.Subscriptions.FailoverAllowOverflow {
+		t.Errorf("subscriptions 熔断/溢出示例应为 0/0/false: %+v", c.Subscriptions)
+	}
 	// 2026-12-13 合上游新增的对外旋钮：都必须在示例里可见，否则用户只能从 README
 	// 反推。默认值刻意全部「零变化」——新增功能不配就等于没开。
 	if !strings.Contains(string(raw), `"pseudo_stream"`) {

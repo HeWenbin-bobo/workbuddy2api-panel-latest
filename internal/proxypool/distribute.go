@@ -127,7 +127,10 @@ func (m *Manager) Distribute(targets []Target, realm string, overwrite bool) (Di
 			res.Skipped++
 			continue
 		}
-		in := pickInput{nodes: candidateNodes, load: load, exit: m.exit, settings: m.data.Settings}
+		in := pickInput{nodes: candidateNodes, load: load, exit: m.exit, settings: m.data.Settings, now: time.Now()}
+		if m.data.Settings.MaxAccountsPerExitIP > 0 {
+			in.exitLoad = exitLoadOf(m.data.Nodes, load, m.exit, in.now)
+		}
 		best, ok := in.pickBest()
 		if !ok {
 			// 全被排除（容量满 / 国家偏好无命中）：**不静默超额、不改已有绑定**。

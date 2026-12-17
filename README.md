@@ -393,10 +393,11 @@ HTTP/HTTPS 使用标准代理传输；`socks5` 在本机解析目标域名，`so
 | PATCH / DELETE | `/panel/api/proxies/{id}` | 编辑（`name`、`url`、`password`、`enabled`）与删除 |
 | POST | `/panel/api/proxies/{id}/check` | 排队检测单个节点 |
 | POST | `/panel/api/proxies/check` | 排队检测所有节点 |
-| PUT | `/panel/api/proxies/health` | 保存 `url`、`interval_seconds`、`timeout_seconds`、`failure_threshold`、`success_threshold`、`lease_minutes`（0 = 关闭租约） |
+| PUT | `/panel/api/proxies/health` | 保存 `url`、`interval_seconds`、`timeout_seconds`、`failure_threshold`、`success_threshold`、`lease_minutes`（0 = 关闭租约）、`max_accounts_per_node`、`preferred_countries`、`max_accounts_per_exit_ip`、`prefer_distinct_exit_ip`、`probe_urls`、`probe_mode` |
 | PUT | `/panel/api/accounts/{uid}/proxy` | 保存 `{"mode":"random"}`、`{"mode":"direct"}` 或 `{"mode":"fixed","proxy_id":"..."}` |
 | PUT | `/panel/api/proxies/realm/{realm}` | 同上格式，保存 `cn` / `global` 的分区默认出口 |
 | POST | `/panel/api/proxies/distribute` | 批量分配：`{"realm":"cn"\|"global"\|""","overwrite":false,"uids":[...]}`；返回 `assigned` / `skipped` / `nodes` / `per_node` / `warnings` |
+| POST | `/panel/api/proxies/repair` | 手动修复：`{"uids":[...],"realm":"cn"\|"global"\|"","include_unhealthy":true,"include_retired":true,"dry_run":true}`（`dry_run` 默认 `true`，显式 `false` 才落盘）；返回 `moves` / `skipped` / `summary` |
 
 ### 订阅内容直接导入
 
@@ -415,7 +416,14 @@ HTTP/HTTPS 使用标准代理传输；`socks5` 在本机解析目标域名，`so
 - **节点 ID 稳定**：同一条 URL 在多次拉取之间保持同一个节点 ID，绑在它上面的账号不受影响。
 - **消失的节点先退役**：订阅里没有了、但还有账号绑着的节点会标成「订阅已下线」（不再选中），等账号迁走后才真正删除。
 - **自动换线**：绑定的节点退役、或**持续**（超过 `subscriptions.switch_unhealthy_grace_minutes`，默认 10 分钟）探测不健康时，把账号迁到另一条节点——**同订阅优先**，同订阅没有健康节点才跨订阅；按「最少账号优先」挑。手工停用的节点不触发（那是运维的决定）。
-- **每账号每日最多换一次**（`subscriptions.max_switch_per_day`，UTC+8 自然日；0 = 关闭自动换线）。额度用完后该号保持 503 到次日零点——防止「探测抖动 → 换 IP → 又抖 → 又换」的连环漂移。订阅更新导致的迁移**也计入**这一次额度。
+- **退役修复与每日额度解耦**（`subscriptions.repair_retired`，默认 `true`）：节点已从订阅里消失时绑定必然失效，即使 `max_switch_per_day=0` 也会迁走（显式设为 `false` 才退回旧行为）。
+- **每账号每日最多换一次**（`subscriptions.max_switch_per_day`，UTC+8 自然日；0 = 关闭自动换线）。额度用完后该号保持 503 到次日零点——防止「探测抖动 → 换 IP → 又抖 → 又换」的连环漂移。不健康换线计入额度；退役修复默认不计入阻塞。
+- **大面积故障熔断**：`subscriptions.switch_max_accounts_per_tick`（单轮不健康换线上限，0 = 不限制）与 `subscriptions.switch_min_healthy_nodes`（健康候选下限，0 = 不启用）——超过任一阈值时本轮不执行不健康换线（退役修复不受限），避免宿主代理重启导致全池同时换 IP。
+- **手动修复**：面板「订阅与自动换线」块提供「预览修复 / 立即修复」（`POST /panel/api/proxies/repair`，默认 `dry_run:true` 只预览、显式 `false` 才落盘），把绑在退役/已删/持续不健康节点上的号立即迁到健康节点；手工停用节点永远跳过，同订阅优先，遵守容量/国家偏好/同出口 IP 规则。
+- **可观测性**：`GET /panel/api/proxies` 的 Snapshot 新增 `auto_switch_enabled`、`switch_summary`（待修复/阻塞分类计数）、`capacity_headroom`（启用且健康节点剩余容量；`-1` = 不限）；`max_switch_per_day` 为 0 时也原样返回（前端据此显示「自动换线：关闭」）。`GET /healthz/proxy` 新增 `bound_unhealthy_accounts`、`switch_blocked_accounts`、`capacity_headroom`。换线被阻塞时经 `alerting` webhook 推送聚合告警（5 分钟节流）。
+- **同出口 IP 防护**（可选，需 `features.proxy_exit_lookup` 打开且有新鲜画像）：`max_accounts_per_exit_ip`（单出口 IP 最多账号数，0 = 不启用）与 `prefer_distinct_exit_ip`（换线时排除与旧节点相同出口 IP 的候选）。画像未知/过期时不排除，保持旧行为。
+- **多探针健康检查**：`health.probe_urls`（空 = 用 `health.url`）与 `health.probe_mode`（`any` 默认，任一成功即健康 / `all` 全部成功才健康），适合 CN/global 双域部署。
+- **按需探测**：fixed 绑定节点不可用时请求路径只做非阻塞标记并唤醒探测循环（10 秒去抖），缩短发现/恢复延迟；错误语义仍是 `no healthy proxy available`，不在请求路径做网络 I/O。
 - 注意：机场轮换凭据会把所有节点 URL 换掉，于是每个账号各换一次、当天剩余时间一半账号 503。这是限次规则按设计生效的结果。
 
 **SSRF 防护**（`subscriptions.ssrf_mode`，默认 `strict`）：订阅 URL 是用户填的地址，网关去 GET 它就是 SSRF 面（内网探测、云元数据端点）。两种模式：

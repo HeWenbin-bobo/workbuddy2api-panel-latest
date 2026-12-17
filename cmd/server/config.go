@@ -586,6 +586,16 @@ type Config struct {
 		// SwitchUnhealthyGraceMinutes 节点被判 unhealthy 后要**持续**这么久才允许
 		// 迁走账号（防抖：一次探测抖动不该烧掉当天唯一一次换线额度）。默认 10。
 		SwitchUnhealthyGraceMinutes int `json:"switch_unhealthy_grace_minutes"`
+		// RepairRetired 退役节点（订阅里消失）的绑定强制修复，不受 max_switch_per_day
+		// 阻塞（默认 true；用 *bool + 缺键归一：nil = 开启，显式 false 才回退旧行为）。
+		RepairRetired *bool `json:"repair_retired"`		// SwitchMaxAccountsPerTick 单轮「不健康换线」最多迁几个账号（0 = 不限制）。
+		// 超过时本轮不执行不健康换线（大面积故障熔断）；退役修复不受此限。
+		SwitchMaxAccountsPerTick int `json:"switch_max_accounts_per_tick"`
+		// SwitchMinHealthyNodes 健康候选节点数低于该值时暂停不健康换线（0 = 不启用）。
+		SwitchMinHealthyNodes int `json:"switch_min_healthy_nodes"`
+		// FailoverAllowOverflow 容量满时是否允许退役/不健康修复临时超
+		// max_accounts_per_node 1 个号（默认 false；批量分配永不超限）。
+		FailoverAllowOverflow bool `json:"failover_allow_overflow"`
 	} `json:"subscriptions"`
 
 	Pool struct {
@@ -1124,6 +1134,11 @@ func Default() *Config {
 	c.Subscriptions.SSRFAllowHosts = []string{}
 	c.Subscriptions.MaxSwitchPerDay = 1
 	c.Subscriptions.SwitchUnhealthyGraceMinutes = 10
+	repairRetired := true
+	c.Subscriptions.RepairRetired = &repairRetired
+	c.Subscriptions.SwitchMaxAccountsPerTick = 0
+	c.Subscriptions.SwitchMinHealthyNodes = 0
+	c.Subscriptions.FailoverAllowOverflow = false
 	return c
 }
 
@@ -2230,6 +2245,23 @@ func (c *Config) normalizeSubscriptions() error {
 	}
 	if s.SwitchUnhealthyGraceMinutes > 1440 {
 		s.SwitchUnhealthyGraceMinutes = 1440
+	}
+	// 退役修复开关：缺键 = 开启（老配置零回归）；显式 false 才回退旧语义。
+	if s.RepairRetired == nil {
+		v := true
+		s.RepairRetired = &v
+	}
+	if s.SwitchMaxAccountsPerTick < 0 {
+		s.SwitchMaxAccountsPerTick = 0
+	}
+	if s.SwitchMaxAccountsPerTick > 1000 {
+		s.SwitchMaxAccountsPerTick = 1000
+	}
+	if s.SwitchMinHealthyNodes < 0 {
+		s.SwitchMinHealthyNodes = 0
+	}
+	if s.SwitchMinHealthyNodes > 1000 {
+		s.SwitchMinHealthyNodes = 1000
 	}
 	return nil
 }

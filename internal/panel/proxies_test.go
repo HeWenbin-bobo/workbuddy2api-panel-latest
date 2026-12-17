@@ -102,6 +102,100 @@ func TestProxyAPIRejectsOversizedBody(t *testing.T) {
 	}
 }
 
+// TestProxyRepairEndpoint 手动修复接口：鉴权、未知字段 400、dry_run 默认 true（不落盘）、
+// apply 落盘并返回 moves。
+func TestProxyRepairEndpoint(t *testing.T) {
+	manager, err := proxypool.New(filepath.Join(t.TempDir(), "proxy-pool.json"), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+	accounts := pool.New("")
+	accounts.Add(&auth.Auth{UID: "u1", AccessToken: "t1"})
+	accounts.Add(&auth.Auth{UID: "u2", AccessToken: "t2"})
+	p := New(Config{Pool: accounts, ProxyPool: manager, APIKey: "panel-key"})
+	call := func(method, path, body, key string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(method, "/panel/api/"+path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+key)
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, req)
+		return rec
+	}
+	// 鉴权：无 key 401。
+	if got := call("POST", "proxies/repair", `{}`, "wrong"); got.Code != http.StatusUnauthorized {
+		t.Fatalf("无 key 应 401，得到 %d", got.Code)
+	}
+	// 未知字段 400。
+	if got := call("POST", "proxies/repair", `{"bogus":1}`, "panel-key"); got.Code != http.StatusBadRequest {
+		t.Fatalf("未知字段应 400，得到 %d %s", got.Code, got.Body.String())
+	}
+	// 非法 realm 400。
+	if got := call("POST", "proxies/repair", `{"realm":"us"}`, "panel-key"); got.Code != http.StatusBadRequest {
+		t.Fatalf("非法 realm 应 400，得到 %d", got.Code)
+	}
+	// 造一个节点：导入后把 u1 固定绑定上去；dry_run 默认 true 不落盘。
+	imported := call("POST", "proxies", `{"lines":"http://127.0.0.1:1080\nhttp://127.0.0.1:1081"}`, "panel-key")
+	if imported.Code != 200 {
+		t.Fatalf("import: %d %s", imported.Code, imported.Body.String())
+	}
+	var imp struct {
+		Results []proxypool.ImportResult `json:"results"`
+	}
+	if err := json.Unmarshal(imported.Body.Bytes(), &imp); err != nil || len(imp.Results) != 2 {
+		t.Fatalf("import results: %v %+v", err, imp.Results)
+	}
+	if got := call("PUT", "accounts/u1/proxy", `{"mode":"fixed","proxy_id":"`+imp.Results[0].ID+`"}`, "panel-key"); got.Code != 200 {
+		t.Fatalf("bind: %d %s", got.Code, got.Body.String())
+	}
+	before := len(manager.Snapshot().Bindings)
+	// 默认 dry_run=true：对健康节点不产生迁移（没有 unhealthy/retired 绑定），也不落盘。
+	dry := call("POST", "proxies/repair", `{}`, "panel-key")
+	if dry.Code != 200 || !strings.Contains(dry.Body.String(), `"dry_run":true`) {
+		t.Fatalf("默认 dry_run 应为 true: %d %s", dry.Code, dry.Body.String())
+	}
+	if len(manager.Snapshot().Bindings) != before {
+		t.Fatal("dry_run 不应改绑定")
+	}
+	// apply（dry_run=false）也返回 200 且结构完整。
+	apply := call("POST", "proxies/repair", `{"dry_run":false,"include_unhealthy":true,"include_retired":true}`, "panel-key")
+	if apply.Code != 200 || !strings.Contains(apply.Body.String(), `"dry_run":false`) {
+		t.Fatalf("apply 应 200: %d %s", apply.Code, apply.Body.String())
+	}
+	// 未知 UID → skipped not_found，而不是 404 整个请求。
+	missing := call("POST", "proxies/repair", `{"uids":["ghost"],"dry_run":true}`, "panel-key")
+	if missing.Code != 200 || !strings.Contains(missing.Body.String(), "not_found") {
+		t.Fatalf("未知 UID 应记 not_found: %d %s", missing.Code, missing.Body.String())
+	}
+}
+
+// TestProxySnapshotFields GET /panel/api/proxies 必须包含 auto_switch_enabled /
+// switch_summary / capacity_headroom，且 max_switch_per_day=0 仍原样返回（omitempty 回归）。
+func TestProxySnapshotFields(t *testing.T) {
+	manager, err := proxypool.New(filepath.Join(t.TempDir(), "proxy-pool.json"), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer manager.Close()
+	if err := manager.ConfigureSubscriptions(proxypool.SubscriptionConfig{SSRFMode: proxypool.SSRFModeLenient, MaxSwitchPerDay: 0}); err != nil {
+		t.Fatal(err)
+	}
+	p := New(Config{Pool: pool.New(""), ProxyPool: manager, APIKey: "panel-key"})
+	req := httptest.NewRequest("GET", "/panel/api/proxies", nil)
+	req.Header.Set("Authorization", "Bearer panel-key")
+	rec := httptest.NewRecorder()
+	p.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("GET proxies: %d", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{`"auto_switch_enabled":false`, `"switch_summary"`, `"capacity_headroom"`, `"max_switch_per_day":0`} {
+		if !strings.Contains(body, want) {
+			t.Errorf("GET /panel/api/proxies 缺少 %s: %s", want, body)
+		}
+	}
+}
+
 // TestProxyDistributeEndpoint 批量分配接口：账号清单以服务端池为准，前端只传范围。
 func TestProxyDistributeEndpoint(t *testing.T) {
 	manager, err := proxypool.New(filepath.Join(t.TempDir(), "proxy-pool.json"), nil, nil)
