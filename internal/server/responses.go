@@ -819,11 +819,13 @@ func convertInputItems(items []any, meta *responsesMeta) []any {
 			continue
 		}
 		typ, _ := m["type"].(string)
-		if typ == "" && m["role"] == "tool" && asString(m["tool_call_id"]) != "" {
+		if typ == "" && (m["role"] == "tool" || m["role"] == "function") && asString(m["tool_call_id"]) != "" {
 			// Chat 形状的工具结果（客户端把 chat messages 直接塞进 input）按
 			// function_call_output 处理：落进默认分支只剩 role/content，tool_call_id 丢了，
 			// 出站的 cleanupOrphanToolCalls 会把这一对调用与结果一起删掉。走同一分支也就
 			// 同样拆出图片、同样不在并行结果之间落图。
+			// role=function 的旧式函数回执同理（hub #163：Responses 历史项兼容）——上游
+			// chat role 白名单不含 function，带 tool_call_id 的按 tool 结果走。
 			m = map[string]any{"type": "function_call_output", "call_id": m["tool_call_id"],
 				"name": m["name"], "output": m["content"]}
 			typ = "function_call_output"
@@ -932,6 +934,11 @@ func convertInputItems(items []any, meta *responsesMeta) []any {
 		if role == "" {
 			role = "user"
 		}
+		// role=function 但没有 tool_call_id（旧式 Responses 历史项）：上游 chat role 白名单
+		// 不含 function，按用户侧文本送上去（hub #163：Responses 历史项兼容）。
+		if role == "function" {
+			role = "user"
+		}
 		msg := map[string]any{"role": role, "content": convertContent(m["content"])}
 		if role == "assistant" {
 			// 思考与正文/工具声明同轮保真：pendingReasoning 是这轮正前的思考项；
@@ -1022,8 +1029,16 @@ func convertContent(c any) any {
 			}
 			typ, _ := m["type"].(string)
 			switch typ {
-			case "input_text", "output_text", "text", "":
+			case "input_text", "output_text", "text", "reasoning_text", "":
 				t := asString(m["text"])
+				texts = append(texts, t)
+				parts = append(parts, map[string]any{"type": "text", "text": t})
+			case "refusal":
+				// 标准 Responses 历史项里的拒答片段（hub #163）：refusal 字段优先，退回 text。
+				t := asString(m["refusal"])
+				if t == "" {
+					t = asString(m["text"])
+				}
 				texts = append(texts, t)
 				parts = append(parts, map[string]any{"type": "text", "text": t})
 			case "input_image":

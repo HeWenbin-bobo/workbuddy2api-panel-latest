@@ -177,3 +177,51 @@ func TestResponsesReplayCompactionNeverInjectsBlob(t *testing.T) {
 		}
 	})
 }
+
+// TestResponsesReplayStandardHistoryItems 标准 Responses 历史项兼容（hub #163 对照）：
+//   - role=function 带 tool_call_id 的旧式函数回执 → tool 结果（保留配对）；
+//   - role=function 无 tool_call_id → user 文本（上游 chat role 白名单不含 function）；
+//   - reasoning_text / refusal 内容块不再被静默丢弃。
+func TestResponsesReplayStandardHistoryItems(t *testing.T) {
+	t.Run("function role 带 tool_call_id 按 tool 结果", func(t *testing.T) {
+		out := convertInputItems([]any{
+			map[string]any{"role": "assistant", "content": "", "tool_calls": []any{
+				map[string]any{"id": "f1", "type": "function", "function": map[string]any{"name": "noop", "arguments": "{}"}},
+			}},
+			map[string]any{"role": "function", "tool_call_id": "f1", "name": "noop", "content": "done"},
+		}, nil)
+		if len(out) < 2 {
+			t.Fatalf("应产出 assistant + tool 两条: %v", out)
+		}
+		last := out[len(out)-1].(map[string]any)
+		if last["role"] != "tool" || last["tool_call_id"] != "f1" {
+			t.Fatalf("function 回执应按 tool 结果出站: %v", last)
+		}
+	})
+	t.Run("function role 无 tool_call_id 按 user", func(t *testing.T) {
+		out := convertInputItems([]any{
+			map[string]any{"role": "function", "content": "旧式函数输出"},
+		}, nil)
+		if len(out) != 1 || out[0].(map[string]any)["role"] != "user" {
+			t.Fatalf("无 tool_call_id 的 function 消息应按 user 出站: %v", out)
+		}
+	})
+	t.Run("reasoning_text 与 refusal 内容块不丢", func(t *testing.T) {
+		out := convertInputItems([]any{
+			map[string]any{"role": "assistant", "content": []any{
+				map[string]any{"type": "reasoning_text", "text": "思考段"},
+				map[string]any{"type": "output_text", "text": "正文"},
+				map[string]any{"type": "refusal", "refusal": "拒答段"},
+			}},
+		}, nil)
+		if len(out) != 1 {
+			t.Fatalf("应产出 1 条 assistant: %v", out)
+		}
+		content := asString(out[0].(map[string]any)["content"])
+		for _, want := range []string{"思考段", "正文", "拒答段"} {
+			if !strings.Contains(content, want) {
+				t.Fatalf("内容块 %q 被丢: %q", want, content)
+			}
+		}
+	})
+}
