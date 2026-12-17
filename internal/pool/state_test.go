@@ -45,3 +45,26 @@ func TestNoteModelCostZeroTokensStillDeducts(t *testing.T) {
 		t.Fatalf("负数 token 不该扣费：%d -> %d", before.Credits, after.Credits)
 	}
 }
+
+// TestNoteModelCostRejectsAbnormalCredit 单次 credit 超过上限（5000）视为脏值，整条不记：
+// 既不扣余额，也不污染成本账本与每日预算（hub #158 的异常值保护对照）。
+func TestNoteModelCostRejectsAbnormalCredit(t *testing.T) {
+	p := New("")
+	p.Add(&auth.Auth{UID: "u1"})
+	p.SetCredits("u1", 1000, 0)
+
+	p.NoteModelCost("u1", "glm-5.2", 999999, 1000) // 明显异常：整条忽略
+	st, _ := p.Status("u1")
+	if st.Credits != 1000 {
+		t.Fatalf("异常 credit 不该扣余额：credits=%d want 1000", st.Credits)
+	}
+	if len(st.ModelCosts) != 0 {
+		t.Fatalf("异常 credit 不该污染成本账本：%+v", st.ModelCosts)
+	}
+	// 正常值仍照常扣减（上限只拦明显异常）。
+	p.NoteModelCost("u1", "glm-5.2", 12, 1000)
+	st, _ = p.Status("u1")
+	if st.Credits != 988 {
+		t.Fatalf("正常 credit 应扣减：credits=%d want 988", st.Credits)
+	}
+}

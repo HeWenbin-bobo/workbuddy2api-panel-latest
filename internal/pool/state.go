@@ -305,6 +305,13 @@ func (p *Pool) NoteSuccess(uid string) {
 	}
 }
 
+// maxSingleCredit 单次请求可接受的 credit 上限（hub #158 的异常值保护对照）：
+// 上游响应里的 credit 偶尔会带回异常大值（例如把账户余额/资源点包误当本次扣费），
+// 直接扣减会把该号余额打穿、选号权重失真。正常单次对话/图片/视频/3D 的实扣都在
+// 几百以内（视频 4s ≈ 103、出图 ≈ 7.3、3D 按次），5000 是只拦「明显异常」的护栏，
+// 正常值不受影响。
+const maxSingleCredit = 5000.0
+
 // NoteModelCost 记录一次实测扣费观测，更新该 (账号, 模型) 的成本账本，并顺带
 // 扣减账号余额（credits/creditsExpiring/最早到期批次）。credit 为上游 usage.credit（本次真实
 // 扣费=消耗量），tokens 为本次请求的 token 总数（prompt+completion，用于折算单位
@@ -325,6 +332,12 @@ func (p *Pool) NoteSuccess(uid string) {
 // 两次签到之间的内插估计；credit=0（免费请求）不动余额。
 func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int) {
 	if uid == "" || model == "" || math.IsNaN(credit) || math.IsInf(credit, 0) || credit < 0 {
+		return
+	}
+	// 异常值保护（hub #158 对照）：单次 credit 超过上限视为脏值，整条不记——
+	// 既不扣余额也不污染单价账本/每日预算。
+	if credit > maxSingleCredit {
+		log.Printf("WARN: [pool] NoteModelCost 忽略异常 credit=%.2f（> %.0f）uid=%s model=%s", credit, maxSingleCredit, logfmt.UID8(uid), model)
 		return
 	}
 	// tokens=0 的形态（2026-12-03 业务逻辑审查 H-6）：3D 生成按次计费、没有 token
