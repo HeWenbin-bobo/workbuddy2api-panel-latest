@@ -65,6 +65,7 @@
 - BOM 配置容错 `internal/safefile`（hub #62）；探测超时默认 30s `internal/proxypool/pool.go`（hub #63）；面板轮询指纹跳过 `internal/panel/app.js`（hub 轮询指纹跳过）。
 - 慢上传可见性 / 在途名额释放 `internal/server/bodylimit.go` + `slotlease_test.go`（hub #813/#818）；`responses.go` 续读缩进对齐 hub 同名修复；流式 Clash YAML 订阅解析（hub PR #858 同类缺陷）。
 - 媒体保留线 / 出站字段清理 / 异常收尾 / 裸 500 不 `NoteError` / `WWW-Authenticate` 诊断头等 12-16 批次（提交 `3cd9f52`，见「当前进度」）。
+- 12-17 融合批次：托管 web_search 开关 `features.hosted_web_search_enabled`（上游 `13f2f63` / #396）、事件页 off 说明与推理筛选（`cc8fb0c` / #393）、到期提醒三档（PR #385）、账号池多选批量暂停/恢复（PR #386 + `b242c71` 列序）、出站 prompt 双向脱敏（`a3123b8` / #378，`internal/upstream/redact.go`）；对照 hub #163 补 `/v1/responses` 标准历史项兼容（`function` role、`reasoning_text`/`refusal`）；对照 hub #158 给 `NoteModelCost` 加单次 credit 异常值上限（>5000 忽略）。**B1 调研结论（不改代码）**：`3304711297/workbuddy2api` 的 12 项审计缺陷对本仓无新增可移植项（B-02 分域连坐已按 realm 实现、B-03 11140 rate-limiting 已落 softRate、B-04/B-06 对应机制本仓不存在或已用 `time.Time` 统一）；`bluechonk/modelmux` #472 的「连接层失败不计账号连败」本仓已由 `egress.go` 出口级归因覆盖；其「睡眠唤醒跳一轮」只对本地常驻桌面进程有意义，本仓余额刷新 ticker 在服务端/容器部署下不适用（仅 Windows 桌面场景可后续考虑）。
 
 **吸收纪律**：hub 的实现是 Python/另一套架构，吸收时**按本仓 Go 架构重写并补回归测试**，不直接搬运；引用处写明 hub 的 issue/PR 号或文件名便于追溯。新增「参考上游」只在 `AutoBot.yml` 的 `repos` 清单里登记，**不**新增 git remote（`upstream` 只指向 `misakano7545/workbuddy2api-panel`，避免 `git fetch upstream` 拉错仓）。
 
