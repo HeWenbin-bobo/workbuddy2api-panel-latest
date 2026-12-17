@@ -15,6 +15,7 @@
 | 改冷却 / 熔断 / 封禁判据 | 「账号风控语义」+ `internal/pool/transition.go`（状态机唯一权威） |
 | 查历史缺陷教训 | 「踩过的坑」按编号/函数/错误文本检索，编号不因整理重排 |
 | 合并上游更新 | 「Git / GitHub 协作规则」→「合并上游更新」（含语义冲突核查清单） |
+| 参考了哪些外部实现、各自贡献了什么 | 「参考上游与借鉴来源」（`misakano7545/workbuddy2api-panel` 与 `niyouqianma/workbuddy2api-hub`） |
 | 验证 / 起服务 / 跑测试 | 「验证与验收」（Docker、node、GOPROXY、浏览器冒烟的具体命令与坑） |
 
 > **当前基线**：Go 1.26.10，全部包跑 `go build ./...` + `go test ./...`（2026-12-16 计数：548 个 `*_test.go`、33 个测试包；以后写新文件后按 `git ls-files '*_test.go' | wc -l` 与 `git ls-files '*_test.go' | xargs -n1 dirname | sort -u | wc -l` 更新，别沿用过时数字）。执行事实以当前代码为准；历史记录用于追溯，不用旧结果替代本轮验收。
@@ -42,8 +43,30 @@
 ## 上游边界（红线）
 
 - 本仓库只向 `origin`（`HeWenbin-bobo/workbuddy2api-panel-latest`）推送。
-- **不能向上游 `misakano7545/workbuddy2api-panel`（以及链路中其他上游仓库）推送、开 PR 或做任何写操作**；对上游只可读（clone/fetch/阅读代码、比对差异）。
+- **不能向参考上游 `misakano7545/workbuddy2api-panel`、`niyouqianma/workbuddy2api-hub`（以及链路中其他上游/参考仓库）推送、开 PR 或做任何写操作**；对它们只可读（clone/fetch/阅读代码、比对差异）。
 - AutoBot 等自动化流水线也只允许读上游、只在本仓开 PR。
+
+## 参考上游与借鉴来源
+
+本仓「融合百家所长」：以 `misakano7545/workbuddy2api-panel` 为直接上游定期合并/选择性吸收，同时把 `niyouqianma/workbuddy2api-hub`（原 `ardeyouxipianyi/workbuddy2api-hub`，已 404 迁仓，见 `AutoBot.yml` 注释）作为**行为与缺陷教训的对照来源**——只读参考、按需吸收，**不**整仓 merge、不推送、不开 PR。
+
+| 来源 | 角色 | 怎么用 |
+|---|---|---|
+| `misakano7545/workbuddy2api-panel` | 直接上游（`git remote upstream`） | 按「合并上游更新」流程合入或逐项 cherry-pick；语义冲突按核查清单逐条核 |
+| `niyouqianma/workbuddy2api-hub` | 行为/教训对照上游（不在 git remote 里，AutoBot 与人工只读 clone） | 吸收具体行为、协议细节、生产事故教训与阈值口径；单点对照后按本仓架构重写（不整仓移植） |
+
+**已从 `niyouqianma/workbuddy2api-hub` 吸收/对照过的能力**（改相关模块前先看对应文件的来源注释，避免重复造轮子或把已吸收的又改回去）：
+
+- 出口归属情报 `internal/proxypool/intel.go`（借鉴 hub `wb_ipintel.py`）与订阅输入侧归一化 `internal/proxypool/subscription.go`（`wb_subbridge.py` 输入侧）。
+- 额度窗口探针 `internal/scheduler/windowprobe.go` + `internal/pool/window.go`（`wb_window_probe.py`）；出口级瞬时失败计数 `internal/pool/egress.go`（`wb_egress.py`）。
+- 11140 风控连坐保护 `internal/server/restrict.go` / `internal/upstream/restrict.go`（hub #422：一次任务 7 个号全封）；入站请求体上限 `internal/server/bodylimit.go`（`WB_MAX_PAYLOAD_BYTES`、hub #799/#818）。
+- 签到幂等拒绝判据 `internal/upstream/checkin_receipt.go`（hub #875：1288 条记录里 250 条幂等拒绝）；`internal/panel/panel.go` 的 `checkin_done` 文案同源。
+- 工具调用配对三修 `internal/upstream/tool_pairing.go`（hub #26 / PR #3）；脱敏表与自述句 `internal/upstream/sanitize.go`（hub #533/#537/#539/#574/#677/#678）；思考内容镜像 `internal/upstream/reasoning_mirror.go`（hub 5546063）。
+- BOM 配置容错 `internal/safefile`（hub #62）；探测超时默认 30s `internal/proxypool/pool.go`（hub #63）；面板轮询指纹跳过 `internal/panel/app.js`（hub 轮询指纹跳过）。
+- 慢上传可见性 / 在途名额释放 `internal/server/bodylimit.go` + `slotlease_test.go`（hub #813/#818）；`responses.go` 续读缩进对齐 hub 同名修复；流式 Clash YAML 订阅解析（hub PR #858 同类缺陷）。
+- 媒体保留线 / 出站字段清理 / 异常收尾 / 裸 500 不 `NoteError` / `WWW-Authenticate` 诊断头等 12-16 批次（提交 `3cd9f52`，见「当前进度」）。
+
+**吸收纪律**：hub 的实现是 Python/另一套架构，吸收时**按本仓 Go 架构重写并补回归测试**，不直接搬运；引用处写明 hub 的 issue/PR 号或文件名便于追溯。新增「参考上游」只在 `AutoBot.yml` 的 `repos` 清单里登记，**不**新增 git remote（`upstream` 只指向 `misakano7545/workbuddy2api-panel`，避免 `git fetch upstream` 拉错仓）。
 
 ## 项目结构速查
 
