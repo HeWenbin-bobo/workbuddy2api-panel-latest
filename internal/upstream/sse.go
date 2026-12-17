@@ -92,6 +92,13 @@ const TruncationFinishReason = "length"
 // 分片/半行由 bufio.Reader.ReadString 处理；遇到 "data: [DONE]" 结束。
 // tool_calls 以流式 delta 到达（按 index 合并：首片带 id/type/name，后续只带 arguments 片段）。
 func Aggregate(r io.Reader) (map[string]any, error) {
+	return AggregateWithSession(r, nil)
+}
+
+// AggregateWithSession 同 Aggregate，另外把回复里的脱敏占位符按**本请求的会话**换回
+// 原值（issue #378）：只还原本会话登记过的占位符，别的请求的占位符原样保留。
+// sess 为 nil 时与 Aggregate 完全一致（零还原）。
+func AggregateWithSession(r io.Reader, sess *RedactSession) (map[string]any, error) {
 	br := bufio.NewReaderSize(r, 64*1024)
 	var (
 		id, model     string
@@ -355,8 +362,8 @@ func Aggregate(r io.Reader) (map[string]any, error) {
 			message["tool_calls"] = calls
 		}
 	}
-	// 出站脱敏的占位符在回复侧换回原值（issue #378）
-	restoreAggregateMessage(message)
+	// 出站脱敏的占位符在回复侧换回原值（issue #378；只认本会话登记的占位符）
+	restoreAggregateMessage(message, sess)
 	resp := map[string]any{
 		"id":      id,
 		"object":  "chat.completion",
@@ -796,6 +803,14 @@ type streamOptions struct {
 	clientGone func() bool
 	// headKeepalive 首帧心跳间隔（见 headkeepalive.go）；0 = 关闭。
 	headKeepalive time.Duration
+	// redact 请求级脱敏会话（issue #378）：出站换成占位符的敏感值在回复流里换回原值。
+	redact *RedactSession
+}
+
+// WithRedactSession 挂上本次请求的脱敏会话（issue #378）：回复流里的占位符按本会话
+// 换回原值（只认本会话登记过的，跨请求隔离）。nil = 不还原。
+func WithRedactSession(sess *RedactSession) StreamOption {
+	return func(o *streamOptions) { o.redact = sess }
 }
 
 // WithClientGoneFn 注入「客户端是否已断开」的判定（可为 nil）。
@@ -995,10 +1010,11 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 	//   - toolFinishSent：是否已发出过 finish_reason: tool_calls（供流尾兜底）；
 	//   - finishSeen：本流是否已向客户端写出过任一终态帧（finish_reason 非空）。
 	repair := o.markup
-	// 出站脱敏的占位符还原（issue #378）：进程内从未开启过脱敏时 rst 为 nil，零开销
+	// 出站脱敏的占位符还原（issue #378）：只还原本请求会话登记过的占位符；
+	// 未传会话或会话从未登记过占位符时 rst 为 nil，零开销
 	var rst *streamRestore
-	if redactActiveFlag.Load() {
-		rst = newStreamRestore()
+	if o.redact != nil && o.redact.active() {
+		rst = newStreamRestore(o.redact)
 	}
 	synthIdx := 0
 	maxToolIdx := -1

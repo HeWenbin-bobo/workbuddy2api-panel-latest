@@ -390,7 +390,7 @@ type Config struct {
 		// 「原样复述」「文件里的标识符」被静默改写（issue #318）。
 		SanitizeBrandScope string `json:"sanitize_brand_scope"`
 		// RedactEnabled 出站 prompt 双向脱敏（issue #378）：messages 里的 API key / 私钥 /
-		// JWT / Bearer / 口令赋值与自定义词换成 {{KIND_xxxxxxxx}} 发给上游，回复（流式与
+		// JWT / Bearer / 口令赋值与自定义词换成 {{KIND_<32位十六进制>}} 发给上游，回复（流式与
 		// 非流式）里的占位符再换回原值；原值只在进程内存里，不落盘不进日志。缺省 false，
 		// 面板保存即热生效。
 		RedactEnabled bool `json:"redact_enabled"`

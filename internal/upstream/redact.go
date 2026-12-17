@@ -1,7 +1,8 @@
 // redact.go 出站 prompt 双向脱敏（issue #378）：发给上游的 messages 里命中敏感值时
-// 换成 {{KIND_xxxxxxxx}} 占位符，回复（流式 SSE / 非流式聚合）里的占位符再换回原值。
-// 原值只留在本进程内存（不落盘、不进日志）；占位符按值哈希，同一值在不同轮次/请求
-// 得到同一个占位符（不破坏上游前缀缓存）。
+// 换成 {{KIND_<32 位十六进制>}} 占位符，回复（流式 SSE / 非流式聚合）里的占位符再换回原值。
+// 原值只留在本请求的 RedactSession 内存里（不落盘、不进日志、不跨请求）；占位符是
+// 值的 sha256 前 16 字节（128 位），同一值恒定同占位符（不破坏上游前缀缓存），
+// 但还原时只认**本请求自己登记过**的占位符（跨请求隔离）。
 package upstream
 
 import (
@@ -23,7 +24,7 @@ type redactConfig struct {
 
 var redactCfg atomic.Pointer[redactConfig]
 
-// SetRedact 装载出站脱敏配置；enabled=false 关闭出站替换（已在流中的占位符还原照常）。
+// SetRedact 装载出站脱敏配置；enabled=false 关闭出站替换（已建会话的占位符还原照常）。
 func SetRedact(enabled bool, words, allow []string) {
 	if !enabled {
 		redactCfg.Store(nil)
@@ -43,8 +44,11 @@ func SetRedact(enabled bool, words, allow []string) {
 	redactCfg.Store(cfg)
 }
 
-// redactTokenRe 占位符形态：{{KIND_xxxxxxxx}}（KIND 大写+下划线，8 位小写十六进制）。
-var redactTokenRe = regexp.MustCompile(`\{\{[A-Z][A-Z0-9_]*_[0-9a-f]{8}\}\}`)
+// redactTokenRe 占位符形态：{{KIND_<32 位小写十六进制>}}（sha256 前 16 字节 = 128 位）。
+// 占位符长度固定（4+len(KIND)+1+32+2，最长 40），fragmentRestorer 的尾巴上限据此取。
+var redactTokenRe = regexp.MustCompile(`\{\{[A-Z][A-Z0-9_]*_[0-9a-f]{32}\}\}`)
+
+const redactTokenMax = 40
 
 type redactRule struct {
 	kind  string
@@ -65,39 +69,144 @@ var redactRules = []redactRule{
 
 const redactStoreMax = 8192
 
-type redactStore struct {
-	mu sync.RWMutex
-	m  map[string]string
+// RedactSession 单次客户端请求的脱敏会话：占位符 → 原值的映射**只在本请求内有效**。
+//
+// 为什么不做进程级全局表：同一进程服务多个客户端时，A 的敏感值一旦登记进全局表，
+// B 的回复里只要出现同一占位符（模型复述 / 提示注入 / 日志回放）就会被还原成 A 的
+// 原值——跨请求泄露。按请求建会话后，回复侧只能还原「本请求自己发出去的占位符」。
+// 同一请求的换号 / 续写 / 重试共享同一个会话（占位符由值哈希决定，同值同占位符，
+// 不破坏上游前缀缓存）。
+type RedactSession struct {
+	mu  sync.Mutex
+	m   map[string]string
+	has atomic.Bool
 }
 
-var redactVals = &redactStore{m: map[string]string{}}
+// NewRedactSession 新建一个请求级脱敏会话。
+func NewRedactSession() *RedactSession {
+	return &RedactSession{m: map[string]string{}}
+}
 
-// redactActiveFlag 进程内出现过占位符后置位：为假时回复侧连扫描都跳过（零开销）。
-var redactActiveFlag atomic.Bool
+// active 报告本会话是否登记过占位符（未登记时回复侧零扫描）。nil 安全。
+func (s *RedactSession) active() bool { return s != nil && s.has.Load() }
 
-// redactPlaceholder 把值登记进内存表并返回占位符（同一值恒定得到同一占位符）。
-func redactPlaceholder(kind, value string) string {
+// placeholder 把值登记进本会话并返回占位符：sha256 前 16 字节（128 位）十六进制。
+// 同一值恒定得到同一占位符（跨轮次 / 跨请求文本一致，不破坏上游前缀缓存），
+// 但只有登记它的这个会话能把它还原回原值（跨请求隔离）。
+func (s *RedactSession) placeholder(kind, value string) string {
 	h := sha256.Sum256([]byte(value))
-	tok := "{{" + kind + "_" + hex.EncodeToString(h[:4]) + "}}"
-	redactVals.mu.Lock()
-	if len(redactVals.m) >= redactStoreMax {
-		// shortcut: 表满整表清空（旧占位符从此不再还原）；单进程几千个不同敏感值才会到
-		redactVals.m = map[string]string{}
+	tok := "{{" + kind + "_" + hex.EncodeToString(h[:16]) + "}}"
+	s.mu.Lock()
+	if len(s.m) >= redactStoreMax {
+		// shortcut: 表满整表清空（旧占位符从此不再还原）；单请求几千个不同敏感值才会到
+		s.m = map[string]string{}
 	}
-	redactVals.m[tok] = value
-	redactVals.mu.Unlock()
-	redactActiveFlag.Store(true)
+	s.m[tok] = value
+	s.mu.Unlock()
+	s.has.Store(true)
 	return tok
 }
 
-func redactLookup(tok string) (string, bool) {
-	redactVals.mu.RLock()
-	v, ok := redactVals.m[tok]
-	redactVals.mu.RUnlock()
+func (s *RedactSession) lookup(tok string) (string, bool) {
+	if s == nil {
+		return "", false
+	}
+	s.mu.Lock()
+	v, ok := s.m[tok]
+	s.mu.Unlock()
 	return v, ok
 }
 
-func redactWorthy(val string, allow []string) bool {
+// isDottedIdent 报告 s 是否为点分标识符（cfg.Password / os.environ.get / TOKEN）。
+func isDottedIdent(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c == '_', c == '.':
+		case c >= '0' && c <= '9':
+			if i == 0 {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// isShellVar 报告 val 是否是 shell 变量引用（$TOKEN / ${TOKEN}），而不是以 $ 开头的字面量。
+func isShellVar(val string) bool {
+	if len(val) < 2 || val[0] != '$' {
+		return false
+	}
+	body := val[1:]
+	if strings.HasPrefix(body, "{") && strings.HasSuffix(body, "}") {
+		body = body[1 : len(body)-1]
+	}
+	if body == "" {
+		return false
+	}
+	for i := 0; i < len(body); i++ {
+		c := body[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '_' || (i > 0 && c >= '0' && c <= '9')) {
+			return false
+		}
+	}
+	return true
+}
+
+// isAnglePlaceholder 报告 val 是否整值被尖括号包住且内容是占位符形态（<your-key>）。
+func isAnglePlaceholder(val string) bool {
+	if len(val) < 3 || val[0] != '<' || val[len(val)-1] != '>' {
+		return false
+	}
+	for i := 1; i < len(val)-1; i++ {
+		c := val[i]
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-' || c == '.' || c == ':') {
+			return false
+		}
+	}
+	return true
+}
+
+// isCodeIdentifier 报告 val 是否是代码里的变量/属性引用（cfg.Password / os.environ.get /
+// DB_PASSWORD）：点分标识符（含 "."）或全大写常量名。仅用于 SECRET 键值规则的豁免——
+// 裸小写字面量（hunter2）不豁免，照样脱敏。
+func isCodeIdentifier(s string) bool {
+	if !isDottedIdent(s) {
+		return false
+	}
+	if strings.Contains(s, ".") {
+		return true
+	}
+	return s == strings.ToUpper(s) && s != strings.ToLower(s)
+}
+
+// isTemplateRef 报告值是否是明显的代码 / 模板引用（不是字面量凭据），只在**整值**
+// 明确是引用时才跳过：
+//   - shell 变量：$TOKEN / ${TOKEN}；
+//   - 占位模板：<your-key>（整值被尖括号包住，内容为标识符字符）；
+//   - 函数调用片段：os.Getenv( / getpass(（SECRET 规则的捕获组在 "(" 处截断）。
+//
+// 不能再用「值里任意位置出现 $ ( ) < > 就跳过」的宽判据：真实密码 / token 中间带
+// 这些字符很常见（Sup3r$ecret），宽判据会把它们原样发给上游（脱敏绕过）。
+func isTemplateRef(val string) bool {
+	if isShellVar(val) {
+		return true
+	}
+	if isAnglePlaceholder(val) {
+		return true
+	}
+	if strings.HasSuffix(val, "(") && isDottedIdent(val[:len(val)-1]) {
+		return true
+	}
+	return false
+}
+
+func redactWorthy(val string, allow []string, kind string) bool {
 	if val == "" || strings.Contains(val, "{{") || strings.Contains(val, "}}") {
 		return false
 	}
@@ -110,15 +219,22 @@ func redactWorthy(val string, allow []string) bool {
 	case "null", "true", "false", "none", "nil", "undefined":
 		return false
 	}
-	// 代码/模板引用不是字面量凭据（password = cfg.Password / $TOKEN / <your-key>）
-	if strings.ContainsAny(val, "()<>$") {
+	// 代码/模板引用不是字面量凭据（password = cfg.Password / $TOKEN / <your-key>）。
+	// 只跳过整值明确的引用形态；凭据中间带 $ ( ) < > 不再豁免（那是脱敏绕过）。
+	if isTemplateRef(val) {
+		return false
+	}
+	// SECRET 键值规则的捕获组常是代码里的变量名（password = cfg.Password / DB_PASSWORD）：
+	// 点分标识符或全大写常量整值才跳过——裸小写字面量（hunter2）不豁免；
+	// 其它规则（JWT/API_KEY）可能是同形字符，不能跳。
+	if kind == "SECRET" && isCodeIdentifier(val) {
 		return false
 	}
 	return true
 }
 
 // applyRule 只替换命中的那个捕获组，其余字节原样保留。
-func applyRule(s string, r redactRule, allow []string) string {
+func applyRule(s string, r redactRule, allow []string, sess *RedactSession) string {
 	locs := r.re.FindAllStringSubmatchIndex(s, -1)
 	if locs == nil {
 		return s
@@ -132,11 +248,11 @@ func applyRule(s string, r redactRule, allow []string) string {
 			continue
 		}
 		val := s[gs:ge]
-		if !redactWorthy(val, allow) {
+		if !redactWorthy(val, allow, r.kind) {
 			continue
 		}
 		b.WriteString(s[last:gs])
-		b.WriteString(redactPlaceholder(r.kind, val))
+		b.WriteString(sess.placeholder(r.kind, val))
 		last = ge
 		hit = true
 	}
@@ -148,33 +264,33 @@ func applyRule(s string, r redactRule, allow []string) string {
 }
 
 // maskPromptText 对一段 prompt 文本应用全部规则与脱敏词。
-func maskPromptText(cfg *redactConfig, s string) string {
-	if cfg == nil || s == "" {
+func maskPromptText(cfg *redactConfig, s string, sess *RedactSession) string {
+	if cfg == nil || s == "" || sess == nil {
 		return s
 	}
 	for _, r := range redactRules {
-		s = applyRule(s, r, cfg.allow)
+		s = applyRule(s, r, cfg.allow, sess)
 	}
 	if len(cfg.words) > 0 {
-		s = maskRedactWords(s, cfg)
+		s = maskRedactWords(s, cfg, sess)
 	}
 	return s
 }
 
-func maskRedactWords(s string, cfg *redactConfig) string {
+func maskRedactWords(s string, cfg *redactConfig, sess *RedactSession) string {
 	// 已生成的占位符段原样跳过（脱敏词 "API" 之类不能把占位符本身改坏）
 	var b strings.Builder
 	last := 0
 	for _, span := range redactTokenRe.FindAllStringIndex(s, -1) {
-		b.WriteString(maskWordsIn(s[last:span[0]], cfg))
+		b.WriteString(maskWordsIn(s[last:span[0]], cfg, sess))
 		b.WriteString(s[span[0]:span[1]])
 		last = span[1]
 	}
-	b.WriteString(maskWordsIn(s[last:], cfg))
+	b.WriteString(maskWordsIn(s[last:], cfg, sess))
 	return b.String()
 }
 
-func maskWordsIn(s string, cfg *redactConfig) string {
+func maskWordsIn(s string, cfg *redactConfig, sess *RedactSession) string {
 	if s == "" {
 		return s
 	}
@@ -193,7 +309,7 @@ func maskWordsIn(s string, cfg *redactConfig) string {
 			continue
 		}
 		if idx := strings.Index(s, w); idx >= 0 {
-			tok := redactPlaceholder("TERM", w)
+			tok := sess.placeholder("TERM", w)
 			s = strings.ReplaceAll(s, w, tok)
 		}
 	}
@@ -202,11 +318,16 @@ func maskWordsIn(s string, cfg *redactConfig) string {
 
 // maskOutboundMessages 对出站请求体的 messages 做占位符替换（issue #378）。
 // 只动 messages 里的文本（content / reasoning / tool_calls.arguments）；工具定义与
-// 其它顶层字段原样发出。未开启时零改写。
-func maskOutboundMessages(obj map[string]any) {
+// 其它顶层字段原样发出。未开启 / 无会话时零改写。
+func maskOutboundMessages(obj map[string]any, sess *RedactSession) {
 	cfg := redactCfg.Load()
 	if cfg == nil {
 		return
+	}
+	if sess == nil {
+		// 没有调用方会话（导出辅助入口 / 内部探针）：用一次性会话登记，出站照样替换，
+		// 但没人能还原——绝不落进跨请求共享的表。
+		sess = NewRedactSession()
 	}
 	msgs, ok := obj["messages"].([]any)
 	if !ok {
@@ -218,12 +339,12 @@ func maskOutboundMessages(obj map[string]any) {
 			continue
 		}
 		if c, ok := m["content"]; ok {
-			v, _ := mapContentText(c, func(s string) string { return maskPromptText(cfg, s) })
+			v, _ := mapContentText(c, func(s string) string { return maskPromptText(cfg, s, sess) })
 			m["content"] = v
 		}
 		for _, k := range []string{"reasoning_content", "reasoning"} {
 			if s, ok := m[k].(string); ok {
-				m[k] = maskPromptText(cfg, s)
+				m[k] = maskPromptText(cfg, s, sess)
 			}
 		}
 		if tcs, ok := m["tool_calls"].([]any); ok {
@@ -237,7 +358,7 @@ func maskOutboundMessages(obj map[string]any) {
 					continue
 				}
 				if args, ok := fn["arguments"].(string); ok {
-					fn["arguments"] = maskJSONArgs(args, cfg)
+					fn["arguments"] = maskJSONArgs(args, cfg, sess)
 				}
 			}
 		}
@@ -245,11 +366,11 @@ func maskOutboundMessages(obj map[string]any) {
 }
 
 // maskJSONArgs 对字符串化的 JSON（arguments）按字符串值脱敏；解析不了就当纯文本处理。
-func maskJSONArgs(s string, cfg *redactConfig) string {
+func maskJSONArgs(s string, cfg *redactConfig, sess *RedactSession) string {
 	if s == "" {
 		return s
 	}
-	f := func(x string) string { return maskPromptText(cfg, x) }
+	f := func(x string) string { return maskPromptText(cfg, x, sess) }
 	var v any
 	if json.Unmarshal([]byte(s), &v) == nil {
 		mapJSONStringsValue(v, f)
@@ -283,12 +404,12 @@ func mapJSONStringsValue(v any, f func(string) string) {
 }
 
 // restoreText 把文本里的占位符换回原值（未登记的占位符原样保留）。
-func restoreText(s string) string {
-	if !redactActiveFlag.Load() || !strings.Contains(s, "{{") {
+func restoreText(s string, sess *RedactSession) string {
+	if !sess.active() || !strings.Contains(s, "{{") {
 		return s
 	}
 	return redactTokenRe.ReplaceAllStringFunc(s, func(tok string) string {
-		if v, ok := redactLookup(tok); ok {
+		if v, ok := sess.lookup(tok); ok {
 			return v
 		}
 		return tok
@@ -306,9 +427,9 @@ func jsonEscapeContent(s string) string {
 }
 
 // restoreTextJSON 非合法 inner-JSON（截断的 arguments 等）里的占位符还原：按字符串转义。
-func restoreTextJSON(s string) string {
+func restoreTextJSON(s string, sess *RedactSession) string {
 	return redactTokenRe.ReplaceAllStringFunc(s, func(tok string) string {
-		if v, ok := redactLookup(tok); ok {
+		if v, ok := sess.lookup(tok); ok {
 			return jsonEscapeContent(v)
 		}
 		return tok
@@ -317,15 +438,15 @@ func restoreTextJSON(s string) string {
 
 // restoreJSONArgs 对完整 inner-JSON 文本还原：解码后逐字符串值替换再编码，转义由
 // json.Marshal 负责（原值含引号/反斜杠也对得上）。
-func restoreJSONArgs(s string) string {
-	if !redactActiveFlag.Load() || !strings.Contains(s, "{{") {
+func restoreJSONArgs(s string, sess *RedactSession) string {
+	if !sess.active() || !strings.Contains(s, "{{") {
 		return s
 	}
 	var v any
 	if json.Unmarshal([]byte(s), &v) != nil {
-		return restoreTextJSON(s)
+		return restoreTextJSON(s, sess)
 	}
-	mapJSONStringsValue(v, restoreText)
+	mapJSONStringsValue(v, func(x string) string { return restoreText(x, sess) })
 	out, err := json.Marshal(v)
 	if err != nil {
 		return s
@@ -333,14 +454,14 @@ func restoreJSONArgs(s string) string {
 	return string(out)
 }
 
-// restoreAggregateMessage 对非流式聚合出来的 message 还原占位符。
-func restoreAggregateMessage(message map[string]any) {
-	if !redactActiveFlag.Load() {
+// restoreAggregateMessage 对非流式聚合出来的 message 还原占位符（仅本会话登记过的）。
+func restoreAggregateMessage(message map[string]any, sess *RedactSession) {
+	if !sess.active() {
 		return
 	}
 	for _, k := range []string{"content", "reasoning_content", "reasoning"} {
 		if s, ok := message[k].(string); ok {
-			message[k] = restoreText(s)
+			message[k] = restoreText(s, sess)
 		}
 	}
 	for _, key := range []string{"tool_calls"} {
@@ -354,7 +475,7 @@ func restoreAggregateMessage(message map[string]any) {
 				continue
 			}
 			if a, ok := fn["arguments"].(string); ok {
-				fn["arguments"] = restoreJSONArgs(a)
+				fn["arguments"] = restoreJSONArgs(a, sess)
 			}
 		}
 	}
@@ -369,7 +490,7 @@ func restoreAggregateMessage(message map[string]any) {
 				continue
 			}
 			if a, ok := fn["arguments"].(string); ok {
-				fn["arguments"] = restoreJSONArgs(a)
+				fn["arguments"] = restoreJSONArgs(a, sess)
 			}
 		}
 	}
@@ -382,7 +503,7 @@ type fragmentRestorer struct {
 }
 
 func redactPartialToken(s string) bool {
-	if len(s) > 40 || !strings.HasPrefix(s, "{{") {
+	if len(s) > redactTokenMax || !strings.HasPrefix(s, "{{") {
 		return false
 	}
 	body := s[2:]
@@ -398,13 +519,13 @@ func redactPartialToken(s string) bool {
 	return true
 }
 
-func (f *fragmentRestorer) feed(s string, esc func(string) string) string {
+func (f *fragmentRestorer) feed(s string, esc func(string) string, sess *RedactSession) string {
 	if esc == nil {
 		esc = func(x string) string { return x }
 	}
 	buf := f.tail + s
 	f.tail = ""
-	if !redactActiveFlag.Load() {
+	if !sess.active() {
 		return buf
 	}
 	var b strings.Builder
@@ -431,12 +552,12 @@ func (f *fragmentRestorer) feed(s string, esc func(string) string) string {
 			break
 		}
 		tok := rest[:j+2]
-		if v, ok := redactLookup(tok); ok {
+		if v, ok := sess.lookup(tok); ok {
 			b.WriteString(esc(v))
 			buf = rest[j+2:]
 			continue
 		}
-		// 不是已登记的占位符（普通模板文本）：写出 "{{" 后继续找后面有没有真的占位符
+		// 不是本会话登记的占位符（普通模板文本 / 其它请求的占位符）：写出 "{{" 后继续
 		b.WriteString("{{")
 		buf = rest[2:]
 	}
@@ -453,10 +574,11 @@ func (f *fragmentRestorer) takeTail() string {
 type streamRestore struct {
 	text map[string]*fragmentRestorer
 	args map[string]*fragmentRestorer
+	sess *RedactSession
 }
 
-func newStreamRestore() *streamRestore {
-	return &streamRestore{text: map[string]*fragmentRestorer{}, args: map[string]*fragmentRestorer{}}
+func newStreamRestore(sess *RedactSession) *streamRestore {
+	return &streamRestore{text: map[string]*fragmentRestorer{}, args: map[string]*fragmentRestorer{}, sess: sess}
 }
 
 func (s *streamRestore) textFor(key string) *fragmentRestorer {
@@ -507,7 +629,7 @@ func (s *streamRestore) apply(obj map[string]any) {
 func (s *streamRestore) applyFields(pre string, d map[string]any) {
 	for _, field := range []string{"content", "reasoning_content", "reasoning", "refusal"} {
 		if v, ok := d[field].(string); ok && v != "" {
-			d[field] = s.textFor(pre+field).feed(v, nil)
+			d[field] = s.textFor(pre+field).feed(v, nil, s.sess)
 		}
 	}
 	if tcs, ok := d["tool_calls"].([]any); ok {
@@ -525,7 +647,7 @@ func (s *streamRestore) applyFields(pre string, d map[string]any) {
 				continue
 			}
 			if a, ok := fn["arguments"].(string); ok && a != "" {
-				fn["arguments"] = s.argsFor(pre+"tc|"+itoa(idx)).feed(a, jsonEscapeContent)
+				fn["arguments"] = s.argsFor(pre+"tc|"+itoa(idx)).feed(a, jsonEscapeContent, s.sess)
 			}
 		}
 	}

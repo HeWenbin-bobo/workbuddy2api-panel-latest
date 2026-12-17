@@ -563,6 +563,10 @@ type ChatMeta struct {
 	// 对话的模型调用（面板自动任务、夜猫子、工具侧摘要）填 auxiliary。真机另有
 	// compaction / subagent / team 三档，网关没有对应路径，故不预留假值。
 	AgentType string
+	// Redact 请求级脱敏会话（issue #378）：出站替换与回复还原共用同一个会话，
+	// 只认本请求自己登记过的占位符（跨请求隔离）。nil = 出站仍替换但用一次性会话
+	// （回复侧不还原），供不关心回复的探针 / 测试使用。
+	Redact *RedactSession
 }
 
 // ChatHeaders 在 common 之上加 chat 专属的账号头。

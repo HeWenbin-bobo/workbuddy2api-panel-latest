@@ -2068,6 +2068,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	chatMeta := upstream.ChatMeta{
 		ConversationID: session.ResolveConversationID(body),
 		CacheKeyID:     cacheKeyID,
+		// 请求级脱敏会话（issue #378）：本次客户端请求的换号 / 续写 / 重试 / 聚合共用
+		// 同一个会话——出站换成占位符的敏感值只在本请求内还原，不跨请求。
+		Redact: upstream.NewRedactSession(),
 	}
 	// 对话级积分归集（面板「一次对话花了多少」）：按「客户端声明 > 网关推测」
 	// 的优先级选一个键。三个变量此时都已在作用域内（sessKey、cacheKeyID 都在
@@ -2839,6 +2842,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			sErr := upstream.StreamHint(w, stats, upstream.FrameHintFunc(func() upstream.HintContext {
 				return h.hintContext(bareModel, reqHasImage)
 			}), upstream.WithMarkupRepair(repair), upstream.WithModelEcho(modelEcho),
+				upstream.WithRedactSession(chatMeta.Redact),
 				// 客户端已断开时上游只是被动跟随，别把断流记成上游故障（日志归因）。
 				upstream.WithClientGoneFn(func() bool { return r.Context().Err() != nil }),
 				upstream.WithHeadKeepalive(h.cfg.HeadKeepalive))
@@ -3109,7 +3113,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			stats := newChatStatsReaderSince(cont, st.start)
 			stopKeepalive := upstream.PseudoKeepalive(w, h.cfg.HeadKeepalive)
 			var aerr error
-			pseudoResp, aerr = upstream.Aggregate(stats)
+			pseudoResp, aerr = upstream.AggregateWithSession(stats, chatMeta.Redact)
 			stopKeepalive()
 			// 显式 Close，不 defer：伪流式失败会 continue 下一轮，defer 会把每个失败段的
 			// fd 堆到函数返回才释放（现有流式分支能 defer 是因为它只尝试一次就 return）。
@@ -3157,7 +3161,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		resp := pseudoResp
 		if !peek.Stream {
 			var aerr error
-			resp, aerr = upstream.Aggregate(rc)
+			resp, aerr = upstream.AggregateWithSession(rc, chatMeta.Redact)
 			rc.Close()
 			if aerr != nil {
 				// A rejected/invalid aggregate is not proof that the cached shape works.
@@ -3253,7 +3257,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		if aggregateStarved(resp) && bodyHasOutputLimit(body) {
 			if rb, ok := starvedRetryBodyWithFloor(body, h.cfg.Upstream.OutputBudgetFloor(acct.Realm(), curModel, hopTiming.Effort)); ok {
 				if rc2, st2, _, e2 := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, rb, clientIP, chatMeta, nil); e2 == nil && st2 < 400 && rc2 != nil {
-					if resp2, e3 := upstream.Aggregate(rc2); e3 == nil {
+					if resp2, e3 := upstream.AggregateWithSession(rc2, chatMeta.Redact); e3 == nil {
 						rc2.Close()
 						// 客户端只收到救援这次的内容，看到的 usage 也只是这次的；记账两次相加。
 						u1, _ := resp["usage"].(map[string]any)
@@ -3286,7 +3290,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				if rb, ok := browserCompleteRetryBody(body, resp,
 					h.cfg.Upstream.OutputBudgetFloor(acct.Realm(), curModel, hopTiming.Effort)); ok {
 					if rc2, st2, _, e2 := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, rb, clientIP, chatMeta, nil); e2 == nil && st2 < 400 && rc2 != nil {
-						if resp2, e3 := upstream.Aggregate(rc2); e3 == nil {
+						if resp2, e3 := upstream.AggregateWithSession(rc2, chatMeta.Redact); e3 == nil {
 							rc2.Close()
 							u1, _ := resp["usage"].(map[string]any)
 							u2, _ := resp2["usage"].(map[string]any)

@@ -127,6 +127,14 @@ func PrepareBodyOptWithEffortPolicy(src []byte, sanitize bool, efforts map[strin
 //     「客户端到底发没发、发的哪一档」（issue #43/#18 的判别依据）；
 //   - effective 是降级后的出站档位，未携带/未知模型/未知档位 → ""。
 func prepareBodyOpt(src []byte, sanitize, brandGlobal bool, efforts map[string][]string, defaultEfforts map[string]string, maxOut map[string]int64, realm string, policy *EffortPolicy, cacheUID, cacheConversation string, injectCache bool, keepRounds int, convReqID, traceID string) ([]byte, string, string) {
+	return prepareBodyOptSess(src, sanitize, brandGlobal, efforts, defaultEfforts, maxOut, realm, policy, cacheUID, cacheConversation, injectCache, keepRounds, convReqID, traceID, nil)
+}
+
+// prepareBodyOptSess 同 prepareBodyOpt，另外带上请求级脱敏会话（issue #378 安全修复：
+// 占位符 → 原值的映射只在本请求的会话内有效，不再用进程级全局表）。
+// sess 为 nil 时仅做「出站替换」（用一次性临时会话登记，无人能还原）——导出辅助入口
+// 与不关心回复还原的内部探针走这条；生产 chat 路径由 ChatStreamContext 传入会话。
+func prepareBodyOptSess(src []byte, sanitize, brandGlobal bool, efforts map[string][]string, defaultEfforts map[string]string, maxOut map[string]int64, realm string, policy *EffortPolicy, cacheUID, cacheConversation string, injectCache bool, keepRounds int, convReqID, traceID string, sess *RedactSession) ([]byte, string, string) {
 	if len(src) == 0 {
 		return src, "", ""
 	}
@@ -247,8 +255,8 @@ func prepareBodyOpt(src []byte, sanitize, brandGlobal bool, efforts map[string][
 		}
 	}
 	// 出站双向脱敏（issue #378）：messages 里的敏感值换成占位符（回复侧再由
-	// StreamHint / Aggregate 换回原值）；未开启时零改写。
-	maskOutboundMessages(obj)
+	// StreamHint / Aggregate 用**同一会话**换回原值）；未开启时零改写。
+	maskOutboundMessages(obj, sess)
 	out, err := json.Marshal(obj)
 	if err != nil {
 		return src, requested, effort

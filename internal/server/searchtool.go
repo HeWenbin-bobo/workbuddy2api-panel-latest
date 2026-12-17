@@ -309,7 +309,9 @@ func (h *Handler) probeOnce(ctx context.Context, realm, model string, body []byt
 		}
 		tried[a.UID] = true
 		// AgentType=auxiliary：web_search 工具的内部探测调用（非用户主对话）。
-		rc, _, _, err := h.cfg.Upstream.ChatStreamContext(ctx, a, body, "", upstream.ChatMeta{AgentType: upstream.AgentTypeAuxiliary}, nil)
+		// 每次探测单独建脱敏会话：出站替换与聚合还原只在这轮探测内配对。
+		sess := upstream.NewRedactSession()
+		rc, _, _, err := h.cfg.Upstream.ChatStreamContext(ctx, a, body, "", upstream.ChatMeta{AgentType: upstream.AgentTypeAuxiliary, Redact: sess}, nil)
 		if err != nil {
 			lastErr = err
 			var ue *upstream.Error
@@ -323,7 +325,7 @@ func (h *Handler) probeOnce(ctx context.Context, realm, model string, body []byt
 			}
 			continue
 		}
-		obj, aerr := upstream.Aggregate(rc)
+		obj, aerr := upstream.AggregateWithSession(rc, sess)
 		_ = rc.Close()
 		if aerr != nil {
 			lastErr = aerr
