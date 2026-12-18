@@ -2354,7 +2354,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				if st, ok := h.cfg.Pool.Status(acct.UID); ok && st.SessionDeadFails > 0 {
 					usable = false
 				}
-				if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead && usable {
+				if upstream.IsRefreshThrottled(err) {
+					// 刷新频控：RT 没失效，既不是「需重登」也不是「不可续期」。
+					// AT 还能用就照常发；AT 已过期也照常发——chat 侧 401 会走
+					// VerifySessionByRefresh（那里把频控判为 inconclusive），
+					// 一次都不禁号，频控窗口过去后请求路径会自动刷回。
+					log.Printf("INFO: [server] 账号 %s 刷新被频控，本次不判死（%v）",
+						logfmt.Label(acct.UID, acct.NicknameValue()), err)
+				} else if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead && usable {
 					kind := upstream.RefreshDeadKind(ue)
 					h.cfg.Pool.MarkRenewDead(acct.UID, kind)
 					log.Printf("INFO: [server] 账号 %s refresh token 已失效（%s）但 access token 仍有效，用现有 token 继续",
