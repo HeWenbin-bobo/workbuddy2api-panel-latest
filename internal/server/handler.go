@@ -1751,6 +1751,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				if d.RetryAfterSec > 0 {
 					w.Header().Set("Retry-After", strconv.Itoa(d.RetryAfterSec))
 				}
+				// 绝对恢复时刻头（hub #720）：Retry-After 只给「等多久」，多进程客户端各自
+				// 漂移；同时给 epoch 秒 + ISO-8601 UTC 两个绝对量。拿不到可用时刻就不发。
+				if row, ok := tr.RowOf(realm, curModel); ok {
+					if t, err := time.Parse(time.RFC3339, row.QuotaResetAt); err == nil {
+						setRateLimitResetHeaders(w, t)
+					}
+				}
 				writeOpenAIErrorHint(w, http.StatusTooManyRequests, "model_limit_hold", msg,
 					"this is a local quota policy, not an upstream rate limit: retrying the same model keeps failing until the window rolls over; pick another model or ask the operator to raise the quota")
 				st.status = http.StatusTooManyRequests
@@ -2273,6 +2280,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				})
 				if row.RetryAfterSec > 0 {
 					w.Header().Set("Retry-After", strconv.Itoa(row.RetryAfterSec))
+				}
+				if resetAt, err := time.Parse(time.RFC3339, row.QuotaResetAt); err == nil {
+					setRateLimitResetHeaders(w, resetAt)
 				}
 				msg := fmt.Sprintf("all accounts reached the local token quota for model %s on realm %s", curModel, realm)
 				writeOpenAIErrorHint(w, http.StatusTooManyRequests, "local_quota_exhausted", msg,
@@ -3715,6 +3725,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	if retryAfterSec > 0 {
 		w.Header().Set("Retry-After", strconv.Itoa(retryAfterSec))
 	}
+	// 429 绝对恢复时刻头（hub #720）：有确定的重置时刻就带 X-RateLimit-Reset /
+	// X-RateLimit-Reset-At；没有（纯瞬时忙、池满在途等）就不发，不拿 now+猜测凑数。
+	if status == http.StatusTooManyRequests {
+		if resetAt, ok := rateLimitResetTime(quotaFields, modelBlock, lastErr); ok {
+			setRateLimitResetHeaders(w, resetAt)
+		}
+	}
 	switch {
 	case quotaCode != 0:
 		writeModelQuotaError(w, quotaCode, msg, hint, quotaFields)
@@ -3849,6 +3866,48 @@ func modelQuotaWindowFields(until time.Time, notRetryable bool) map[string]any {
 		fields["retryable"] = false
 	}
 	return fields
+}
+
+// rateLimitResetHeaders（hub #720）给 429 响应补两个绝对恢复时刻头：
+//
+//	X-RateLimit-Reset    —— epoch 秒（GitHub 等 API 的通行口径）
+//	X-RateLimit-Reset-At —— ISO-8601 UTC（人眼和日志直接可读）
+//
+// Retry-After 只回答「等多久」；多进程 / 转交后的客户端各自记一份相对时间会漂移，
+// 需要「等到什么时候」。拿不到可用时刻（过去 / 太远 / 零值）就一个都不发——错的恢复
+// 时刻比没有更糟（客户端会照着它睡过头或提前撞墙）。
+func setRateLimitResetHeaders(w http.ResponseWriter, t time.Time) {
+	if t.IsZero() || !t.After(time.Now()) || t.Year() >= 2100 {
+		return
+	}
+	epoch := t.Unix()
+	w.Header().Set("X-RateLimit-Reset", strconv.FormatInt(epoch, 10))
+	w.Header().Set("X-RateLimit-Reset-At", time.Unix(epoch, 0).UTC().Format("2006-01-02T15:04:05Z"))
+}
+
+// rateLimitResetTime 为 429 终态挑一个「确定的」恢复时刻，拿不到返回 false（不猜）：
+//  1. quotaFields.reset_at（长额度窗口的 Unix 秒，已在上面按 modelBlock.Until 算好）；
+//  2. modelBlock.Until（全池该模型的解锁时刻）；
+//  3. 上游 Error.RetryAfter（上游自己给的冷却时长 → now+RetryAfter）。
+func rateLimitResetTime(quotaFields map[string]any, modelBlock pool.ModelBlockStatus, lastErr error) (time.Time, bool) {
+	if quotaFields != nil {
+		if v, ok := quotaFields["reset_at"]; ok {
+			switch n := v.(type) {
+			case int64:
+				return time.Unix(n, 0), true
+			case float64:
+				return time.Unix(int64(n), 0), true
+			}
+		}
+	}
+	if !modelBlock.Until.IsZero() {
+		return modelBlock.Until, true
+	}
+	var ue *upstream.Error
+	if errors.As(lastErr, &ue) && ue.RetryAfter > 0 {
+		return time.Now().Add(ue.RetryAfter), true
+	}
+	return time.Time{}, false
 }
 
 // modelQuotaCode 返回锁因里的用量配额业务码：6000（kimi 系「用量频率限制」，
