@@ -38,6 +38,7 @@ var cnEffortFallback = map[string]effortCap{
 	"hy3":                 {efforts: []string{"low", "high"}, defaultEffort: "high"},
 	"hy3-x":               {efforts: []string{"low", "high"}, defaultEffort: "high"},
 	"glm-5.3":             {efforts: []string{"low", "high", "max"}, defaultEffort: "high"},
+	"glm-5.4":             {efforts: []string{"low", "high", "max"}, defaultEffort: "high"}, // hub #162：与 glm-5.3 同档位表
 	"glm-5.3-flash":       {efforts: []string{"low", "high", "max"}, defaultEffort: "high"},
 	"glm-5.2":             {efforts: []string{"high", "xhigh"}, defaultEffort: "high"},
 	"glm-5.1":             {efforts: []string{"medium"}},
@@ -78,6 +79,7 @@ var globalEffortFallback = map[string]effortCap{
 	"deepseek-v4.1-flash":     {efforts: []string{"low", "high", "max"}, defaultEffort: "high"},
 	"deepseek-v4.1-flash-sg":  {efforts: []string{"low", "high", "max"}, defaultEffort: "high"},
 	"glm-5.3":                 {efforts: []string{"low", "high", "max"}, defaultEffort: "high"},
+	"glm-5.4":                 {efforts: []string{"low", "high", "max"}, defaultEffort: "high"},
 	"glm-5.3-flash":           {efforts: []string{"low", "high", "max"}, defaultEffort: "high"},
 	"kimi-k3":                 {efforts: []string{"medium"}},
 	"kimi-k3.1-pro":           {efforts: []string{"low", "high", "max"}, defaultEffort: "high"},

@@ -42,6 +42,8 @@ var contextCapFallback = map[string]contextCap{
 	"glm-5.2":       {context: 1000000, maxOutput: 131072}, // 实测（CN 1M；models.dev 共识 1M/131072）
 	"glm-5.1":       {context: 200000, maxOutput: 131072},  // 实测（CN 200K；models.dev 共识 200K/131072）
 	"glm-5.3":       {context: 1000000, maxOutput: 131072}, // 实测外推 + models.dev 共识 1M/131072
+	// glm-5.4（hub #162）：与 glm-5.3 同族外推（1M/131072）；远端目录下发后以动态值为准。
+	"glm-5.4":       {context: 1000000, maxOutput: 131072}, // 同族外推（glm-5.3 1M/131072）
 	"glm-5.3-flash": {context: 1000000, maxOutput: 131072}, // models.dev 共识 1M/131072
 	"glm-5v-turbo":  {context: 200000, maxOutput: 131072},  // 实测（CN 200K；models.dev 共识 200K/131072）
 
