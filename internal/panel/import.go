@@ -66,6 +66,10 @@ type cockpitAccount struct {
 	// Group 面板分组标签，导出（含 ZIP）时一起带走，导入时非空则回填。
 	// 不在 cockpit 工具的原生字段里，纯本仓往返用，缺省空。
 	Group string `json:"group"`
+
+	// DeviceToken 设备风控 token（X-Device-Token 头）。本仓导出的文件带这个键，
+	// 换实例迁移时不吃回来，新实例就少一条真机同源的头（对照 jiangwanying 分支）。
+	DeviceToken string `json:"device_token"`
 }
 
 // importCockpit 接收 cockpit tools 导出的账号文件，批量导入账号到池中。
@@ -295,6 +299,7 @@ func (p *Panel) importCockpit(w http.ResponseWriter, r *http.Request) {
 			UID:          uid,
 			EnterpriseID: enterpriseID,
 			Nickname:     nickname,
+			DeviceToken:  acc.DeviceToken,
 			FilePath:     filepath.Join(p.cfg.AuthDir, fmt.Sprintf("workbuddy-%s.json", uid)),
 		}
 
@@ -813,9 +818,10 @@ type exportAccount struct {
 	EnterpriseID string `json:"enterprise_id,omitempty"`
 	AccessToken  string `json:"access_token"`
 	RefreshToken string `json:"refresh_token,omitempty"`
-	ExpiresAt    int64  `json:"expires_at,omitempty"` // 秒（导入侧按 1e11 分界也认毫秒）
-	Group        string `json:"group,omitempty"`      // 面板分组标签（随包带走，跨实例迁移不丢）
-	Remark       string `json:"remark,omitempty"`     // 面板备注
+	ExpiresAt    int64  `json:"expires_at,omitempty"`   // 秒（导入侧按 1e11 分界也认毫秒）
+	Group        string `json:"group,omitempty"`        // 面板分组标签（随包带走，跨实例迁移不丢）
+	Remark       string `json:"remark,omitempty"`       // 面板备注
+	DeviceToken  string `json:"device_token,omitempty"` // 设备风控 token（X-Device-Token 头）
 }
 
 // accountsExport 批量导出账号凭证。
@@ -885,6 +891,7 @@ func (p *Panel) accountsExport(w http.ResponseWriter, r *http.Request) {
 			AccessToken:  a.AccessTokenValue(),
 			RefreshToken: a.RefreshTokenValue(),
 			ExpiresAt:    a.ExpiresAt,
+			DeviceToken:  a.DeviceToken,
 		}
 		// 标签在池里（state.json），不在凭证文件里；池为 nil 时（只做凭证转储的调用方）
 		// 退化为不带标签，而不是 panic。

@@ -56,6 +56,32 @@ func TestAccountsExportRoundTripsThroughImport(t *testing.T) {
 	}
 }
 
+// 设备风控 token（X-Device-Token）随导出/导入往返：不带它，换实例后新号少一条
+// 真机同源的头（对照 jiangwanying 分支的 device_token 导出）。
+func TestAccountsExportRoundTripsDeviceToken(t *testing.T) {
+	dir := t.TempDir()
+	body := `{"accessToken":"at-1","refreshToken":"rt-1","uid":"u1","domain":"www.codebuddy.cn","expiresAt":1800000000,"device_token":"dt-1"}`
+	if err := os.WriteFile(filepath.Join(dir, "workbuddy-u1.json"), []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := New(Config{AuthDir: dir})
+	rec := httptest.NewRecorder()
+	p.accountsExport(rec, httptest.NewRequest("GET", "/panel/api/accounts/export", nil))
+	if rec.Code != 200 {
+		t.Fatalf("code=%d body=%s", rec.Code, rec.Body)
+	}
+	if !strings.Contains(rec.Body.String(), `"device_token":"dt-1"`) {
+		t.Fatalf("导出缺 device_token：%s", rec.Body)
+	}
+	accts, err := decodeCockpitAccounts(rec.Body.Bytes())
+	if err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if len(accts) != 1 || accts[0].DeviceToken != "dt-1" {
+		t.Fatalf("device_token 往返丢了：%+v", accts)
+	}
+}
+
 // 按号导出 + ZIP：uids 只导子集，zip 里每号一个 JSON 加 _manifest.tsv，
 // 分组/备注一并带走；未知 uid 整体 400，不静默少导。
 func TestAccountsExportSubsetZipAndLabels(t *testing.T) {
