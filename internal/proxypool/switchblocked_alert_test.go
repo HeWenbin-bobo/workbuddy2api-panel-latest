@@ -39,4 +39,5 @@ func TestSwitchBlockedAlertSamplesBlockedAccounts(t *testing.T) {
 	}
 	if !strings.Contains(msg, "u1") || strings.Contains(msg, "u2") {
 		t.Fatalf("样本 UID 应只含本轮阻塞者 u1，不含已换线的 u2: %q", msg)
-	}}
+	}
+}
