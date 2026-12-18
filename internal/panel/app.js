@@ -1405,6 +1405,31 @@ $('btnCheckinAll').onclick = async () => {
   try { await api('checkin_all', { method: 'POST' }); toast('全部签到已开始，结果见日志', 'ok'); }
   catch (e) { toast(e.message, 'err'); }
 };
+
+// toggleTokenUnit 切换用量单位（英文 k/m/b ⇄ 中文 万/亿/万亿/亿亿）。
+//
+// 两处入口共用：账号池工具栏的按钮、以及用量页「总 token」卡片本身（整卡可点）。
+// 切换后重绘所有用到格式化的地方：账号表与用量页 KPI 必须同步，否则同屏两种写法
+// 会让人以为是两个不同的数。
+function toggleTokenUnit() {
+  tokenUnitStyle = tokenUnitStyle === 'zh' ? 'english' : 'zh';
+  try { localStorage.setItem('wb2api.tokenUnit', tokenUnitStyle); } catch (_) {}
+  const btn = $('btnTokenUnit');
+  if (btn) btn.textContent = '单位：' + (tokenUnitStyle === 'zh' ? '中文' : '英文');
+  if (typeof lastAccountsList !== 'undefined' && lastAccountsList.length) renderAccounts(lastAccountsList);
+  // 用量页可能没渲染过（用户没打开过），renderUsage 内部自行判断数据是否就绪。
+  // 传当前缓存重绘（renderUsage 会把入参存回 usageData，传 undefined 会清空数据）。
+  if (typeof usageData !== undefined && usageData && usageData.totals) {
+    try { renderUsage(usageData); } catch (_) {}
+  }
+  toast('用量单位已切换为' + (tokenUnitStyle === 'zh' ? '中文数量级（万/亿/万亿）' : '英文缩写（k/m/b）'), 'ok');
+}
+
+const btnTokenUnit = $('btnTokenUnit');
+if (btnTokenUnit) {
+  btnTokenUnit.textContent = '单位：' + (tokenUnitStyle === 'zh' ? '中文' : '英文');
+  btnTokenUnit.addEventListener('click', toggleTokenUnit);
+}
 $('btnKeepaliveAll').onclick = async () => {
   try { await api('keepalive_all', { method: 'POST' }); toast('全部保活已开始，结果见日志', 'ok'); }
   catch (e) { toast(e.message, 'err'); }
@@ -1465,7 +1490,15 @@ if ($('accRealmTabs')) {
     renderAccounts(lastAccountsList);
   });
 }
-if ($('accGroupFilter')) {
+
+// KPI 卡片动作（目前只有「总 token」切单位）。
+// 用事件委托绑在容器上：usStats 的 innerHTML 每轮刷新都重建，直接绑元素会失效。
+if ($('usStats')) {
+  $('usStats').addEventListener('click', ev => {
+    const card = ev.target.closest('[data-kpi-act]');
+    if (card && card.dataset.kpiAct === 'tokenUnit') toggleTokenUnit();
+  });
+}if ($('accGroupFilter')) {
   $('accGroupFilter').onchange = () => {
     accGroupFilter = $('accGroupFilter').value;
     renderAccounts(lastAccountsList);
@@ -3914,6 +3947,16 @@ function reattachQueueView() {
 
 function fmtTok(n) {
   n = Number(n || 0);
+  // 与 formatTokenCount 共用 tokenUnitStyle：用量页的总量卡片和账号表的用量列
+  // 必须同一套单位，否则同屏出现「1.25B」和「12.5亿」会让人以为是两个数。
+  if (tokenUnitStyle === 'zh') {
+    // 万进级：万 → 亿 → 万亿 → 亿亿。不含「百万/百亿」（组合词，非独立量级）。
+    if (n >= 1e16) return (n / 1e16).toFixed(2) + '亿亿';
+    if (n >= 1e12) return (n / 1e12).toFixed(2) + '万亿';
+    if (n >= 1e8) return (n / 1e8).toFixed(2) + '亿';
+    if (n >= 1e4) return (n / 1e4).toFixed(1) + '万';
+    return String(n);
+  }
   if (n >= 1e9) return (n / 1e9).toFixed(2) + 'B';
   if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M';
   if (n >= 1e3) return (n / 1e3).toFixed(1) + 'k';
@@ -3953,8 +3996,14 @@ function usStat(v, k, cls) {
 
 /* usKpi 用量页的指标卡。比账号池的 .stat 多两样：语义色轨（cls）与副标题（sub，
    放"占比 / 均速率"这类解释性数字）；bar 是卡片内的构成条 HTML，只有需要时才传。 */
-function usKpi(v, k, cls, sub, bar) {
-  return '<div class="kpi ' + (cls || '') + '">' +
+function usKpi(v, k, cls, sub, bar, act) {
+  // act：可选动作名，非空时整张卡可点（目前只有「总 token」用它切单位）。
+  // 做成整卡可点而不是加小按钮：KPI 卡本身够大，加按钮反而挤；且用户的直觉
+  // 就是「点这个数字看看另一种写法」。
+  const actAttr = act
+    ? ' data-kpi-act="' + esc(act) + '" style="cursor:pointer" title="点击切换单位（英文 / 中文数量级）"'
+    : '';
+  return '<div class="kpi ' + (cls || '') + '"' + actAttr + '>' +
     '<div class="k">' + esc(k) + '</div>' +
     '<div class="v">' + esc(v) + '</div>' +
     (bar || '') +
@@ -3969,7 +4018,7 @@ function usMixBar(prompt, completion, total) {
   if (!t) return '';
   const pp = Math.max(0, Math.min(100, Number(prompt || 0) / t * 100));
   const pc = Math.max(0, Math.min(100, Number(completion || 0) / t * 100));
-  return '<span class="us-mix" title="prompt ' + pp.toFixed(1) + '% · completion ' + pc.toFixed(1) + '%">' +
+  return '<span class="us-mix" title="prompt（输入）' + pp.toFixed(1) + '% · completion（输出）' + pc.toFixed(1) + '%">' +
     '<i class="p" style="width:' + pp.toFixed(2) + '%"></i>' +
     '<i class="c" style="width:' + pc.toFixed(2) + '%"></i>' +
     '</span>';
@@ -4144,7 +4193,7 @@ function renderUsage(d) {
     usKpi(fmtTok(total), '总 token', 'c-accent',
       'prompt ' + usPct(pt, total) + ' · completion ' + usPct(ct, total),
       '<div class="kbar"><i style="width:' + pctW(pt) + ';background:var(--accent)"></i>' +
-      '<i style="width:' + pctW(ct) + ';background:var(--ok)"></i></div>') +
+      '<i style="width:' + pctW(ct) + ';background:var(--ok)"></i></div>', 'tokenUnit') +
     // 积分：按所选窗口累计上游 usage.credit（缺失该字段的历史不参与；样本数为 0 时
     // 明确写「无积分样本」而不是显示 0 —— 没观测到 ≠ 没消耗）。副标题要区分「这个
     // 区间根本没请求」与「有请求但上游没回 usage.credit」：只写「无样本」时用户读不出
@@ -4153,8 +4202,8 @@ function renderUsage(d) {
       creditSamples ? creditSamples + ' 条样本' : (reqs ? '有请求·上游未回积分' : '本区间无请求')) +
     usKpi(cacheRateText(chTok, cmTok), '平均缓存命中率', 'c-accent',
       (chTok + cmTok) ? '命中 ' + fmtTok(chTok) + ' · 未命中 ' + fmtTok(cmTok) : '无缓存观测样本') +
-    usKpi(fmtTok(pt), 'prompt', 'c-soft', '占比 ' + usPct(pt, total)) +
-    usKpi(fmtTok(ct), 'completion', 'c-ok', '占比 ' + usPct(ct, total)) +
+    usKpi(fmtTok(pt), 'prompt（输入）', 'c-soft', '占比 ' + usPct(pt, total)) +
+    usKpi(fmtTok(ct), 'completion（输出）', 'c-ok', '占比 ' + usPct(ct, total)) +
     usKpi(String(errs), '失败尝试', errs ? 'c-warn' : 'c-mute',
       okRate == null ? '—' : (errs ? '成功率 ' + okRate.toFixed(1) + '%' : '成功率 100%')) +
     usKpi(fmtMs(t.avg_latency_ms), '平均延迟', 'c-soft',
@@ -4391,8 +4440,8 @@ function renderUsageChart(series) {
     //     把它当整图的说明，于是**所有柱子都显示最后一条数据**（issue #128 的
     //     「细节数据好像所有柱状图都相同」）。
     //   - 两个 rect（prompt/completion 堆叠）共用一个 <title>，悬停任一段都是同一份明细。
-    out += '<g><title>' + esc(p.raw) + '  ' + fmtTok(p.pt) + ' prompt / ' +
-           fmtTok(p.ct) + ' completion / ' + p.req + ' 次</title>';
+    out += '<g><title>' + esc(p.raw) + '  ' + fmtTok(p.pt) + ' prompt（输入）/ ' +
+           fmtTok(p.ct) + ' completion（输出）/ ' + p.req + ' 次</title>';
     if (hP > 0) out += '<rect class="usbar" x="' + x.toFixed(2) + '" y="' + (yBase - hP).toFixed(2) +
       '" width="' + bw.toFixed(2) + '" height="' + hP.toFixed(2) +
       '" fill="url(#usGradP)"' + (hC > 0 ? '' : ' rx="1.5"') + '/>';
@@ -4449,10 +4498,16 @@ function renderUsageChart(series) {
     prevDay = d;
   }
 
-  // 命中率曲线：右轴 0-100%，断开处不连线（见上）。
+  // 命中率曲线：右轴 50-100%，断开处不连线（见上）。
+  //
+  // 为什么轴从 50% 起而不是 0：命中率实际几乎总在 50% 以上，0-50% 那半屏永远空着，
+  // 既浪费垂直空间、又让「60%」看着只有半高（人按容器边界估计位置，会把画面中部
+  // 当成均值，从而低估实际值）。截断轴在这里是诚实的——刻度明确写着 50% 起点。
   if (hasHit) {
-    for (const pct of [0, 50, 100]) {
-      const y = PT + ih - ih * (pct / 100);
+    const RATE_MIN = 0.5;
+    const yRate = r => PT + ih - ih * ((r - RATE_MIN) / (1 - RATE_MIN));
+    for (const pct of [50, 75, 100]) {
+      const y = yRate(pct / 100);
       out += '<text class="tk" x="' + (W - PR + 4) + '" y="' + (y + 3.5).toFixed(1) + '">' + pct + '%</text>';
     }
     let seg = [];
@@ -4462,8 +4517,10 @@ function renderUsageChart(series) {
     };
     for (const p of pts) {
       if (p.rate === null) { flush(); continue; }
-      const x = xOf(p.t).toFixed(1), y = (PT + ih - ih * p.rate).toFixed(1);
-      out += '<circle class="hitdot" cx="' + x + '" cy="' + y + '" r="2"/>';
+      // 低于 50% 的点钳到底边，而不是冲出绘图区（截断轴的必要处理）。
+      const clamped = Math.max(RATE_MIN, p.rate);
+      const x = xOf(p.t).toFixed(1), y = yRate(clamped).toFixed(1);
+      out += '<circle class="hitdot" cx="' + x + '" cy="' + y + '" r="1.4"/>';
       seg.push(x + ',' + y);
     }
     flush();
