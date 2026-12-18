@@ -18,7 +18,12 @@
 | 参考了哪些外部实现、各自贡献了什么 | 「参考上游与借鉴来源」（`misakano7545/workbuddy2api-panel` 与 `niyouqianma/workbuddy2api-hub`） |
 | 验证 / 起服务 / 跑测试 | 「验证与验收」（Docker、node、GOPROXY、浏览器冒烟的具体命令与坑） |
 
-> **当前基线**：Go 1.26.10，全部包跑 `go build ./...` + `go test ./...`（2026-12-16 计数：548 个 `*_test.go`、33 个测试包；以后写新文件后按 `git ls-files '*_test.go' | wc -l` 与 `git ls-files '*_test.go' | xargs -n1 dirname | sort -u | wc -l` 更新，别沿用过时数字）。执行事实以当前代码为准；历史记录用于追溯，不用旧结果替代本轮验收。
+> **当前基线**：Go 1.26.10，全部包跑 `go build ./...` + `go test ./...`（2026-12-18 计数：556 个 `*_test.go`、33 个测试包、845 个跟踪文件；以后写新文件后按 `git ls-files '*_test.go' | wc -l` 与 `git ls-files '*_test.go' | xargs -n1 dirname | sort -u | wc -l` 更新，别沿用过时数字）。执行事实以当前代码为准；历史记录用于追溯，不用旧结果替代本轮验收。
+
+> **12-18 本轮（`feat/proxy-pool-improvement-2026-12-17` 分支，已合 main）**：按 `.omc/plans/upstream-hub-fusion-plan-2026-12-18.md` 的优先级实施第 1~3 批共 12 项：
+> - **直接上游 4 项**：U-1 `f234340`（清空更新代理/镜像前缀保存即生效：`CLEARABLE_CFG` 加 `update_proxy`/`update_mirror` + 提示）；U-2 `86a8d5f`/`6acb9fa`（积分到期前 3 天主动提醒：`scheduler.checkCreditExpiryReminders` 挂 `runBalanceRefresh` 的 `wg.Wait()` 后，D-3~D-1、9 点后、同批最多 3 次、落盘 `credit-reminders.json`、经 `sch.SetNotifier(mon.Notify)` 走 alerting webhook）；U-3 `8b4682e`（`alert.pool_pct_high` 规则 + `alerting.pool_pct_threshold`/`pool_pct_models` + `WB2A_ALERTING_POOL_PCT_*` env + 飞书/Lark webhook 自动转 text 格式）；U-4 `3e19b9d`（AutoBot `WITHDRAWN_TASK_CODES`/`withdrawn_hit`/`withdrawn_brief`，分析材料附已下架清单、`finish` 扫 diff 新增行驳回死任务码）。
+> - **hub / autobot 分支 8 项**：H-1/A-1① `IsRefreshThrottled`（12153 + 频控文案不计 session dead，`verify.go` 判 `VerifyInconclusive`，保活/余额 401/预刷新/网关 401 四处）；A-1③ refresh 频控后 5 分钟单账号重试（`startRefreshRetry`，`refreshRetryPending` 去重）；A-1② 11-128 通道风控等 1.6s 同号重发一次（`Config.BlockedRetryDelay`，`IsChannelBlockedBody`）；H-2 429 绝对恢复时刻头 `X-RateLimit-Reset`（epoch 秒）+ `X-RateLimit-Reset-At`（ISO-8601 UTC），无确定时刻不发；H-3 `normalizeToolList`（过滤非法/重名工具名、丢裸服务端工具、旧 `functions` 迁移为 `tools`、全丢时连 `tools`/`tool_choice` 一起删）；H-4/A-2② `EstimatePromptTokens`/`TrimToTokenBudget` + 11115 先裁一半估算历史同号重试一次（`promptRetryLimit=1`）；A-3③ 账号导出/导入补 `device_token`；H-5 `glm-5.4` 档位（low/high/max，默认 high）与上下文（1M/131072）元数据 + GLM 思考字段透传测试。
+> - **验收**：Docker（golang:1.26 + node v20.19.2）`go build ./...`、`go vet` 6 包、`go test -count=1 -v ./...` **33 包 ok / 0 FAIL / 2886 PASS / 24 SKIP / 77 个 `TestAppJS*` 真实执行**、`go test -race` 6 包 ok；容器装 PyYAML（`apt-get install -y python3 python3-yaml`）后 `python3 scripts/autobot_test.py` 4 条全过；隔离实例（独立 config/data、2 合成账号、关全部定时任务）+ 宿主机 agent-browser 真实 Chrome 全量浏览器测试：登录后 13 个视图逐个真实点击全部可见、0 JS 错误/0 console 消息、更新代理/镜像「填入→保存→回读→清空→保存→回读」全链路、账号池勾选/全选/暂停/恢复/选择条、主题三态循环、两张截图目视正常。**未覆盖**：真实 WorkBuddy 账号打上游、真实 webhook 接收端；`alerting` 的 `pool_pct_*` 目前只能改 `config.json`/env，面板配置页无输入框（上游也未加）。
 
 > **当前进度（2026-12-16）**：上游 `misakano7545/workbuddy2api-panel` 的 `upstream/main` 已推进到 `a00743c`（比上次合入的 `6cc1616` 多 23 个提交）。本仓**没有全量 merge**，而是逐项选择性吸收（`974a9e0` + `95e2b83` 两个提交）：上游 PR #387 / #381 / #384（含 `25d2f84` 口径修正）/ #389、#394/#395 积分包单位过滤（`CapacityUnit=point` 资源点包不计入余额，issue #392/#390）、issue #391 国际版签到启用、12-16 动态抓包指纹更新（`v3ProbeUA` 三段 RPC UA + `X-Requested-With`、`checkinUA` Electron 全串、billing 资源包三条路径 `Accept-Language` zh/en）、hub 吸收批次（媒体保留线 `PickExcludingForRealmCost`/`mediaReserveBlocked`、出站剔除 `store`/`prompt_cache_retention`、异常 `finish_reason` 补 `error`/`network_error`、裸 HTTP 500 不 `NoteError`、`WWW-Authenticate` 诊断头、`upstream.model_idle_timeout_seconds`）、媒体模型下线（14401 `MarkModelGone` + 窄表 `knownMediaModel` 兜底）；以及本地自修：`/panel/api/packages` 并发 3→8 + 90s 服务端缓存 + 前端 120s 超时。**上游新增的大功能（#378 prompt 双向脱敏 +1013 行、#386 账号池多选、#385 到期提醒三档）与本地 `app.js`/配置冲突大或属产品决策，本轮未合**；`upstream/main` 仍领先本地（未 merge），下次合上游时要按「合并上游更新」的语义冲突清单逐项核。**未做真机上游账号复测**，全部由 3647 个单测/契约测试 + 隔离浏览器冒烟覆盖。
 
@@ -66,6 +71,7 @@
 - 慢上传可见性 / 在途名额释放 `internal/server/bodylimit.go` + `slotlease_test.go`（hub #813/#818）；`responses.go` 续读缩进对齐 hub 同名修复；流式 Clash YAML 订阅解析（hub PR #858 同类缺陷）。
 - 媒体保留线 / 出站字段清理 / 异常收尾 / 裸 500 不 `NoteError` / `WWW-Authenticate` 诊断头等 12-16 批次（提交 `3cd9f52`，见「当前进度」）。
 - 12-17 融合批次：托管 web_search 开关 `features.hosted_web_search_enabled`（上游 `13f2f63` / #396）、事件页 off 说明与推理筛选（`cc8fb0c` / #393）、到期提醒三档（PR #385）、账号池多选批量暂停/恢复（PR #386 + `b242c71` 列序）、出站 prompt 双向脱敏（`a3123b8` / #378，`internal/upstream/redact.go`）；对照 hub #163 补 `/v1/responses` 标准历史项兼容（`function` role、`reasoning_text`/`refusal`）；对照 hub #158 给 `NoteModelCost` 加单次 credit 异常值上限（>5000 忽略）。**B1 调研结论（不改代码）**：`3304711297/workbuddy2api` 的 12 项审计缺陷对本仓无新增可移植项（B-02 分域连坐已按 realm 实现、B-03 11140 rate-limiting 已落 softRate、B-04/B-06 对应机制本仓不存在或已用 `time.Time` 统一）；`bluechonk/modelmux` #472 的「连接层失败不计账号连败」本仓已由 `egress.go` 出口级归因覆盖；其「睡眠唤醒跳一轮」只对本地常驻桌面进程有意义，本仓余额刷新 ticker 在服务端/容器部署下不适用（仅 Windows 桌面场景可后续考虑）。
+- 12-18 融合批次（第 1~3 批，见「当前进度」）：`IsRefreshThrottled` 频控不计死（hub / wb-desktop `04042c9`）、refresh 频控 5 分钟重试、11-128 通道风控等 1.6s 同号重发（hub / wb-desktop）、429 `X-RateLimit-Reset(-At)` 头（hub #720）、`normalizeToolList` 工具名/裸工具/旧 `functions` 整理（hub `normalize_tools`）、11115 裁剪重试与 token 估算（hub `context_budget.py`）、导出 `device_token`（jiangwanying 分支）、`glm-5.4` 元数据（hub #162）；上游 `f234340` / `86a8d5f`（PR #361）/ `8b4682e`（#400）/ `3e19b9d`（PR #357）。完整调研与优先级表在 `.omc/plans/upstream-hub-fusion-plan-2026-12-18.md`（该目录被 `.gitignore` 覆盖，不入库）。
 
 **吸收纪律**：hub 的实现是 Python/另一套架构，吸收时**按本仓 Go 架构重写并补回归测试**，不直接搬运；引用处写明 hub 的 issue/PR 号或文件名便于追溯。新增「参考上游」只在 `AutoBot.yml` 的 `repos` 清单里登记，**不**新增 git remote（`upstream` 只指向 `misakano7545/workbuddy2api-panel`，避免 `git fetch upstream` 拉错仓）。
 
@@ -124,7 +130,7 @@
 
 ### 文件分类与仓库整洁
 
-2026-12-16 复查：**现有目录分类仍然合理，一个文件都没有移动**——根目录 16 个文件全部被跟踪（无散落脚本 / NOTES / 临时分析稿），`git ls-files --others --exclude-standard` 为空；运行态目录 `.omc/`（610K）、`.idea/`（17K）、`.remember/`（4.0M）都在 `.gitignore` 覆盖内，**不要入库也不要当成仓库文件整理**。2026-12-11 的原始结论继续有效：**不要为「看起来整齐」去挪动源码包或改 Go 包路径**——`internal/` 761 个文件、`cmd/` 41 个按职责分包（全仓 836 个跟踪文件），移动只会制造巨大 diff 并打断上游合并。真正要管的是**新产生的文件落在哪**：
+2026-12-18 复查：**根目录只剩 16 个被跟踪文件 + 3 个被 `.gitignore` 覆盖的运行目录**（`.omc/`、`.idea/`、`.remember/`），之前散落在根目录的 `wb2api-panel-proxy-pool-improvement-plan.md`（被 `*.md` 忽略的计划稿）已移进 `.omc/plans/`（运行态目录，不入库）；`scripts/__pycache__/` 已删；新增的 5 个测试文件都按同包 `xxx_test.go` 放在 `internal/{alert,server,upstream}/`。2026-12-16 复查结论继续有效：**现有目录分类仍然合理，源码包一个都没动**——`internal/` 765 个文件、`cmd/` 41 个按职责分包（全仓 845 个跟踪文件），移动只会制造巨大 diff 并打断上游合并。真正要管的是**新产生的文件落在哪**：
 
 | 类别 | 应该放哪 | 禁止 |
 |---|---|---|
@@ -144,7 +150,7 @@ git status --short                 # 只应出现本轮真要提交的文件
 git ls-files --others --exclude-standard   # 未跟踪文件：空才算干净
 ```
 
-发现临时产物时**先看清是什么再处理**：2026-12-16 复查未跟踪文件为 0、根目录无散落脚本，一个文件都没移动——「整理」不等于必须挪动东西，更不允许把历史备份回搬进工作区（见「通用协作与交付纪律」）。
+发现临时产物时**先看清是什么再处理**：2026-12-18 复查把根目录的忽略计划稿移进 `.omc/plans/`、删掉 `scripts/__pycache__/`，未跟踪文件只剩本轮要提交的 5 个新测试——「整理」不等于必须挪动东西，更不允许把历史备份回搬进工作区（见「通用协作与交付纪律」）。
 
 ### 账号文件命名约定（热重载的硬前提）
 
@@ -405,9 +411,9 @@ git push origin "v$VERSION"
 
 ## 踩过的坑（Bug 教训，勿重蹈）
 
-> 编号是历史交叉引用的稳定标识，不因整理而重排。新增教训从当前最大编号 +1 开始（当前下一条为 36）。按函数名、提交号或错误文本全文检索。
+> 编号是历史交叉引用的稳定标识，不因整理而重排。新增教训从当前最大编号 +1 开始（当前下一条为 38）。按函数名、提交号或错误文本全文检索。
 >
-> **分段索引**：1～3 判据同源 / 账号分支｜4～6 鉴权 / 兜底 / 幂等｜7 网络与代理｜8 AutoBot｜9～10 验收假绿（依赖缺失 / ok 不等于做成）｜11～15 并发 / 作用域 / 批量操作与测试有效性｜16～17 随机粒度与判据时效｜18～19 指针字段与文案一致性｜20～22 配置校验 / 远程部署 / 代理出口真实性｜23 验证流程（合并前必做项）｜24 协议字段兼容性（对端收尾契约）｜25 本机中文编码（GBK vs UTF-8）｜26 本机代理与浏览器（Tailscale 段绕过）｜27 合并上游的「提前 return」语义回退｜28 真机旁路测试的隔离判据｜29 远端构建与密钥外显（apk 源 / agent 脱敏）｜30 客户端版本跟版（4 处常量 / CN-GL CLI 不同步 / 安装包静态取证）｜31 浏览器冒烟（agent-browser 登录与清理）｜32 选择性吸收上游提交（cherry-pick 冲突与 reset --merge 陷阱）｜33 积分包单位过滤（CapacityUnit=point 资源点包不算积分）｜34 代理池自愈边界（0 值 omitempty / 退役解耦额度 / 熔断 / 手动修复 / 同出口 IP / 多探针 / 按需探测 / 告警桥接）｜35 出站脱敏（请求级会话 / 128 位占位符 / 精确模板豁免 / 变异判据）。
+> **分段索引**：1～3 判据同源 / 账号分支｜4～6 鉴权 / 兜底 / 幂等｜7 网络与代理｜8 AutoBot｜9～10 验收假绿（依赖缺失 / ok 不等于做成）｜11～15 并发 / 作用域 / 批量操作与测试有效性｜16～17 随机粒度与判据时效｜18～19 指针字段与文案一致性｜20～22 配置校验 / 远程部署 / 代理出口真实性｜23 验证流程（合并前必做项）｜24 协议字段兼容性（对端收尾契约）｜25 本机中文编码（GBK vs UTF-8）｜26 本机代理与浏览器（Tailscale 段绕过）｜27 合并上游的「提前 return」语义回退｜28 真机旁路测试的隔离判据｜29 远端构建与密钥外显（apk 源 / agent 脱敏）｜30 客户端版本跟版（4 处常量 / CN-GL CLI 不同步 / 安装包静态取证）｜31 浏览器冒烟（agent-browser 登录与清理）｜32 选择性吸收上游提交（cherry-pick 冲突与 reset --merge 陷阱）｜33 积分包单位过滤（CapacityUnit=point 资源点包不算积分）｜34 代理池自愈边界（0 值 omitempty / 退役解耦额度 / 熔断 / 手动修复 / 同出口 IP / 多探针 / 按需探测 / 告警桥接）｜35 出站脱敏（请求级会话 / 128 位占位符 / 精确模板豁免 / 变异判据）｜36 出站工具整理（无名占位工具 / 顶层 name 扁平工具 / 裸服务端工具）｜37 本轮验证与浏览器实操（容器装 PyYAML / config API 裸对象 / agent-browser 登录与截图）。
 
 1. **签到判据两处漂移**（`f6c4a45`）：面板登录入口的签到判据没对齐 `SupportsPersonalGrowth`，同一账号「能不能签到」在 UI 显示和实际执行不一致。**凡「某账号该不该做某事」的判据，只许一份实现，UI 与引擎必须同源。**
 
@@ -476,6 +482,10 @@ git push origin "v$VERSION"
 34. **代理池自愈的边界与 0 值语义**（2026-12-17，`feat/proxy-pool-improvement-2026-12-17`）：① `Snapshot.MaxSwitchPerDay` 不能用 `omitempty`——0 是合法值（关闭自动换线），漏序列化时前端会回退成 1，出现「界面说每天换 1 次、实际关闭」（踩坑 19 同族）。改完必须由测试钉住 JSON 里含 `"max_switch_per_day":0` 且 `auto_switch_enabled=false`。② 退役修复与每日额度解耦（`subscriptions.repair_retired`，默认 `true`）：节点已从订阅消失时绑定必然失效，`MaxSwitchPerDay=0` 不应把退役修复也关掉；显式 `false` 才退回旧语义——旧测试 `TestSwitchDailyCap` / `TestSwitchMaxZeroDisables` 因此显式设 `repair_retired=false` 才验证旧语义。③ 大面积故障熔断：不健康换线在 `switch_max_accounts_per_tick`（单轮上限）或 `switch_min_healthy_nodes`（健康候选下限）触发时**整批不执行**，不修改绑定、不扣额度；退役修复不受限。④ 手动修复 `POST /panel/api/proxies/repair` 的 `dry_run` 默认 `true`（防误操作），手工停用节点永远跳过，未知 UID 记 `not_found` 而不是 404 整个请求。⑤ 同出口 IP 防护（`max_accounts_per_exit_ip` / `prefer_distinct_exit_ip`）只在出口画像新鲜（`proxy_exit_lookup` 有数据）时生效，画像未知不排除；`Configure` 在 `proxy_exit_lookup` 关闭时拒绝这两项（与 `preferred_countries` 同口径）。⑥ 多探针 `probe_urls` / `probe_mode`（`any` 默认 / `all`）：`any` 模式任一成功即健康，`all` 模式任一失败即失败；`ProbeURLs` 为空时行为与单 URL 完全一致。⑦ 按需探测 `requestCheckLocked` 只在请求路径持锁时设标记并唤醒 Run 循环（10 秒去抖），绝不在锁内做网络 I/O；错误语义仍是 `no healthy proxy available`。⑧ 换线阻塞告警经 `mon.Notify` 推送（`SwitchBlockedAlert()` 聚合计数 + 最多 5 个短 UID 样本，5 分钟节流），`mon` 在 ticker goroutine 之后创建，用闭包变量 `switchAlert` 桥接，不改变 `internal/alert` 依赖方向。
 
 35. **出站脱敏的占位符表不能做进程级全局，豁免判据不能用宽字符集**（2026-12-17，U7 安全复查命中，同批修复）：① 初版把「占位符 → 原值」存在包级全局 map 里（且只取 sha256 前 4 字节 = 32 位），同进程的 A 请求登记过的值，B 请求的回复里只要出现同一占位符（模型复述 / 提示注入 / 日志回放）就会被还原成 A 的原值——**跨请求泄露**。改为请求级 `RedactSession`（`ChatMeta.Redact` 贯穿 `prepareBodySess` → `ChatStreamContext` → `StreamHint(WithRedactSession)` / `AggregateWithSession` / 续写 `continueReader` 共享同一会话，换号/重试/续写不丢还原），占位符升级为 sha256 前 16 字节（128 位）；只还原本会话登记过的占位符，别的请求的占位符原样保留。② `redactWorthy` 的 `strings.ContainsAny(val, "()<>$")` 宽判据会把中间带这些字符的真实密码（`Sup3r$ecret`）原样发给上游——**脱敏绕过**。改为整值精确判定：`$NAME`/`${NAME}`（合法变量名）、`<placeholder>`（整值尖括号 + 标识符字符）、`fn(`（点分标识符 + 左括号）；SECRET 规则另跳过点分标识符或全大写常量名，裸小写字面量不再豁免。③ 测试必须带变异判据：把全局 map 加回去 → `TestRedactSessionIsolationAcrossRequests` 与 `internal/server/redact_e2e_test.go` 的 `TestChatRedactDoesNotLeakAcrossRequests` 必红；把 `ContainsAny` 加回去 → `TestRedactTemplateRefPrecision` 必红。
+
+36. **工具名过滤要兼容「顶层 name 扁平工具」，且既有占位用例会被新规则改掉**（2026-12-18，H-3 `normalizeToolList`）：① 第一版只认 Chat 形态 `tools[].function.name`，把 Responses 风格/裸 `{"type":"function","name":...}` 与本地既有 `TestToolsSurviveForClientShapes` 里的扁平声明一起丢光——`tools_survive_test.go` 当场变红。正确做法：名字先看 `function.name`，没有就看顶层 `name`（两者都无才视为裸服务端工具丢弃）；只做丢弃、不做改名（改名会让模型发出的 `tool_calls` 名与客户端已知的对不上）。② 过滤规则会改变既有测试夹具的预期：`TestPrepareBodyToolChoiceFunctionObject` 原先的 `tools:[{"type":"function"}]` 是故意不带 `name` 的占位，新规则会丢它，必须把夹具换成真实形状（带合法 `function.name`），而不是放宽过滤。③ 全丢时连 `tool_choice` 一起删——留着指向不存在工具的 `tool_choice` 上游同样拒收。
+
+37. **本轮的容器 / 配置 API / 浏览器实操坑**（2026-12-18）：① 容器里跑 `scripts/autobot_test.py` 不能靠 stub：`autobot.py` 顶层 `import yaml`，`golang:1.26` 镜像无 pip；`apt-get update -qq && apt-get install -y -qq python3 python3-yaml` 在 Debian 官方源下可用（Python 3.13.5 + PyYAML 6.0.2），装完 4 条自检全过。② `POST /panel/api/config` 的 body 是**裸配置对象**（不是 `{"config":{...}}` 包一层）；包一层时后端 `json.Unmarshal(raw, &incoming)` 解出空 `incoming`，`mergeConfigMaps(cur, incoming)` 保留旧值 → 保存返回 200 但回读不变——很容易被当成「保存没生效」的 bug。③ agent-browser 操作面板：`open` 首次启动可能超过 180s 才返回（`get url` / `snapshot` 已可用），命令会被转到后台，别重复开；登录用 `fill` + `click 进入`，然后 `console --clear` + `errors --clear` + `reload` 复检 0 错误；`eval` 里连续点击 `document.querySelectorAll('.nav a')` 后立刻读 `hidden` 可能只看到最后一个 view，要**逐项 click 后立即读该 view 的 hidden**（或逐项 eval）才准；`screenshot` 目标目录不存在会报 `os error 3`，先 `mkdir -p`。④ `wb2api-panel-proxy-pool-improvement-plan.md` 这类计划稿被 `.gitignore` 的 `*.md` 覆盖，不要留在根目录——归到 `.omc/plans/`（整个 `.omc/` 也被忽略，不入库）。⑤ `gofmt` 校验要先把文件 `sed 's/\r$//'` 到容器 `/tmp` 再跑；新增的 map 条目若让 gofmt 报列对齐（如 `effort_catalog.go` 加 `glm-5.4` 后 key 宽度变化），要按 gofmt 结果调注释位置而不是忽略。
 
 ## 用户偏好
 

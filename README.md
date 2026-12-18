@@ -675,3 +675,14 @@ DMG 未公证，首次打开需要右键 →「打开」。
 | **积分构成查询提速** | `/panel/api/packages` 并发 3→8、加 90s 服务端短缓存（缓存键含账号列表与凭据快照，增删号/重登换 token 即失效；`?refresh=1` 绕过；`packagesFetchMu` 串行化取数）；前端 `packages` 单独放宽到 120s 超时，首次进入可命中服务端缓存 |
 | **主题三态与状态筛选口径** | 主题按钮三态循环（跟随系统 → 浅色 → 深色 → 自动删键回跟随系统），监听 `MediaQueryList` 在 auto 档实时跟随系统；账号池状态下拉由 `accStateOf` 归类：服务端非 ok 的 `auth_state` 原样保留（待重登/上游封禁/其它禁用/续期失效/疑似登录失效），仅 `ok` 且暂停选号单列「已暂停选号」；分组筛选加空池守卫（上游 #389/#381/#384 + `25d2f84` 修正） |
 
+| **积分到期主动提醒** | 余额刷新后检查未来 3 天内的到期批次（D-3~D-1），每天 9 点后最多提醒 3 次/批，同一天不重复发；记账落盘 `credit-reminders.json`（与 state.json 同目录）重启不重发；经 `sch.SetNotifier(mon.Notify)` 走 alerting webhook（未启用告警时只写日志） |
+| **额度池使用率告警** | `alerting.pool_pct_threshold`（0=关，如 0.9）+ `alerting.pool_pct_models`（逗号分隔模型全名，空=全部）+ `WB2A_ALERTING_POOL_PCT_*` env：取 model_limits 的 `pool.pct` 最大行，边沿触发 + 恢复通知；飞书 / Lark 群机器人 webhook 自动转 text 消息格式 |
+| **429 绝对恢复时刻头** | 429 响应除 `Retry-After` 外带 `X-RateLimit-Reset`（epoch 秒）与 `X-RateLimit-Reset-At`（ISO-8601 UTC）；拿不到确定时刻不发，不拿 now+猜测凑数 |
+| **refresh 频控不计死** | refresh 返回 12153 + 频控文案（「刷新太频繁」/rate limit 等）时视为瞬时拒绝：保活/余额 401 求证/请求预刷新/网关 401 求证四处都不计 session dead；频控失败后 5 分钟单账号重试一次 |
+| **11-128 通道风控同号重发** | 上游 11-128「blocked by security policy」类拦截先等 1.6s 同号同 body 重发一次，仍拦再走内容 rescue 链；不换号不罚号 |
+| **11115 prompt 裁剪重试** | 上游 11115「prompt is too long」先按估算 token 裁掉一半历史（只丢整轮，tool 配对不切坏）同号重试一次，仍超限才透传 400 原文 |
+| **出站工具列表整理** | 工具名不匹配 `^[A-Za-z0-9_-]{1,64}$` 或重名的丢弃、裸服务端工具声明丢弃、旧 `functions` 迁移为 `tools`；全丢时连 `tools`/`tool_choice` 一起删 |
+| **账号导出补 device_token** | `/panel/api/accounts/export` 与 cockpit 导入往返带 `device_token`（X-Device-Token 头），换实例迁移不丢设备风控头 |
+| **glm-5.4 元数据** | effort 兜底表补 `glm-5.4`（low/high/max，默认 high），上下文兜底表补 1M/131072；GLM 思考字段（`clear_thinking`/`adaptive`/`enable_thinking`/空串 `reasoning_effort`）透传 |
+| **清空更新代理/镜像前缀** | 配置页「更新代理」「资产下载镜像前缀」留空保存即清掉（`CLEARABLE_CFG` 加入两字段，issue #399） |
+
