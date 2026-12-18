@@ -38,7 +38,7 @@ const ClientUA = "CLI/" + ClientVersion + " CodeBuddy/" + ClientVersion
 // CLI 段 = 该包 cli/package.json 的 @genie/agent-cli，**随包走**。
 //
 // 2026-12-15 按官方最新分发包重采：
-//   国内 5.13.1：install-manifest appVersion = 5.13.1，cli/product.json genieVersion = 5.13.1，
+//   国内 5.13.2：install-manifest appVersion = 5.13.2，cli/product.json genieVersion = 5.13.2，
 //     cli/package.json @genie/agent-cli = 2.185.0；
 //   国际 5.12.5：install-manifest appVersion = 5.12.5，cli/product.json genieVersion = 5.12.5，
 //     cli/package.json @genie/agent-cli = 2.181.0（CLI 未跟版）。
@@ -47,7 +47,7 @@ const ClientUA = "CLI/" + ClientVersion + " CodeBuddy/" + ClientVersion
 // （`workbuddy-ai/<ver> workbuddy-ai/<ver> CLI/<cli>`），版本段按当前包走。
 // 旧值 5.9.4 / 2.165.0 来自 2026-10-30 的旧分发包，已过期。
 const (
-	ClientVersionWorkBuddyCN  = "5.13.1"
+	ClientVersionWorkBuddyCN  = "5.13.2"
 	ClientVersionWorkBuddyGL  = "5.12.5"
 	ClientVersionBuiltinCLICN = "2.185.0"
 	ClientVersionBuiltinCLIGL = "2.181.0"

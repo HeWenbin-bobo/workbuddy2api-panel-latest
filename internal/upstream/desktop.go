@@ -49,24 +49,24 @@ const (
 	// **按 realm 分开**（2026-10-30 双版本抓包实测）：两版上报的版本三元组不同，
 	// 且 commit/releaseDate 是打包期常量、无法从版本号推导：
 	//
-	//	CN 5.13.1    ideVersion 5.13.1 commit 61cd03a9… releaseDate 1796898248490
+	//	CN 5.13.2    ideVersion 5.13.2 commit 396a5079… releaseDate 1797426483995
 	//	global 5.12.5 ideVersion 5.12.5 commit fa32a818… releaseDate 1797266420316
 	//
-	// CN 三元组 2026-12-15 按官方 5.13.1 分发包重采（来源同旧值口径：cli/product.json 的
+	// CN 三元组 2026-12-19 按官方 5.13.2 分发包重采（来源同旧值口径：cli/product.json 的
 	// genieVersion / commit / date）：
-	//   genieVersion = 5.13.1
-	//   commit       = 61cd03a9f38abd03b26b467a1606cd7ee9ebdf1b
-	//   date         = 2026-12-10T10:24:08.490Z → 1796898248490
+	//   genieVersion = 5.13.2
+	//   commit       = 396a5079cb16c7d9d49ab5d5883f41eebff8c92c
+	//   date         = 2026-12-16T13:08:03.995Z → 1797426483995
 	//
-	// 旧值（5.11.3：ecace0f7… / 1794502169764）来自 5.11.3 分发包；再旧的 5.9.3
-	// 三元组来自真机 /v2/report 的 7 条事件。新值只有静态证据（未抓 5.13.1 的包上报），
+	// 旧值（5.13.1：61cd03a9… / 1796898248490）来自 5.13.1 分发包；再旧的 5.9.3
+	// 三元组来自真机 /v2/report 的 7 条事件。新值只有静态证据（未抓 5.13.2 的包上报），
 	// releaseDate 取 product.json 的 date 而非报告事件值，两者历史上相差 ~5s。
 	//
 	// 此前不分档、恒用 global 的三元组，等于给每个国内号都盖了国际版的包指纹
 	// （版本号与安装清单自相矛盾），是最容易被设备侧写识破的一处。
-	desktopVersionCN         = "5.13.1"
-	desktopCommitCN          = "61cd03a9f38abd03b26b467a1606cd7ee9ebdf1b"
-	desktopReleaseDateCN     = int64(1796898248490)
+	desktopVersionCN         = "5.13.2"
+	desktopCommitCN          = "396a5079cb16c7d9d49ab5d5883f41eebff8c92c"
+	desktopReleaseDateCN     = int64(1797426483995)
 	// global 三元组 2026-12-15 按官方国际版 5.12.5 分发包**静态**重采
 	// （来源同 CN：cli/product.json 的 genieVersion / commit / date）：
 	//   ideVersion  = 5.12.5

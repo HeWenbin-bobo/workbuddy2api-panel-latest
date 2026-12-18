@@ -21,12 +21,12 @@ const (
 	// 取值来源：官方分发包 resources/install-manifest.json（appVersion）+ cli/product.json
 	// （genieVersion）+ cli/package.json（内置 @genie/agent-cli 版本，即 UA 的 CLI 段）。
 	//
-	//	国内版 WorkBuddy      5.13.1 / CLI 2.185.0（endpoint www.workbuddy.cn）
+	//	国内版 WorkBuddy      5.13.2 / CLI 2.185.0（endpoint www.workbuddy.cn）
 	//	国际版 WorkBuddy AI   5.12.5 / CLI 2.181.0（endpoint www.workbuddy.ai）
 	//
 	// 2026-12-15 按官方最新分发包重采（以下历史段落中的旧版本号仅作历史记录）：
-	//   国内 5.13.1：install-manifest appVersion = 5.13.1；cli/product.json genieVersion = 5.13.1
-	//     （commit 61cd03a9…、date 2026-12-10T10:24:08.490Z）；cli/package.json
+	//   国内 5.13.2：install-manifest appVersion = 5.13.2；cli/product.json genieVersion = 5.13.2
+	//     （commit 396a5079…、date 2026-12-16T13:08:03.995Z）；cli/package.json
 	//     @genie/agent-cli version = 2.185.0（CLI 段随包走到 2.185.0）。
 	//   国际 5.12.5：install-manifest appVersion = 5.12.5；cli/product.json genieVersion = 5.12.5
 	//     （commit fa32a818…、date 2026-12-14T16:40:20.316Z、applicationName workbuddy-ai、
@@ -49,7 +49,7 @@ const (
 	// injectClientIdentityHeaders；X-Device-Token 仍不发——取值只有客户端 Turing SDK
 	// 能产，网关没有等价来源，账号配了 device_token 时才由 injectDeviceToken 带上。
 	// 抓包证据与结论见 docs/issue-257-client-identity.md。
-	defaultClientVersionCN     = "5.13.1"
+	defaultClientVersionCN     = "5.13.2"
 	defaultClientVersionGlobal = "5.12.5"
 	// defaultCliVersion* 出站 UA 中 `CLI/<ver>` 段版本 = 各分发包内置的 @genie/agent-cli，
 	// **随包走、不是一个全局值**。当前 CN 5.13.1 带 2.185.0、GL 5.12.5 仍带 2.181.0，
