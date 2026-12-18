@@ -1003,7 +1003,9 @@ func main() {
 		ForTicks:         cfg.Alerting.ForTicks,
 		ClearTicks:       cfg.Alerting.ClearTicks,
 		SendResolve:      cfg.Alerting.SendResolve,
-	}, alertSource{pool: p, h: gw})
+		PoolPctThreshold: cfg.Alerting.PoolPctThreshold,
+		PoolPctModels:    cfg.Alerting.PoolPctModels,
+	}, alertSource{pool: p, h: gw, modelLimits: modelLimits})
 	switchAlert = mon.Notify
 	// 认证债务审计：5 分钟一次，状态变化才打日志/推送。重登、封禁、RT 失效倒计时
 	// 都从这里出，不再要求运维盯面板。
