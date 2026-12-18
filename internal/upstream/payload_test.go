@@ -993,3 +993,63 @@ func TestPrepareBodyDropsClientOnlyFields(t *testing.T) {
 		t.Fatalf("其余字段被误伤: %v", obj)
 	}
 }
+
+// ── normalizeToolList（对照 hub normalize_tools） ──────────────────────────
+
+func TestNormalizeToolListFiltersInvalidAndBareTools(t *testing.T) {
+	body := `{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[` +
+		`{"type":"function","function":{"name":"ok_tool"}},` +
+		`{"type":"function","function":{"name":"bad.name"}},` + // 点号非法
+		`{"type":"function","function":{"name":"ok_tool"}},` + // 重名
+		`{"type":"web_search"},` + // 裸服务端工具（无 name / function）
+		`{"type":"function","function":{"name":"` + strings.Repeat("a", 65) + `"}}]}` // 超 64 字符
+	out := PrepareBodyOptWithEfforts([]byte(body), false, nil)
+	var obj map[string]any
+	if err := json.Unmarshal(out, &obj); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	tools, ok := obj["tools"].([]any)
+	if !ok || len(tools) != 1 {
+		t.Fatalf("tools=%v, want 只保留 ok_tool 一个", obj["tools"])
+	}
+	if name := tools[0].(map[string]any)["function"].(map[string]any)["name"]; name != "ok_tool" {
+		t.Fatalf("kept tool name=%v want ok_tool", name)
+	}
+}
+
+func TestNormalizeToolListAllDroppedRemovesToolsAndChoice(t *testing.T) {
+	body := `{"model":"m","messages":[{"role":"user","content":"hi"}],"tool_choice":"auto",` +
+		`"tools":[{"type":"web_search"},{"type":"function","function":{"name":"bad.name"}}]}`
+	out := PrepareBodyOptWithEfforts([]byte(body), false, nil)
+	var obj map[string]any
+	if err := json.Unmarshal(out, &obj); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if _, ok := obj["tools"]; ok {
+		t.Fatalf("tools 应被删除: %v", obj["tools"])
+	}
+	if _, ok := obj["tool_choice"]; ok {
+		t.Fatalf("tool_choice 应被删除: %v", obj["tool_choice"])
+	}
+}
+
+func TestNormalizeToolListMigratesLegacyFunctions(t *testing.T) {
+	body := `{"model":"m","messages":[{"role":"user","content":"hi"}],` +
+		`"functions":[{"name":"legacy_fn","parameters":{"type":"object","properties":{}}}]}`
+	out := PrepareBodyOptWithEfforts([]byte(body), false, nil)
+	var obj map[string]any
+	if err := json.Unmarshal(out, &obj); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if _, ok := obj["functions"]; ok {
+		t.Fatalf("functions 应迁移为 tools 后删除")
+	}
+	tools, ok := obj["tools"].([]any)
+	if !ok || len(tools) != 1 {
+		t.Fatalf("tools=%v, want 1 个迁移来的工具", obj["tools"])
+	}
+	fn := tools[0].(map[string]any)["function"].(map[string]any)
+	if fn["name"] != "legacy_fn" {
+		t.Fatalf("migrated name=%v", fn["name"])
+	}
+}

@@ -170,6 +170,7 @@ func prepareBodyOptSess(src []byte, sanitize, brandGlobal bool, efforts map[stri
 		obj["stream_options"] = map[string]any{"include_usage": true}
 	}
 	normalizeToolChoice(obj)
+	normalizeToolList(obj)
 	normalizeToolPatterns(obj)
 	normalizeRoles(obj)
 	normalizeImageURL(obj)
@@ -734,6 +735,67 @@ func normalizeToolChoice(obj map[string]any) {
 	default:
 		delete(obj, "tool_choice")
 	}
+}
+
+// normalizeToolList 出站前整理 tools 列表（对照 hub wb_classic_tools.py normalize_tools）：
+//   - 根级旧 `functions` 字段迁移为 tools（客户端仍发旧形态时上游只认 tools）；
+//   - 裸服务端工具声明（如 {"type":"web_search"}，无 function 对象）丢弃——
+//     上游按 Go 强类型校验，缺 function.name 整包 400 / 11133；
+//   - 工具名不匹配 ^[A-Za-z0-9_-]{1,64}$ 或重名的丢弃（不改名：改名会让模型发出的
+//     tool_calls 名与客户端已知的对不上）；全部丢光时连 tools/tool_choice 一起删。
+//
+// 只在 tools 形态是 Chat 标准 tools[] 时动；Responses 的托管工具已在 server 层
+// splitHostedTools 拆走，不会落到这里。
+var toolNameValidRe = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
+func normalizeToolList(obj map[string]any) {
+	if raw, ok := obj["functions"]; ok {
+		if _, hasTools := obj["tools"]; !hasTools {
+			if list, ok := raw.([]any); ok {
+				tools := make([]any, 0, len(list))
+				for _, f := range list {
+					if fm, ok := f.(map[string]any); ok {
+						tools = append(tools, map[string]any{"type": "function", "function": fm})
+					}
+				}
+				obj["tools"] = tools
+			}
+		}
+		delete(obj, "functions")
+	}
+	rawTools, ok := obj["tools"].([]any)
+	if !ok {
+		return
+	}
+	valid := make([]any, 0, len(rawTools))
+	seen := make(map[string]bool, len(rawTools))
+	for _, raw := range rawTools {
+		tool, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		// 名字：Chat 形态在 function.name；裸形态（{"name":..,"parameters":..}）在顶层。
+		// 两者都没有 = 裸服务端工具声明（{"type":"web_search"}）：上游按 Go 强类型校验
+		// 缺 function.name 整包 400 / 11133，丢弃。
+		var name string
+		if fn, ok := tool["function"].(map[string]any); ok {
+			name, _ = fn["name"].(string)
+		} else {
+			name, _ = tool["name"].(string)
+		}
+		name = strings.TrimSpace(name)
+		if !toolNameValidRe.MatchString(name) || seen[name] {
+			continue
+		}
+		seen[name] = true
+		valid = append(valid, tool)
+	}
+	if len(valid) > 0 {
+		obj["tools"] = valid
+		return
+	}
+	delete(obj, "tools")
+	delete(obj, "tool_choice")
 }
 
 // normalizeToolPatterns 归一化 tools 子树里 pattern 的非标准转义 `\_`（→ `_`）。
