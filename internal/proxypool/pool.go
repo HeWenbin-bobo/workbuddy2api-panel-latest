@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -240,6 +241,24 @@ type SwitchSummary struct {
 	BlockedNoCapacity  int `json:"blocked_no_capacity"`
 	BlockedMassOutage  int `json:"blocked_mass_outage"`
 	BlockedCountry     int `json:"blocked_country"`
+	// BlockedSamples 本轮真正被阻塞的账号 UID（最多 5 个，稳定排序），只给告警
+	// 展示用，不写盘、不暴露到面板快照。此前告警从 Switches 里挑当天已换线的号，
+	// 会把成功迁走的号误报成阻塞样本。
+	BlockedSamples []string `json:"-"`
+}
+
+// noteBlockedSample 记录一个本轮阻塞账号（去重，最多 5 个，供 SwitchBlockedAlert）。
+func (s *SwitchSummary) noteBlockedSample(uid string) {
+	if uid == "" || len(s.BlockedSamples) >= 5 {
+		return
+	}
+	for _, v := range s.BlockedSamples {
+		if v == uid {
+			return
+		}
+	}
+	s.BlockedSamples = append(s.BlockedSamples, uid)
+	sort.Strings(s.BlockedSamples)
 }
 
 // addBlocked 按 pickBest 的排除原因累计对应分类；原因不明时归 no_candidate。

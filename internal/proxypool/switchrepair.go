@@ -24,7 +24,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"sort"
 	"strings"
 	"time"
 )
@@ -211,6 +210,7 @@ func (m *Manager) RepairSwitches() (switched, skipped int, err error) {
 			best, reason, ok := pickTargetLocked(d, n, load, m.health, m.exit, now, allowOverflow)
 			if !ok {
 				summary.addBlocked(reason)
+				summary.noteBlockedSample(uid)
 				skipped++
 				continue
 			}
@@ -252,12 +252,14 @@ func (m *Manager) RepairSwitches() (switched, skipped int, err error) {
 			rec := d.Switches[uid]
 			if rec.Day == today && rec.Count >= m.subCfg.MaxSwitchPerDay {
 				summary.BlockedCap++
+				summary.noteBlockedSample(uid)
 				skipped++
 				continue
 			}
 			best, reason, ok := pickTargetLocked(d, n, simLoad, m.health, m.exit, now, allowOverflow)
 			if !ok {
 				summary.addBlocked(reason)
+				summary.noteBlockedSample(uid)
 				skipped++ // 无候选：不扣额度（没换成就不能算一次）
 				continue
 			}
@@ -278,6 +280,9 @@ func (m *Manager) RepairSwitches() (switched, skipped int, err error) {
 		}
 		if blocked {
 			summary.BlockedMassOutage += len(unhealthyMoves)
+			for _, mv := range unhealthyMoves {
+				summary.noteBlockedSample(mv.uid)
+			}
 			skipped += len(unhealthyMoves)
 		} else {
 			// 按原负载副本重放一遍 applyMove（applyMove 自己维护 load）。
@@ -307,6 +312,7 @@ func (m *Manager) RepairSwitches() (switched, skipped int, err error) {
 		best, reason, ok := pickTargetLocked(d, n, load, m.health, m.exit, now, false)
 		if !ok {
 			summary.addBlocked(reason)
+			summary.noteBlockedSample("realm:" + realm)
 			skipped++
 			continue
 		}
@@ -632,17 +638,9 @@ func (m *Manager) SwitchBlockedAlert() string {
 	if s.BlockedMassOutage > 0 {
 		parts = append(parts, fmt.Sprintf("大面积故障熔断暂停 %d 个", s.BlockedMassOutage))
 	}
-	// 样本 UID：从当前 Switches 里挑今天有记录的前 5 个（脱敏只给短 UID）。
-	var samples []string
-	switchUIDs := make([]string, 0, len(m.data.Switches))
-	for uid := range m.data.Switches {
-		switchUIDs = append(switchUIDs, uid)
-	}
-	sort.Strings(switchUIDs)
-	for _, uid := range switchUIDs {
-		if len(samples) >= 5 {
-			break
-		}
+	// 样本 UID：本轮真正被阻塞的账号（最多 5 个，脱敏只给短 UID）。
+	samples := make([]string, 0, len(s.BlockedSamples))
+	for _, uid := range s.BlockedSamples {
 		if len(uid) > 12 {
 			uid = uid[:12]
 		}
