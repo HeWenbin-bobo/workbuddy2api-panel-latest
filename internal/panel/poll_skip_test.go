@@ -38,9 +38,11 @@ const ctx = {
   renderAccounts: () => { calls.accounts++; },
   renderModelLocks: () => { calls.locks++; },
   startPolling: () => {},
-  pollAutoRefresh: true, pollIntervalMs: 5000, updateData: null,
+  renderHolds: () => {},
+  updateData: null,
 };
 vm.createContext(ctx);
+vm.runInContext("let pageHidden = false; let pollIntervalMs = 5000; let pollAutoRefresh = true;", ctx);
 vm.runInContext(src.slice(s, e), ctx);
 
 (async () => {
