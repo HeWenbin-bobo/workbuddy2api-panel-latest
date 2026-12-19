@@ -18,7 +18,14 @@
 | 参考了哪些外部实现、各自贡献了什么 | 「参考上游与借鉴来源」（`misakano7545/workbuddy2api-panel` 与 `niyouqianma/workbuddy2api-hub`） |
 | 验证 / 起服务 / 跑测试 | 「验证与验收」（Docker、node、GOPROXY、浏览器冒烟的具体命令与坑） |
 
-> **当前基线**：Go 1.26.10，全部包跑 `go build ./...` + `go test ./...`（2026-12-18 计数：556 个 `*_test.go`、33 个测试包、845 个跟踪文件；以后写新文件后按 `git ls-files '*_test.go' | wc -l` 与 `git ls-files '*_test.go' | xargs -n1 dirname | sort -u | wc -l` 更新，别沿用过时数字）。执行事实以当前代码为准；历史记录用于追溯，不用旧结果替代本轮验收。
+> **当前基线**：Go 1.26.10，全部包跑 `go build ./...` + `go test ./...`（2026-12-19 计数：572 个 `*_test.go`、33 个测试包、863 个跟踪文件；以后写新文件后按 `git ls-files '*_test.go' | wc -l` 与 `git ls-files '*_test.go' | xargs -n1 dirname | sort -u | wc -l` 更新，别沿用过时数字）。执行事实以当前代码为准；历史记录用于追溯，不用旧结果替代本轮验收。
+
+> **12-19 本轮（`check/upstream-2026-12-19` → merge `9e1638a` 已合 main 并推送；调研分支 `research/upstream-fusion-2026-12-19`）**：
+> - **真 merge 上游**：把 `upstream/main`（`117210a`，相对上次基线 `6cc1616` 共 59 个提交）**真正 merge** 进 main（merge commit `9e1638a`，父 `06b40ec` + `117210a`），`git rev-list --left-right --count main...upstream/main` 从 `65 59` 变为 `76 0`，GitHub compare 显示 ahead 76 / behind 0，**消除「59 commits behind」横幅**。此前只 cherry-pick 等价内容永远不减 behind（git 只看祖先关系）。
+> - **35 个冲突文件逐个解决**：保留本地实现——请求级脱敏会话（`redact.go`/`redact_test.go`/`sse.go`/`payload.go`/`payload_test.go`，上游是进程级全局表）、CN 5.13.2 指纹与 5 个身份测试（`headers.go`/`desktop.go`/`loginsite.go`/`client_identity_test.go`/`cn_contract_test.go`/`fingerprint_test.go`/`ua_family_test.go`/`useragent_test.go`）、11115/11-128/promptRetryUID 重试链（`handler.go`）、本地主题三态 `TestAppJSThemeCycle`；取上游——`toolonly_enabled`、`expiring_today_first`、`codexmodels.go`、`aftertools.go`、`responses.go` phase/唯一 ID、付费变体去重、`restartRequiredFields` 的 `maps.Equal`/`slices.Equal`、`app.js` 的 `decimate`/侧栏收起/模型规则到期同步、修好的 `TestAppJSTopLevelSmoke`（去掉 `has(){return true}` Proxy）与 `TestAppJSTokenUnitToggle`。
+> - **语义冲突修正（关键）**：① 上游 `NoteModelCost` 的 `if tokens <= 0 { return }` 被合并带进来，`TestNoteModelCostZeroTokensStillDeducts` 变红——删掉该 return，恢复本仓 H-6（tokens=0 仍写 0 单价 modelCost 条目 + 扣余额，见踩坑 27）；② 上游 11153 分支的 `acct.Nickname` 直读改成 `NicknameValue()`；③ 上游 `internal/server/models_stale_test.go` 的 `var calls int` 在两个并发 goroutine 里 `calls++`，`-race` 报 DATA RACE——改 `atomic.Int32`；④ 合并把 `frontend_test.go` 的 `encoding/json` 导入与 ThemeCycle 测试弄丢/换成上游 `ThemeThreeState`（本地 app.js 标题文案不同会挂），已恢复本地 ThemeCycle + 导入。
+> - **验收**：Docker `golang:1.26` + node v20.19.2，`go build ./...`、`go vet ./...` 通过；`go test -count=1 -v ./...` **33 包 ok / 0 FAIL / 2930 PASS / 24 SKIP / 80 个 `TestAppJS*`**；`go test -race` 5 个关键包（pool/upstream/panel/scheduler/server）全 ok。**未做**：真机上游账号复测、真实浏览器渲染冒烟（本轮只跑 node 级 `TestAppJS*` + `TestAppJSTopLevelSmoke`）。
+> - **后续调研（`research/upstream-fusion-2026-12-19`，仅文档未改代码）**：直接上游已 100% 融合（behind 0）；上游 4 个未合 `autobot/*` 分支仅剩 `prompt.token_budget` 配置键未接线（`payload.go` 有 `PromptInputLimit`/`trimToTokenBudget` 无调用方）与 `config.forward` 旁路反代（产品决策）；参考仓可借鉴 4 小项（hub `6ed5eed` 的 `/v1/messages` 顶层 `effort`、`cch=` 计费头清洗、SSE 顶层 `credit` 采集，yreidev `10dc388` 的 refreshToken 一次性重放防护）与 3304711297 的 `textParts` 裸字符串。计划见 `.omc/plans/upstream-fusion-improvements-2026-12-19.md`（不入库）。
 
 > **12-18 本轮（`feat/proxy-pool-improvement-2026-12-17` 分支，已合 main）**：按 `.omc/plans/upstream-hub-fusion-plan-2026-12-18.md` 的优先级实施第 1~3 批共 12 项：
 > - **直接上游 4 项**：U-1 `f234340`（清空更新代理/镜像前缀保存即生效：`CLEARABLE_CFG` 加 `update_proxy`/`update_mirror` + 提示）；U-2 `86a8d5f`/`6acb9fa`（积分到期前 3 天主动提醒：`scheduler.checkCreditExpiryReminders` 挂 `runBalanceRefresh` 的 `wg.Wait()` 后，D-3~D-1、9 点后、同批最多 3 次、落盘 `credit-reminders.json`、经 `sch.SetNotifier(mon.Notify)` 走 alerting webhook）；U-3 `8b4682e`（`alert.pool_pct_high` 规则 + `alerting.pool_pct_threshold`/`pool_pct_models` + `WB2A_ALERTING_POOL_PCT_*` env + 飞书/Lark webhook 自动转 text 格式）；U-4 `3e19b9d`（AutoBot `WITHDRAWN_TASK_CODES`/`withdrawn_hit`/`withdrawn_brief`，分析材料附已下架清单、`finish` 扫 diff 新增行驳回死任务码）。
@@ -71,6 +78,7 @@
 - 慢上传可见性 / 在途名额释放 `internal/server/bodylimit.go` + `slotlease_test.go`（hub #813/#818）；`responses.go` 续读缩进对齐 hub 同名修复；流式 Clash YAML 订阅解析（hub PR #858 同类缺陷）。
 - 媒体保留线 / 出站字段清理 / 异常收尾 / 裸 500 不 `NoteError` / `WWW-Authenticate` 诊断头等 12-16 批次（提交 `3cd9f52`，见「当前进度」）。
 - 12-17 融合批次：托管 web_search 开关 `features.hosted_web_search_enabled`（上游 `13f2f63` / #396）、事件页 off 说明与推理筛选（`cc8fb0c` / #393）、到期提醒三档（PR #385）、账号池多选批量暂停/恢复（PR #386 + `b242c71` 列序）、出站 prompt 双向脱敏（`a3123b8` / #378，`internal/upstream/redact.go`）；对照 hub #163 补 `/v1/responses` 标准历史项兼容（`function` role、`reasoning_text`/`refusal`）；对照 hub #158 给 `NoteModelCost` 加单次 credit 异常值上限（>5000 忽略）。**B1 调研结论（不改代码）**：`3304711297/workbuddy2api` 的 12 项审计缺陷对本仓无新增可移植项（B-02 分域连坐已按 realm 实现、B-03 11140 rate-limiting 已落 softRate、B-04/B-06 对应机制本仓不存在或已用 `time.Time` 统一）；`bluechonk/modelmux` #472 的「连接层失败不计账号连败」本仓已由 `egress.go` 出口级归因覆盖；其「睡眠唤醒跳一轮」只对本地常驻桌面进程有意义，本仓余额刷新 ticker 在服务端/容器部署下不适用（仅 Windows 桌面场景可后续考虑）。
+- **12-19 调研（`research/upstream-fusion-2026-12-19`，仅文档未改代码）**：直接上游已 100% 融合（behind 0）；上游 4 个未合 `autobot/*` 分支仅剩 `prompt.token_budget` 配置键未接线（`payload.go` 已有 `PromptInputLimit`/`trimToTokenBudget` 无调用方）与 `config.forward` 旁路反代（产品决策）；hub `6ed5eed` 可借鉴 `/v1/messages` 顶层 `effort`、`cch=` 计费头清洗、SSE 顶层 `credit` 采集；yreidev `10dc388` 的 refreshToken 一次性重放防护（立即落盘 + 12153 回读磁盘）；3304711297 的 `textParts` 裸字符串。**不取**：hub 403/11140 改 12h 冷却（本地 11140 = 硬禁用，四层风控语义）、`?key=` 查询参数（只认 Bearer，安全取舍）、`strict_settlement`（本仓无 SQLite 账本锁）。计划见 `.omc/plans/upstream-fusion-improvements-2026-12-19.md`。
 - 12-18 融合批次（第 1~3 批，见「当前进度」）：`IsRefreshThrottled` 频控不计死（hub / wb-desktop `04042c9`）、refresh 频控 5 分钟重试、11-128 通道风控等 1.6s 同号重发（hub / wb-desktop）、429 `X-RateLimit-Reset(-At)` 头（hub #720）、`normalizeToolList` 工具名/裸工具/旧 `functions` 整理（hub `normalize_tools`）、11115 裁剪重试与 token 估算（hub `context_budget.py`）、导出 `device_token`（jiangwanying 分支）、`glm-5.4` 元数据（hub #162）；上游 `f234340` / `86a8d5f`（PR #361）/ `8b4682e`（#400）/ `3e19b9d`（PR #357）。完整调研与优先级表在 `.omc/plans/upstream-hub-fusion-plan-2026-12-18.md`（该目录被 `.gitignore` 覆盖，不入库）。
 
 **吸收纪律**：hub 的实现是 Python/另一套架构，吸收时**按本仓 Go 架构重写并补回归测试**，不直接搬运；引用处写明 hub 的 issue/PR 号或文件名便于追溯。新增「参考上游」只在 `AutoBot.yml` 的 `repos` 清单里登记，**不**新增 git remote（`upstream` 只指向 `misakano7545/workbuddy2api-panel`，避免 `git fetch upstream` 拉错仓）。
@@ -130,7 +138,7 @@
 
 ### 文件分类与仓库整洁
 
-2026-12-18 复查：**根目录只剩 16 个被跟踪文件 + 3 个被 `.gitignore` 覆盖的运行目录**（`.omc/`、`.idea/`、`.remember/`），之前散落在根目录的 `wb2api-panel-proxy-pool-improvement-plan.md`（被 `*.md` 忽略的计划稿）已移进 `.omc/plans/`（运行态目录，不入库）；`scripts/__pycache__/` 已删；新增的 5 个测试文件都按同包 `xxx_test.go` 放在 `internal/{alert,server,upstream}/`。2026-12-16 复查结论继续有效：**现有目录分类仍然合理，源码包一个都没动**——`internal/` 765 个文件、`cmd/` 41 个按职责分包（全仓 845 个跟踪文件），移动只会制造巨大 diff 并打断上游合并。真正要管的是**新产生的文件落在哪**：
+2026-12-19 复查：**根目录仍是 16 个被跟踪文件 + 3 个被 `.gitignore` 覆盖的运行目录**（`.omc/`、`.idea/`、`.remember/`）；未跟踪文件为空（`git ls-files --others --exclude-standard`）；本轮只新增文档（`.omc/plans/` 下 2 份计划稿，被忽略不入库）与 `AGENTS.md`/`README.md` 更新，**没有新增源码文件、没有移动任何源码包**。`internal/` 785 个文件、`cmd/` 41 个按职责分包（全仓 863 个跟踪文件、572 个 `*_test.go`、33 个测试包），移动只会制造巨大 diff 并打断上游合并。真正要管的是**新产生的文件落在哪**：
 
 | 类别 | 应该放哪 | 禁止 |
 |---|---|---|
@@ -152,6 +160,8 @@ git ls-files --others --exclude-standard   # 未跟踪文件：空才算干净
 
 发现临时产物时**先看清是什么再处理**：2026-12-18 复查把根目录的忽略计划稿移进 `.omc/plans/`、删掉 `scripts/__pycache__/`，未跟踪文件只剩本轮要提交的 5 个新测试——「整理」不等于必须挪动东西，更不允许把历史备份回搬进工作区（见「通用协作与交付纪律」）。
 
+2026-12-19 复查：工作区无未跟踪文件；`.omc/artifacts/workbuddy-5.13.2`（1.8G 解包产物）属被忽略的运行态目录，按「先看清再处理」原则未删（它是客户端指纹跟版的静态取证素材）；`scripts/__pycache__` 不存在。计划稿统一在 `.omc/plans/`：`upstream-fusion-plan-2026-12-19.md`（调研）、`upstream-fusion-improvements-2026-12-19.md`（待实施改进计划），均被 `.gitignore` 覆盖、不入库。
+
 ### 账号文件命名约定（热重载的硬前提）
 
 `internal/auth` 只认**文件名匹配 `workbuddy*.json`** 的账号文件（`auth.LoadDirReport` 里 `filepath.Match("workbuddy*.json", ...)`）。其余名字**会被静默忽略**：账号目录热重载会报告 `files:0` 并「成功」返回，看起来一切正常但一个号都没加载。外部脚本往 `auths/` 同步账号时必须遵守这个命名；排查「号导入后没进池」先看文件名。
@@ -162,6 +172,7 @@ git ls-files --others --exclude-standard   # 未跟踪文件：空才算干净
 
 - 未经明确确认不执行 `git commit/tag/push`；`reset/rebase`、强推和删除历史必须明确指示。提交前检查 `git status` 与 `git diff --cached`。
 - 提交信息沿用本仓惯例：`<type>(<scope>): 中文描述`（`feat/fix/chore/test`，scope 如 `panel`/`pool`/`upstream`/`proxypool`/`autobot`/`server`）；关联 issue 在句尾标 `（issue #N）`。
+- **commit 必须写详细**（用户要求，2026-12-19）：标题之外必须有 body，写清楚「做了什么 / 为什么这样做 / 涉及哪些模块或文件 / 验证方式与结果 / 未验证项（如有） / 风险与回滚」。不要一句话 commit；合并/大改的 body 按条目列关键决策。
 - 在 main 上直接做小修可以，但较大改动或 CI/发布相关改动先开分支验证，再合 main。
 - **验证没做完就不许合 main**：分支上必须把本轮约定的全部验证跑完（编译 / 测试 / `-race` / 端到端冒烟 / 浏览器真实渲染冒烟），**验证报告里不允许出现"未验证项"还照常合并**。写完"未做 X"却仍然合并，等于把 X 的风险推给线上——这条不因为"测试大体都绿了"而豁免。合 main 前把「未验证项」一节再过一遍：有就补做，补不了就明确告诉用户并等其决定。
 
@@ -411,9 +422,9 @@ git push origin "v$VERSION"
 
 ## 踩过的坑（Bug 教训，勿重蹈）
 
-> 编号是历史交叉引用的稳定标识，不因整理而重排。新增教训从当前最大编号 +1 开始（当前下一条为 38）。按函数名、提交号或错误文本全文检索。
+> 编号是历史交叉引用的稳定标识，不因整理而重排。新增教训从当前最大编号 +1 开始（当前下一条为 39）。按函数名、提交号或错误文本全文检索。
 >
-> **分段索引**：1～3 判据同源 / 账号分支｜4～6 鉴权 / 兜底 / 幂等｜7 网络与代理｜8 AutoBot｜9～10 验收假绿（依赖缺失 / ok 不等于做成）｜11～15 并发 / 作用域 / 批量操作与测试有效性｜16～17 随机粒度与判据时效｜18～19 指针字段与文案一致性｜20～22 配置校验 / 远程部署 / 代理出口真实性｜23 验证流程（合并前必做项）｜24 协议字段兼容性（对端收尾契约）｜25 本机中文编码（GBK vs UTF-8）｜26 本机代理与浏览器（Tailscale 段绕过）｜27 合并上游的「提前 return」语义回退｜28 真机旁路测试的隔离判据｜29 远端构建与密钥外显（apk 源 / agent 脱敏）｜30 客户端版本跟版（4 处常量 / CN-GL CLI 不同步 / 安装包静态取证）｜31 浏览器冒烟（agent-browser 登录与清理）｜32 选择性吸收上游提交（cherry-pick 冲突与 reset --merge 陷阱）｜33 积分包单位过滤（CapacityUnit=point 资源点包不算积分）｜34 代理池自愈边界（0 值 omitempty / 退役解耦额度 / 熔断 / 手动修复 / 同出口 IP / 多探针 / 按需探测 / 告警桥接）｜35 出站脱敏（请求级会话 / 128 位占位符 / 精确模板豁免 / 变异判据）｜36 出站工具整理（无名占位工具 / 顶层 name 扁平工具 / 裸服务端工具）｜37 本轮验证与浏览器实操（容器装 PyYAML / config API 裸对象 / agent-browser 登录与截图）。
+> **分段索引**：1～3 判据同源 / 账号分支｜4～6 鉴权 / 兜底 / 幂等｜7 网络与代理｜8 AutoBot｜9～10 验收假绿（依赖缺失 / ok 不等于做成）｜11～15 并发 / 作用域 / 批量操作与测试有效性｜16～17 随机粒度与判据时效｜18～19 指针字段与文案一致性｜20～22 配置校验 / 远程部署 / 代理出口真实性｜23 验证流程（合并前必做项）｜24 协议字段兼容性（对端收尾契约）｜25 本机中文编码（GBK vs UTF-8）｜26 本机代理与浏览器（Tailscale 段绕过）｜27 合并上游的「提前 return」语义回退｜28 真机旁路测试的隔离判据｜29 远端构建与密钥外显（apk 源 / agent 脱敏）｜30 客户端版本跟版（4 处常量 / CN-GL CLI 不同步 / 安装包静态取证）｜31 浏览器冒烟（agent-browser 登录与清理）｜32 选择性吸收上游提交（cherry-pick 冲突与 reset --merge 陷阱）｜33 积分包单位过滤（CapacityUnit=point 资源点包不算积分）｜34 代理池自愈边界（0 值 omitempty / 退役解耦额度 / 熔断 / 手动修复 / 同出口 IP / 多探针 / 按需探测 / 告警桥接）｜35 出站脱敏（请求级会话 / 128 位占位符 / 精确模板豁免 / 变异判据）｜36 出站工具整理（无名占位工具 / 顶层 name 扁平工具 / 裸服务端工具）｜37 本轮验证与浏览器实操（容器装 PyYAML / config API 裸对象 / agent-browser 登录与截图）｜38 真 merge 上游消 behind 横幅（-race 抓上游测试 race / 合并冲掉本地测试 / 语义回退再查）。
 
 1. **签到判据两处漂移**（`f6c4a45`）：面板登录入口的签到判据没对齐 `SupportsPersonalGrowth`，同一账号「能不能签到」在 UI 显示和实际执行不一致。**凡「某账号该不该做某事」的判据，只许一份实现，UI 与引擎必须同源。**
 
@@ -486,6 +497,7 @@ git push origin "v$VERSION"
 36. **工具名过滤要兼容「顶层 name 扁平工具」，且既有占位用例会被新规则改掉**（2026-12-18，H-3 `normalizeToolList`）：① 第一版只认 Chat 形态 `tools[].function.name`，把 Responses 风格/裸 `{"type":"function","name":...}` 与本地既有 `TestToolsSurviveForClientShapes` 里的扁平声明一起丢光——`tools_survive_test.go` 当场变红。正确做法：名字先看 `function.name`，没有就看顶层 `name`（两者都无才视为裸服务端工具丢弃）；只做丢弃、不做改名（改名会让模型发出的 `tool_calls` 名与客户端已知的对不上）。② 过滤规则会改变既有测试夹具的预期：`TestPrepareBodyToolChoiceFunctionObject` 原先的 `tools:[{"type":"function"}]` 是故意不带 `name` 的占位，新规则会丢它，必须把夹具换成真实形状（带合法 `function.name`），而不是放宽过滤。③ 全丢时连 `tool_choice` 一起删——留着指向不存在工具的 `tool_choice` 上游同样拒收。
 
 37. **本轮的容器 / 配置 API / 浏览器实操坑**（2026-12-18）：① 容器里跑 `scripts/autobot_test.py` 不能靠 stub：`autobot.py` 顶层 `import yaml`，`golang:1.26` 镜像无 pip；`apt-get update -qq && apt-get install -y -qq python3 python3-yaml` 在 Debian 官方源下可用（Python 3.13.5 + PyYAML 6.0.2），装完 4 条自检全过。② `POST /panel/api/config` 的 body 是**裸配置对象**（不是 `{"config":{...}}` 包一层）；包一层时后端 `json.Unmarshal(raw, &incoming)` 解出空 `incoming`，`mergeConfigMaps(cur, incoming)` 保留旧值 → 保存返回 200 但回读不变——很容易被当成「保存没生效」的 bug。③ agent-browser 操作面板：`open` 首次启动可能超过 180s 才返回（`get url` / `snapshot` 已可用），命令会被转到后台，别重复开；登录用 `fill` + `click 进入`，然后 `console --clear` + `errors --clear` + `reload` 复检 0 错误；`eval` 里连续点击 `document.querySelectorAll('.nav a')` 后立刻读 `hidden` 可能只看到最后一个 view，要**逐项 click 后立即读该 view 的 hidden**（或逐项 eval）才准；`screenshot` 目标目录不存在会报 `os error 3`，先 `mkdir -p`。④ `wb2api-panel-proxy-pool-improvement-plan.md` 这类计划稿被 `.gitignore` 的 `*.md` 覆盖，不要留在根目录——归到 `.omc/plans/`（整个 `.omc/` 也被忽略，不入库）。⑤ `gofmt` 校验要先把文件 `sed 's/\r$//'` 到容器 `/tmp` 再跑；新增的 map 条目若让 gofmt 报列对齐（如 `effort_catalog.go` 加 `glm-5.4` 后 key 宽度变化），要按 gofmt 结果调注释位置而不是忽略。
+38. **「选择性吸收」永远消不掉 GitHub 的 behind 横幅，只有真 merge 才行**（2026-12-19，`9e1638a`）：本仓长期 cherry-pick / 手写等价吸收上游，但 `git rev-list --left-right --count main...upstream/main` 始终是 `65 59`——git 只看祖先关系，内容等价不算。用户要求消横幅后，在 `check/upstream-2026-12-19` 上 `git merge --no-ff --no-commit upstream/main`（`117210a`，59 个提交），35 个冲突文件逐个解，ff-only 合 main 并 push，compare 变为 ahead 76 / behind 0。**同类教训**：① 冲突解完跑 `-race`——上游 `internal/server/models_stale_test.go` 的 `var calls int` 在两个并发 goroutine 里 `calls++`，普通测试全绿、`-race` 才报 DATA RACE，改 `atomic.Int32`；② 冲突解完看 `go vet`/编译——合并把 `frontend_test.go` 的 `encoding/json` 导入与本地 `TestAppJSThemeCycle` 弄丢/换成上游 `ThemeThreeState`（本地 app.js 的 title 文案不同会挂），恢复本地测试与导入；③ 上游新增的 early return 又一次回退本地 H-6（见踩坑 27，`NoteModelCost` 的 `if tokens <= 0 { return }` 被合并带进来，`TestNoteModelCostZeroTokensStillDeducts` 变红，删掉恢复）；④ 上游 11153 分支 `acct.Nickname` 直读改 `NicknameValue()`。**合并流程补充**：解完冲突先 `go build ./...` + `go vet ./...` + `go test -count=1 ./...` + `go test -race` 关键包，再 ff-only 合 main；合并提交信息写清「保留哪些本地实现 / 取哪些上游 / 语义冲突修了哪几处 / 验证数字」。
 
 ## 用户偏好
 
