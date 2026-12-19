@@ -198,6 +198,11 @@ type continueReader struct {
 	// 跨段累计值在第二段会把第一段的思考也算进来，比率就失真了。
 	segCompletion float64
 	segThink      float64
+	// segFrameCredit/hasSegFrameCredit 本段 SSE chunk 顶层 credit（不在 usage 内，
+	// hub 6ed5eed）的最大合法值：非法值覆盖先前值（与 usage.credit 同口径）；段结束
+	// （flushSegUsage / billedUsage）时并入 segUsage 与 r.usage 的 credit。
+	segFrameCredit    float64
+	hasSegFrameCredit bool
 
 	// budgetFloor 本轮生效档位对应的输出预算下限（upstream.MinOutputBudget）。
 	// 续写/救援段的 max_tokens 至少是它：那些段从原始 body 重建、又常关掉思考，
@@ -406,6 +411,9 @@ func (r *continueReader) frame(payload string) {
 		r.emit(payload)
 		return
 	}
+	// SSE chunk 顶层 credit（不在 usage 内，hub 6ed5eed）：逐帧记录最大合法值，
+	// 段结束时并入 usage（见 applySegFrameCredit）。放在 error 分支之后：错误帧不计费。
+	r.collectFrameCredit(obj)
 	if id, ok := obj["id"].(string); ok && id != "" && r.id == "" {
 		r.id = id
 	}
@@ -413,14 +421,16 @@ func (r *continueReader) frame(payload string) {
 	// 避免 usage 双发（本层末尾会合成一条总计帧），同时兼容与 finish/delta
 	// 同帧的「bundled usage」形态（剥掉后内容照常透传）。
 	hasUsage := false
+	rebuilt := false
 	if u, ok := obj["usage"].(map[string]any); ok {
 		r.mergeUsage(u)
 		r.noteSegmentUsage(u)
+		delete(obj, "usage")
+		rebuilt = true
 		hasUsage = true
 	}
 	deltaNonEmpty := false
 	hiddenContentOnly := false
-	rebuilt := false
 	if chs, ok := obj["choices"].([]any); ok && len(chs) > 0 {
 		if c, ok := chs[0].(map[string]any); ok {
 			if d, ok := c["delta"].(map[string]any); ok {
@@ -467,10 +477,6 @@ func (r *continueReader) frame(payload string) {
 				r.finish = fr
 			}
 		}
-	}
-	if hasUsage {
-		delete(obj, "usage")
-		rebuilt = true
 	}
 	if rebuilt {
 		if raw, err := json.Marshal(obj); err == nil {
@@ -677,12 +683,33 @@ func (r *continueReader) parseThinking() {
 }
 
 // billedUsage 本请求各段 usage 的纯求和（记账口径，见 billed 字段），含还没结束的当前段；
-// 没有任何 usage 时为 nil。
+// 没有任何 usage 时为 nil。当前段有顶层 credit 尚未 flush 时先折算进 segUsage（不改状态）。
 func (r *continueReader) billedUsage() map[string]any {
-	if r.segUsage == nil {
+	if r.segUsage == nil && !r.hasSegFrameCredit {
 		return r.billed
 	}
-	return sumUsage(sumUsage(nil, r.billed), r.segUsage)
+	seg := r.segUsage
+	if r.hasSegFrameCredit {
+		if seg == nil {
+			seg = map[string]any{}
+		} else {
+			seg = cloneUsageForBilling(seg)
+		}
+		cur, ok := seg["credit"].(float64)
+		if !ok || r.segFrameCredit > cur {
+			seg["credit"] = r.segFrameCredit
+		}
+	}
+	return sumUsage(sumUsage(nil, r.billed), seg)
+}
+
+// cloneUsageForBilling 浅拷贝一层 usage map（嵌套 map 不深拷：调用方只改顶层 credit 键）。
+func cloneUsageForBilling(u map[string]any) map[string]any {
+	out := make(map[string]any, len(u)+1)
+	for k, v := range u {
+		out[k] = v
+	}
+	return out
 }
 
 // sumUsage 把 u 的数字叶子逐项加进 acc 并返回（acc 为 nil 时新建，不改 u）。
@@ -1217,6 +1244,62 @@ func (r *continueReader) mergeUsage(u map[string]any) {
 	r.segUsage = mergeUsageInto(r.segUsage, u)
 }
 
+// collectFrameCredit 记一帧 SSE chunk 顶层 credit（不在 usage 内，hub 6ed5eed）：
+// 合法（有限、非负）取本段最大；非法值覆盖先前值（与 usage.credit 同口径）。
+func (r *continueReader) collectFrameCredit(obj map[string]any) {
+	raw, exists := obj["credit"]
+	if !exists || raw == nil {
+		return
+	}
+	fc, ok := raw.(float64)
+	if !ok || !validUsageCredit(fc, true) {
+		r.hasSegFrameCredit = false
+		r.segFrameCredit = 0
+		return
+	}
+	if !r.hasSegFrameCredit || fc > r.segFrameCredit {
+		r.segFrameCredit = fc
+	}
+	r.hasSegFrameCredit = true
+}
+
+// applySegFrameCredit 把本段顶层 credit 并入 segUsage 与客户端可见合计 r.usage：
+// 段内已有 usage.credit 且 >= 顶层 credit 时保留 usage.credit；否则用顶层 credit
+// 覆盖，并把差额（顶层值 − usage 值）加进 r.usage 的 credit（r.usage 是跨段求和口径，
+// 不能重复加）。
+func (r *continueReader) applySegFrameCredit() {
+	if !r.hasSegFrameCredit {
+		return
+	}
+	cur, hasCur := 0.0, false
+	if r.segUsage != nil {
+		cur, hasCur = r.segUsage["credit"].(float64)
+	}
+	if hasCur && cur >= r.segFrameCredit {
+		return
+	}
+	add := r.segFrameCredit
+	if hasCur {
+		add -= cur
+	}
+	if r.segUsage == nil {
+		r.segUsage = map[string]any{}
+	}
+	r.segUsage["credit"] = r.segFrameCredit
+	if r.usage == nil {
+		r.usage = map[string]any{}
+	}
+	if u, ok := r.usage["credit"].(float64); ok {
+		r.usage["credit"] = u + add
+	} else {
+		r.usage["credit"] = add
+	}
+	// 标来源（hub 6ed5eed 同口径）：credit 来自 usage 之外的上游响应顶层字段。
+	if _, has := r.usage["credit_source"]; !has {
+		r.usage["credit_source"] = "upstream_response"
+	}
+}
+
 // mergeUsageInto 把一个 usage 帧并入 dst 并返回（dst 为 nil 时新建）：prompt 侧取最新值，
 // 其余数字叶子求和，total_tokens 按 prompt+completion 重算（口径见 mergeUsage）。
 func mergeUsageInto(dst, u map[string]any) map[string]any {
@@ -1261,11 +1344,14 @@ func mergeUsageInto(dst, u map[string]any) map[string]any {
 }
 
 // flushSegUsage 段结束：把本段 usage 计入记账合计 billed 并清空。必须在任何换段之前调用。
+// 顶层 credit（collectFrameCredit）在并入前先折算进 segUsage（段内取大值）。
 func (r *continueReader) flushSegUsage() {
+	r.applySegFrameCredit()
 	if r.segUsage != nil {
 		r.billed = sumUsage(r.billed, r.segUsage)
 		r.segUsage = nil
 	}
+	r.segFrameCredit, r.hasSegFrameCredit = 0, false
 }
 
 func sumInto(dst, src map[string]any) {

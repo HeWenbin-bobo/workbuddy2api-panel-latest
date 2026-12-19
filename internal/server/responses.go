@@ -645,7 +645,9 @@ func reasoningItemText(m map[string]any) string {
 	return ""
 }
 
-// textParts 从数组形态的 summary/content 里按序取各 map 项的 text 字段（空 text 跳过）。
+// textParts 从数组形态的 summary/content 里按序取各段的文本：map 项取 text 字段，
+// 裸字符串元素（对照 3304711297/workbuddy2api f9bce79：部分 Responses 客户端的
+// reasoning.summary / content 数组直接放字符串）原样保留；空串跳过，非文本项跳过。
 func textParts(v any) []string {
 	arr, ok := v.([]any)
 	if !ok {
@@ -653,12 +655,15 @@ func textParts(v any) []string {
 	}
 	var parts []string
 	for _, p := range arr {
-		pm, ok := p.(map[string]any)
-		if !ok {
-			continue
-		}
-		if t := asString(pm["text"]); t != "" {
-			parts = append(parts, t)
+		switch pt := p.(type) {
+		case map[string]any:
+			if t := asString(pt["text"]); t != "" {
+				parts = append(parts, t)
+			}
+		case string:
+			if pt != "" {
+				parts = append(parts, pt)
+			}
 		}
 	}
 	return parts

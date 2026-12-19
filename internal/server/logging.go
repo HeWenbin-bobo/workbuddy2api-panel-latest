@@ -158,13 +158,17 @@ type chatStatsReader struct {
 	hasCompletionTokens bool
 	hasTotalTokens      bool
 	// credit 上游末帧 usage.credit（本次真实扣费积分），供成本台账（NoteModelCost）。
-	hasCredit    bool
-	credit       float64
-	cacheHit     int
-	cacheMiss    int
-	hasCache     bool
-	hasCacheHit  bool
-	hasCacheMiss bool
+	hasCredit bool
+	credit    float64
+	// frameCredit SSE chunk 顶层 credit（不在 usage 内，hub 6ed5eed）：取本流最大合法值；
+	// 非法值覆盖先前值（与 usage.credit 同口径）。Credit() 与 usage.credit 取大值。
+	frameCredit    float64
+	hasFrameCredit bool
+	cacheHit       int
+	cacheMiss      int
+	hasCache       bool
+	hasCacheHit    bool
+	hasCacheMiss   bool
 	// thinkTokens 末帧 usage 里的**思考 token 数**（上游把思考算进 completion_tokens：
 	// 实测 completion=100 里 91 是思考）。用于解释「速率看着慢」——Codex 这类高推理档
 	// 流量的 completion 里思考占七到八成，正文只占小头。
@@ -217,8 +221,17 @@ func (s *chatStatsReader) Quota() (model string, percent int, resetAt time.Time,
 	return s.quotaModel, s.quotaPercent, s.quotaReset, s.hasQuota
 }
 
-// Credit 返回末帧 usage.credit（本次真实扣费积分）与是否缺失。
-func (s *chatStatsReader) Credit() (float64, bool) { return s.credit, s.hasCredit }
+// Credit 返回本次真实扣费积分与是否缺失：usage.credit 与 SSE chunk 顶层 credit
+// 取大值（顶层 credit 不在 usage 内，见 parseSSELine / hub 6ed5eed）。
+func (s *chatStatsReader) Credit() (float64, bool) {
+	if !s.hasCredit {
+		return s.frameCredit, s.hasFrameCredit
+	}
+	if s.hasFrameCredit && s.frameCredit > s.credit {
+		return s.frameCredit, true
+	}
+	return s.credit, s.hasCredit
+}
 
 // TotalTokens 返回末帧 usage.total_tokens 与是否缺失。
 func (s *chatStatsReader) TotalTokens() (int, bool) { return s.totalTokens, s.hasTotalTokens }
@@ -226,6 +239,7 @@ func (s *chatStatsReader) TotalTokens() (int, bool) { return s.totalTokens, s.ha
 // Usage 返回流式响应中已收到的 token usage 字段。
 func (s *chatStatsReader) Usage() pool.TokenUsageDelta {
 	hit, miss, hasCache := s.Cache()
+	credit, hasCredit := s.Credit()
 	return pool.TokenUsageDelta{
 		HasPromptTokens:     s.hasPromptTokens,
 		PromptTokens:        int64(s.promptTokens),
@@ -236,8 +250,8 @@ func (s *chatStatsReader) Usage() pool.TokenUsageDelta {
 		HasCacheTokens:      hasCache,
 		CacheHitTokens:      int64(hit),
 		CacheMissTokens:     int64(miss),
-		HasCredit:           s.hasCredit,
-		Credit:              s.credit,
+		HasCredit:           hasCredit,
+		Credit:              credit,
 	}
 }
 
@@ -275,6 +289,10 @@ func (s *chatStatsReader) parseSSELine(line string) {
 	}
 	var chunk struct {
 		Error json.RawMessage `json:"error"`
+		// SSE chunk 顶层 credit（不在 usage 内，hub 6ed5eed）：上游在 usage 外给 credit
+		// 的帧不能被忽略，否则记成「未观测」、成本台账少记。先判合法性再采信（与
+		// usage.credit 同口径：非法值覆盖先前值），跨帧取最大合法值。
+		Credit json.RawMessage `json:"credit"`
 		// issue #44：只取 delta.tool_calls 与 finish_reason 两个字段。encoding/json
 		// 会跳过未声明的键（含 content），不为正文分配内存。
 		Choices []struct {
@@ -310,6 +328,20 @@ func (s *chatStatsReader) parseSSELine(line string) {
 		s.errorFrame = true
 		if s.errorPayload == "" {
 			s.errorPayload = payload
+		}
+	}
+	// 顶层 credit：合法（有限、非负）取本流最大；非法（负值/字符串/NaN/Inf）覆盖先前值
+	// ——迟到的坏帧不得把早帧的费用当成本响应的账（与 usage.credit 同口径）。
+	if len(chunk.Credit) > 0 {
+		var fc float64
+		if json.Unmarshal(chunk.Credit, &fc) == nil && validUsageCredit(fc, true) {
+			if !s.hasFrameCredit || fc > s.frameCredit {
+				s.frameCredit = fc
+			}
+			s.hasFrameCredit = true
+		} else {
+			s.hasFrameCredit = false
+			s.frameCredit = 0
 		}
 	}
 	for _, c := range chunk.Choices {
@@ -369,6 +401,12 @@ func (s *chatStatsReader) parseSSELine(line string) {
 			s.hasCredit = false
 			s.credit = 0
 		}
+	}
+	// 顶层 credit 与 usage.credit 共存时取大值：max 比较后保留合法的最大观测
+	// （顶层 credit 是累计值，usage.credit 可能是最终扣费；两者都合法就取更大的那个）。
+	if s.hasFrameCredit && (!s.hasCredit || s.frameCredit > s.credit) {
+		s.hasCredit = true
+		s.credit = s.frameCredit
 	}
 	if chunk.Usage.PromptCacheHitTokens != nil {
 		s.hasCache = true

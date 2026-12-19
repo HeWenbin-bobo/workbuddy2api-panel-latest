@@ -328,6 +328,8 @@ func (r *continueReader) toolOnlyFrame(payload string) {
 		r.noteSegmentUsage(u)
 		delete(obj, "usage")
 	}
+	// 顶层 credit 与常规路径同口径（hub 6ed5eed）：只采纳工具调用段同样是一次计费的上游调用。
+	r.collectFrameCredit(obj)
 	keep := false
 	if chs, ok := obj["choices"].([]any); ok && len(chs) > 0 {
 		if c, ok := chs[0].(map[string]any); ok {

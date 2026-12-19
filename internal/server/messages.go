@@ -11,6 +11,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -232,6 +233,9 @@ func messagesToChat(src []byte) ([]byte, []serverSearchTool, error) {
 	if e := effortFromMessages(obj); e != "" {
 		out["reasoning_effort"] = e
 	}
+	if err := validateMessagesEffort(obj); err != nil {
+		return nil, nil, err
+	}
 	if rf := responseFormatFromMessages(obj); rf != nil {
 		out["response_format"] = rf
 	}
@@ -254,12 +258,22 @@ func messagesToChat(src []byte) ([]byte, []serverSearchTool, error) {
 }
 
 // effortFromMessages 把 Messages 的思考档收成上游已有的 reasoning_effort。
-// output_config.effort 优先；旧式 budget_tokens 按 Hermes 的档位表折回。
-// adaptive / enabled 没带档位时不发明档位，交给上游默认。disabled 显式 none。
+// 优先级：output_config.effort → 顶层 effort（effort beta；新版 Claude Code 在
+// thinking.type=adaptive 时与它同发，不拒绝）→ 旧式 thinking.budget_tokens 按 Hermes
+// 的档位表折回。adaptive / enabled 没带档位时不发明档位，交给上游默认。disabled 显式 none。
+// 顶层 effort 的值 trim + 小写（与 output_config.effort 同形）；非字符串 / 空串 / 纯空白
+// 由 validateMessagesEffort 拒绝（400）。
 func effortFromMessages(obj map[string]any) string {
 	if oc, ok := obj["output_config"].(map[string]any); ok {
 		if e := asString(oc["effort"]); e != "" {
 			return e
+		}
+	}
+	if v, exists := obj["effort"]; exists && v != nil {
+		if s, ok := v.(string); ok {
+			if e := strings.ToLower(strings.TrimSpace(s)); e != "" {
+				return e
+			}
 		}
 	}
 	th, _ := obj["thinking"].(map[string]any)
@@ -287,6 +301,21 @@ func effortFromMessages(obj map[string]any) string {
 	default:
 		return ""
 	}
+}
+
+// validateMessagesEffort 拒绝非法的顶层 effort：非字符串（数字/布尔/对象/数组）或
+// 纯空白串一律 400，不静默忽略（静默忽略会让客户端以为档位生效，实际落到网关默认档）。
+// 缺键 / null = 没传，合法。
+func validateMessagesEffort(obj map[string]any) error {
+	v, exists := obj["effort"]
+	if !exists || v == nil {
+		return nil
+	}
+	s, ok := v.(string)
+	if !ok || strings.TrimSpace(s) == "" {
+		return fmt.Errorf("effort: must be a non-empty string")
+	}
+	return nil
 }
 
 func skippedToolsNote(names []string) string {

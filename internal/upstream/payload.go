@@ -136,6 +136,15 @@ func prepareBodyOpt(src []byte, sanitize, brandGlobal bool, efforts map[string][
 // sess 为 nil 时仅做「出站替换」（用一次性临时会话登记，无人能还原）——导出辅助入口
 // 与不关心回复还原的内部探针走这条；生产 chat 路径由 ChatStreamContext 传入会话。
 func prepareBodyOptSess(src []byte, sanitize, brandGlobal bool, efforts map[string][]string, defaultEfforts map[string]string, maxOut map[string]int64, realm string, policy *EffortPolicy, cacheUID, cacheConversation string, injectCache bool, keepRounds int, convReqID, traceID string, sess *RedactSession) ([]byte, string, string) {
+	return prepareBodyOptSessBudget(src, sanitize, brandGlobal, efforts, defaultEfforts, maxOut, realm, policy, cacheUID, cacheConversation, injectCache, keepRounds, 0, convReqID, traceID, sess)
+}
+
+// prepareBodyOptSessBudget 在 prepareBodyOptSess 之上接入 prompt.token_budget：
+// tokenBudget>0 时在拍平后的 obj 上按估算 token 再裁一次历史（trimHistory 之后、
+// tool 配对之前：先按轮数裁，再按预算兜底；两者都只落在整轮边界上，tool 配对不被切开）。
+// 预算换算要读已补过 catalog 默认值的 max_tokens（injectCatalogMaxTokens 在上方已执行），
+// 所以这一步必须放在 trimHistory 之后。tokenBudget<=0 = 关闭（与没有这个功能完全一致）。
+func prepareBodyOptSessBudget(src []byte, sanitize, brandGlobal bool, efforts map[string][]string, defaultEfforts map[string]string, maxOut map[string]int64, realm string, policy *EffortPolicy, cacheUID, cacheConversation string, injectCache bool, keepRounds, tokenBudget int, convReqID, traceID string, sess *RedactSession) ([]byte, string, string) {
 	if len(src) == 0 {
 		return src, "", ""
 	}
@@ -180,6 +189,12 @@ func prepareBodyOptSess(src []byte, sanitize, brandGlobal bool, efforts map[stri
 	// 历史裁剪先于 tool 配对：cut 落在整轮边界上，不会切出半个 tool 配对；
 	// 万一客户端自己的历史本来就断了，后面两步照样兜底。
 	trimHistory(obj, keepRounds)
+	// token 预算裁剪（prompt.token_budget）：与轮数裁剪同一处、同一套整轮边界。
+	// 预算换算要读已经补过 catalog 默认值的 max_tokens（injectCatalogMaxTokens 在上方
+	// 已执行），所以这一步必须放在 trimHistory 之后。
+	if tokenBudget > 0 {
+		trimToTokenBudget(obj, PromptInputLimit(obj, tokenBudget))
+	}
 	// tool 配对四步（见 tool_pairing.go）：先并相邻调用批，再重排早到结果，再重排插入物，最后清孤儿。
 	// 所有模型一律执行（独立于 deepseek-only 的 sanitize 开关）。这是「让请求通过」的
 	// 安全网——不完整配对的 tool_calls/tool 结果会让上游对之后每条消息都返 400，

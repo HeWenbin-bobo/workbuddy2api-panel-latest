@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -124,6 +125,10 @@ func AggregateWithSession(r io.Reader, sess *RedactSession) (map[string]any, err
 		// 只在聚合体没有任何可交付产出时生效：有正文/推理/工具调用的流里，
 		// 迟到错误帧不能把已经生成的内容判死。
 		frameErr *StreamFrameError
+		// frameCredit SSE chunk 顶层 credit（不在 usage 内，hub 6ed5eed）：取最大合法值
+		// （有限、非负；非法值覆盖先前值，与 server 侧 chatStatsReader 同口径）。
+		frameCredit    float64
+		hasFrameCredit bool
 	)
 	// appendContent 是「已取到正文」（gotAnyContent latch）的唯一写入点：delta 与
 	// message 两路 content 都必须经此并入，规约只有一份（issue #142）——
@@ -262,6 +267,18 @@ func AggregateWithSession(r io.Reader, sess *RedactSession) (map[string]any, err
 					if u, ok := chunk["usage"].(map[string]any); ok {
 						usage = u
 					}
+					// 顶层 credit（不在 usage 内，hub 6ed5eed）：先判合法性再采信，跨帧取最大。
+					if raw, ok := chunk["credit"]; ok && raw != nil {
+						if fc, ok := num64(raw); ok && fc >= 0 && !math.IsNaN(fc) && !math.IsInf(fc, 0) {
+							if !hasFrameCredit || fc > frameCredit {
+								frameCredit = fc
+							}
+							hasFrameCredit = true
+						} else {
+							hasFrameCredit = false
+							frameCredit = 0
+						}
+					}
 					if ch, ok := chunk["choices"].([]any); ok {
 						for _, ci := range ch {
 							c, _ := ci.(map[string]any)
@@ -377,12 +394,28 @@ func AggregateWithSession(r io.Reader, sess *RedactSession) (map[string]any, err
 			},
 		},
 	}
-	if usage != nil {
+	if usage != nil || hasFrameCredit {
 		// OpenAI 非流式 usage 必含 total_tokens。上游若只发 prompt_tokens +
 		// completion_tokens（部分上游末帧缺 total），网关合成补齐——否则严格按
 		// schema 校验的客户端收不到 total_tokens。已有 total 或二者缺一不补
 		// （不臆造：单边有值无法合成可信的 total）。
-		resp["usage"] = normalizeUsageCacheAliases(ensureUsageTotal(usage))
+		// 顶层 credit（frameCredit）在 usage 缺失时补建，与 usage.credit 共存时取大值。
+		merged := usage
+		if merged == nil {
+			merged = map[string]any{}
+		}
+		if hasFrameCredit {
+			if cur, ok := num64(merged["credit"]); !ok || frameCredit > cur {
+				merged = cloneUsageMap(merged)
+				merged["credit"] = frameCredit
+				// 标来源（hub 6ed5eed 同口径）：客户端/账本能分清这个 credit 来自
+				// usage 之外的上游响应顶层字段。
+				if _, has := merged["credit_source"]; !has {
+					merged["credit_source"] = "upstream_response"
+				}
+			}
+		}
+		resp["usage"] = normalizeUsageCacheAliases(ensureUsageTotal(merged))
 	}
 	return resp, nil
 }

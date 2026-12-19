@@ -2638,6 +2638,9 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
               <label class="fld"><span class="lb">只保留最近 N 轮对话</span>
                 <input name="keep_recent_rounds" type="number" min="0" placeholder="0 = 不裁剪（默认）">
                 <span class="hint">出站前丢掉更早的 user / assistant / tool 消息，system 全留；一轮 = 一条 user 消息。省输入 token，代价是模型看不到更早的上下文。保存即热生效，0 关闭。</span></label>
+              <label class="fld"><span class="lb">输入 token 预算</span>
+                <input name="token_budget" type="number" min="0" placeholder="0 = 不裁剪（默认）">
+                <span class="hint">按估算 token 从最老的整轮开始丢历史，直到估算输入落进「预算 − 输出预留」；与上面的轮数裁剪叠加（先轮数后预算），只丢整轮、不切 tool 配对。保存即热生效，0 关闭。</span></label>
             </div>
             <div class="hr"></div>
             <div class="switch"><span class="lb">出站请求指纹脱敏</span>

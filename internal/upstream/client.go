@@ -15,6 +15,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"regexp"
 	"sort"
@@ -31,6 +32,7 @@ import (
 	"github.com/misakano7545/workbuddy2api-panel/internal/logfmt"
 	"github.com/misakano7545/workbuddy2api-panel/internal/loginsite"
 	"github.com/misakano7545/workbuddy2api-panel/internal/proxypool"
+	"github.com/misakano7545/workbuddy2api-panel/internal/safefile"
 	"github.com/misakano7545/workbuddy2api-panel/internal/session"
 )
 
@@ -1131,6 +1133,11 @@ type Client struct {
 	// KeepRecentRounds 只保留最近 N 轮对话（prompt.keep_recent_rounds，issue #99）；
 	// 0 = 关闭。热改由面板保存配置触发，见 payload.go trimHistory。
 	KeepRecentRounds atomic.Int64
+	// PromptTokenBudget 发送前输入 token 预算（prompt.token_budget，吸收上游
+	// context_budget.py 的 prepare_dispatch）：0 = 关闭（默认）；>0 时出站前按估算值
+	// 丢最老整轮，见 payload.go 的 trimToTokenBudget。面板保存配置即热生效（main.go 的
+	// saveConfig）。先按 keep_recent_rounds 裁轮数，再按本预算兜底。
+	PromptTokenBudget atomic.Int64
 	// SanitizeFingerprints 出站请求体黑名单指纹脱敏开关（默认 true；false 完全还原）。
 	// 面板保存配置热改 + chat 热路径并发读写，用 atomic.Bool 消除数据竞争。
 	SanitizeFingerprints atomic.Bool
@@ -1478,7 +1485,7 @@ func (c *Client) prepareBodySess(body []byte, realm, uid, conversationID, convRe
 	// prompt_cache_key 注入（P0 费用优化，费用降 ~17×）：按账号隔离的稳定缓存键，
 	// 让同一客户端对同一账号的连续请求命中上游前缀缓存。与 body 归一化共用
 	// prepareBodyOpt 的同一次 map 解析，不再二次 Unmarshal/Marshal。
-	return prepareBodyOptSess(body, c.SanitizeFingerprints.Load(), c.brandScopeGlobal(), efforts, defs, maxOut, realm, c.EffortPolicy(), uid, conversationID, true, int(c.KeepRecentRounds.Load()), convReqID, traceID, sess)
+	return prepareBodyOptSessBudget(body, c.SanitizeFingerprints.Load(), c.brandScopeGlobal(), efforts, defs, maxOut, realm, c.EffortPolicy(), uid, conversationID, true, int(c.KeepRecentRounds.Load()), int(c.PromptTokenBudget.Load()), convReqID, traceID, sess)
 }
 
 // effortsSnapshot 返回 effort 能力缓存副本；nil 表示未知（透传不降级）。
@@ -1710,6 +1717,68 @@ type refreshResult struct {
 	at           time.Time
 }
 
+// preSendRefreshError 标记刷新请求尚未成功写入上游连接即失败（DNS / 拨号 / TLS 握手失败）：
+// 此时一次性 refreshToken 尚未离开本机，调度层可以安全重试；请求已写出后的超时/502/503
+// 不再重放旧 RT（重放已被上游消费的一次性 refreshToken 会触发 12153 吊销整条链）。
+type preSendRefreshError struct {
+	err error
+}
+
+func (e *preSendRefreshError) Error() string { return e.err.Error() }
+func (e *preSendRefreshError) Unwrap() error { return e.err }
+
+// IsSafeRefreshRetry 报告 RefreshToken 的错误是否可以安全重试而不重放已被上游消费的
+// 一次性 refreshToken：仅允许发包前传输失败（preSendRefreshError）以及刷新接口自身
+// 返回的 HTTP 429 软限流；明确排除 12153、代理路由错、主动取消、HTTP 5xx 及发包后的
+// 超时/断流（对照 yreidev 10dc388）。
+func IsSafeRefreshRetry(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || proxypool.IsError(err) || isSessionDeadErr(err) {
+		return false
+	}
+	var ps *preSendRefreshError
+	if errors.As(err, &ps) {
+		return true
+	}
+	var ue *Error
+	return errors.As(err, &ue) && ue.Kind == ErrSoftRate
+}
+
+// isPreSendNetError 判断传输错误是否明确发生在请求发出之前（DNS 解析或 TCP 拨号阶段）。
+func isPreSendNetError(err error) bool {
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && opErr.Op == "dial"
+}
+
+// refreshAttemptTrace 记录一次刷新请求是否在「未写出任何字节」时就失败了（对照 yreidev 10dc388）：
+// GetConn 重置 gotConn（连接池取到半死空闲连接后内部重拨、自定义 DialTLS 握手失败都会
+// 触发 GetConn 而未必触发 ConnectStart）；WroteRequest 只在写出成功时置位。
+// 返回改写后的请求与判定闭包：err 非 nil 时据此判「发包前失败」。
+func refreshAttemptTrace(r *http.Request) (*http.Request, func(err error) bool) {
+	var getConn, gotConn, wrote atomic.Bool
+	trace := &httptrace.ClientTrace{
+		GetConn: func(string) {
+			getConn.Store(true)
+			gotConn.Store(false)
+		},
+		GotConn: func(httptrace.GotConnInfo) { gotConn.Store(true) },
+		WroteRequest: func(info httptrace.WroteRequestInfo) {
+			if info.Err == nil {
+				wrote.Store(true)
+			}
+		},
+	}
+	return r.WithContext(httptrace.WithClientTrace(r.Context(), trace)), func(err error) bool {
+		if err == nil || errors.Is(err, context.Canceled) || proxypool.IsError(err) {
+			return false
+		}
+		return !wrote.Load() && ((getConn.Load() && !gotConn.Load()) || isPreSendNetError(err))
+	}
+}
+
 // refreshCall 一次在途刷新：done 关闭后 res 可读。
 type refreshCall struct {
 	done chan struct{}
@@ -1732,6 +1801,8 @@ func refreshKey(a *auth.Auth, rt string) string {
 
 // RefreshToken 强制刷新（keepalive 用）：不检查是否临近过期，但同一个
 // refresh token 的在途刷新/60s 结果会被复用，避免与请求路径并发时双花 RT。
+// 成功拿到新令牌后立即原子落盘（设了 FilePath 时，对照 yreidev 10dc388）；
+// 上游按一次性轮换吊销旧 RT，落盘失败或进程退出会留下「内存新、磁盘旧」的 RT。
 func (c *Client) RefreshToken(a *auth.Auth) error {
 	return c.refresh(a, 0, true)
 }
@@ -1835,8 +1906,79 @@ func (c *Client) refresh(a *auth.Auth, within time.Duration, force bool) error {
 	}()
 
 	res := c.doRefresh(a, rtSnapshot)
+	if res != nil && res.err != nil && isSessionDeadErr(res.err) && adoptNewerTokensFromDisk(a) {
+		// 跨进程竞态：磁盘 RT 已被另一进程（signin/credit 工具）rotate 过，内存里的旧 RT
+		// 撞 12153。采纳磁盘令牌重试一次；单调到期时间守卫保证不会倒退回更旧的 RT。
+		// 采纳后以新令牌为新基线：applyRefresh 的「并发落败」守卫要拿它比较，否则
+		// 会把本次重试的结果当成别人已写入而丢弃。
+		a.Lock()
+		atBefore, rtSnapshot = a.AccessToken, a.RefreshToken
+		a.Unlock()
+		res = c.doRefresh(a, rtSnapshot)
+	}
 	finish(res)
-	return c.applyRefresh(a, res, atBefore, rtSnapshot)
+	if err := c.applyRefresh(a, res, atBefore, rtSnapshot); err != nil {
+		return err
+	}
+	if res != nil && res.err == nil && a.AccessTokenValue() == res.accessToken {
+		c.persistRefreshed(a, res)
+	}
+	return nil
+}
+
+// persistRefreshed 刷新成功拿到新令牌后立即原子落盘（对照 yreidev 10dc388）：
+// 上游按一次性轮换吊销旧 RT，落盘失败或进程退出会留下「内存新、磁盘旧」的 RT，
+// 重启后拿旧 RT 重刷会被按重放吊销整条链。不依赖调用方（handler/scheduler/cmd）随后
+// 再 SaveAtomicRetry；落盘失败打 ERR（不静默）。
+func (c *Client) persistRefreshed(a *auth.Auth, res *refreshResult) {
+	if a.FilePath == "" || res == nil || res.err != nil {
+		return
+	}
+	if err := a.SaveAtomicRetry(); err != nil {
+		log.Printf("ERR: [upstream] refresh acct=%s: 新令牌写盘失败（重启后可能触发旧 refreshToken 重放失效）: %v",
+			logfmt.Label(a.UID, a.NicknameValue()), err)
+	}
+}
+
+// isSessionDeadErr 报告 err 是否为上游 12153 / session 失效（含 12153 文案）。
+func isSessionDeadErr(err error) bool {
+	var ue *Error
+	return errors.As(err, &ue) && (ue.Kind == ErrSessionDead || strings.Contains(ue.Msg, "12153"))
+}
+
+// adoptNewerTokensFromDisk 在 refresh 失败（12153）后读回 auth 文件：若磁盘 RT 与内存不同
+// （另一进程已刷新并写回），采纳磁盘令牌并返回 true，供调用方重试一次。
+// 单调性守卫：内存与磁盘都有明确到期时间且磁盘更早时拒绝（说明磁盘是此前写盘失败遗留的
+// 旧凭证，绝不能倒退回已作废的旧 RT）。读文件失败、解析失败、RT 一致均返回 false。
+func adoptNewerTokensFromDisk(a *auth.Auth) bool {
+	if a.FilePath == "" {
+		return false
+	}
+	raw, err := safefile.Read(a.FilePath, func(b []byte) bool {
+		_, perr := auth.Parse(b)
+		return perr == nil
+	})
+	if err != nil {
+		return false
+	}
+	disk, err := auth.Parse(raw)
+	if err != nil || strings.TrimSpace(disk.RefreshToken) == "" {
+		return false
+	}
+	a.Lock()
+	defer a.Unlock()
+	if disk.RefreshToken == a.RefreshToken {
+		return false
+	}
+	if a.ExpiresAt > 0 && disk.ExpiresAt > 0 && disk.ExpiresAt < a.ExpiresAt {
+		return false
+	}
+	a.AccessToken = disk.AccessToken
+	a.RefreshToken = disk.RefreshToken
+	if disk.ExpiresAt > 0 {
+		a.ExpiresAt = disk.ExpiresAt
+	}
+	return true
 }
 
 // doRefresh 只做网络刷新，不写回。调用方已保证同一 RT 只有它一个 leader。
@@ -1866,9 +2008,15 @@ func (c *Client) doRefresh(a *auth.Auth, rtSnapshot string) *refreshResult {
 	a.Unlock()
 	c.RefreshHeaders(req, &hdrSnapshot)
 
-	// 网络 I/O（锁外，30s 上限）。
-	data, err := c.doJSON(req, a)
+	// 网络 I/O（锁外，30s 上限）。跟踪发包前失败（DNS/拨号/TLS 握手失败，一次性 RT 尚未
+	// 离开本机）→ preSendRefreshError（IsSafeRefreshRetry 放行，调度层可安全重试）；
+	// 请求已写出后的超时/502/503 不包装，绝不重放旧 RT（对照 yreidev 10dc388）。
+	tracedReq, preSend := refreshAttemptTrace(req)
+	data, err := c.doJSON(tracedReq, a)
 	if err != nil {
+		if preSend(err) {
+			err = &preSendRefreshError{err: err}
+		}
 		return &refreshResult{err: err, at: time.Now()}
 	}
 	var tok struct {

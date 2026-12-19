@@ -155,7 +155,8 @@
   "prompt": {
     "mode": "passthrough",
     "file": "",
-    "keep_recent_rounds": 0
+    "keep_recent_rounds": 0,
+    "token_budget": 0
   },
   "upstash": {
     "url": "",

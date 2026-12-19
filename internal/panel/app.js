@@ -2780,6 +2780,7 @@ const CFG_MAP = {
   restriction_hold_seconds: ['upstream', 'restriction_hold_seconds'],
   prompt_mode: ['prompt', 'mode'], prompt_file: ['prompt', 'file'],
   keep_recent_rounds: ['prompt', 'keep_recent_rounds'],
+  token_budget: ['prompt', 'token_budget'],
   sanitize_blacklist_fingerprints: ['features', 'sanitize_blacklist_fingerprints'],
   sanitize_brand_scope: ['features', 'sanitize_brand_scope'],
   redact_enabled: ['features', 'redact_enabled'],

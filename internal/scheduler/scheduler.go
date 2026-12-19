@@ -940,9 +940,11 @@ func (s *Scheduler) runKeepalive(ctx context.Context, spread, selective, force b
 			// 计 session dead 会在连续 3 轮后禁用健康账号；标 renewDead 会让面板误报
 			// 「refresh token 已死」而 AT 还能用几十天。排一次 5 分钟后的单账号重试，
 			// 重试仍频控则交给下次保活 / 请求路径的预刷新兜底。
-			if upstream.IsRefreshThrottled(err) {
+			// IsSafeRefreshRetry：仅 429 软限流与发包前失败（DNS/拨号/TLS 握手，一次性 RT
+			// 尚未离开本机）可安全重试；请求已写出后的 5xx/超时/12153 绝不重放旧 RT。
+			if upstream.IsRefreshThrottled(err) || upstream.IsSafeRefreshRetry(err) {
 				throttled = append(throttled, st.UID)
-				log.Printf("INFO: keepalive %s: 刷新被频控，不计 session dead（%v）",
+				log.Printf("INFO: keepalive %s: 刷新被频控/可安全重试，不计 session dead（%v）",
 					logfmt.Label(st.UID, st.Nickname), err)
 				continue
 			}

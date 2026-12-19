@@ -527,7 +527,16 @@ loop:
 		wg.Add(1)
 		go func(k int) {
 			defer func() { <-sem; wg.Done() }()
-			done(k, p.cfg.Upstream.VerifySessionByRefresh(list[k].a), true)
+			// 求证用的是**候选**凭据：它在通过校验前绝不能写回正式账号文件（该文件此刻
+			// 还是原凭据，校验失败必须原样保留）。RefreshToken 成功后会立即把新令牌
+			// 原子落盘到 FilePath（yreidev 10dc388 的一次性 RT 重放防护），所以这里
+			// 临时清空 FilePath，让新令牌只留在内存；通过校验后 commit 再按新值写盘。
+			a := list[k].a
+			fp := a.FilePath
+			a.FilePath = ""
+			verdict := p.cfg.Upstream.VerifySessionByRefresh(a)
+			a.FilePath = fp
+			done(k, verdict, true)
 		}(k)
 	}
 	for ; k < len(list); k++ {

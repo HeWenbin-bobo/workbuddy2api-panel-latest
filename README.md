@@ -683,6 +683,12 @@ DMG 未公证，首次打开需要右键 →「打开」。
 | **refresh 频控不计死** | refresh 返回 12153 + 频控文案（「刷新太频繁」/rate limit 等）时视为瞬时拒绝：保活/余额 401 求证/请求预刷新/网关 401 求证四处都不计 session dead；频控失败后 5 分钟单账号重试一次 |
 | **11-128 通道风控同号重发** | 上游 11-128「blocked by security policy」类拦截先等 1.6s 同号同 body 重发一次，仍拦再走内容 rescue 链；不换号不罚号 |
 | **11115 prompt 裁剪重试** | 上游 11115「prompt is too long」先按估算 token 裁掉一半历史（只丢整轮，tool 配对不切坏）同号重试一次，仍超限才透传 400 原文 |
+| **prompt.token_budget 出站预算裁剪** | `prompt.token_budget`（默认 0 = 关闭，面板「配置 → 输入 token 预算」可改，保存即热生效）：出站前按估算 token 从最老的整轮开始丢历史，直到估算输入落进「预算 − 输出预留」（预留取 `max_tokens`，钳 1..32768，未声明默认 8192）；先按 `keep_recent_rounds` 裁轮数再按预算兜底，只丢整轮、system 全留、tool 配对不切开；上限 2,000,000，负数/超限拒绝 |
+| **/v1/messages 顶层 effort** | `effort`（effort beta，与 `thinking.type=adaptive` 同发不拒绝）：档位优先级 `output_config.effort` → 顶层 `effort`（trim+小写）→ `thinking.budget_tokens` 折回；非字符串/空串 400 |
+| **cch= 计费头清洗** | 出站脱敏把 `cch=...;` 与 `cc_*=` 同口径剥离（大小写不敏感、允许空值 `cch=;`），减少 Claude Code 类客户端 11-128 渠道拦截 |
+| **Responses 裸字符串思考段** | `reasoning.summary` / `content` 数组里的裸字符串元素回放时保留（此前只取 map 的 text） |
+| **SSE 顶层 credit 采集** | 流式/聚合同时观察 chunk 顶层 `credit`（不在 `usage` 内）：取最大合法值、非法值覆盖先前值，与 `usage.credit` 取大值、无 usage 时补建并标 `credit_source=upstream_response`；续写跨段并入记账与客户端可见 usage |
+| **refreshToken 一次性重放防护** | 刷新成功立即原子落盘（不依赖调用方）；12153 时回读磁盘，磁盘 RT 已被另一进程轮换则采纳重试一次（单调到期守卫，不倒退）；仅发包前失败（DNS/拨号/TLS 握手）与 429 视为可安全重试（`IsSafeRefreshRetry`，保活 5 分钟重试），已写出后的 5xx/超时不重放旧 RT |
 | **出站工具列表整理** | 工具名不匹配 `^[A-Za-z0-9_-]{1,64}$` 或重名的丢弃、裸服务端工具声明丢弃、旧 `functions` 迁移为 `tools`；全丢时连 `tools`/`tool_choice` 一起删 |
 | **账号导出补 device_token** | `/panel/api/accounts/export` 与 cockpit 导入往返带 `device_token`（X-Device-Token 头），换实例迁移不丢设备风控头 |
 | **glm-5.4 元数据** | effort 兜底表补 `glm-5.4`（low/high/max，默认 high），上下文兜底表补 1M/131072；GLM 思考字段（`clear_thinking`/`adaptive`/`enable_thinking`/空串 `reasoning_effort`）透传 |

@@ -179,4 +179,8 @@ func TestConfigExampleIsValid(t *testing.T) {
 		!strings.Contains(string(raw), `"pool_pct_models"`) {
 		t.Error("alerting.pool_pct_threshold / pool_pct_models 示例应存在且阈值默认 0（关闭）")
 	}
+	// prompt.token_budget（A-1）：默认关闭（0），示例必须可见，否则用户只能从 README 反推。
+	if c.Prompt.TokenBudget != 0 || !strings.Contains(string(raw), `"token_budget"`) {
+		t.Error("prompt.token_budget 示例应存在且默认 0（关闭）")
+	}
 }

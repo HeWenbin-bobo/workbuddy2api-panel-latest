@@ -22,6 +22,7 @@ var sanitizeFeatures = []string{
 	"github.com/anthropics/",                          // 反馈句里的 Anthropic 仓库链接
 	"11128",                                           // 上游反探测：裸数字错误码
 	"Tokens prefixed with @",                          // DSH 0.3.x 的 @ 路径说明段（唯一不含品牌词的 DSH 指纹）
+	"cch=",                                            // 计费头 kv（大小写不敏感，见 sanitizeTextWith / hasFingerprint）
 }
 
 // sanitizeIdentityFeatures 身份类特征：品牌词（DSH 身份句）。默认对所有消息角色生效
@@ -44,8 +45,8 @@ var sanitizeHdrRe = regexp.MustCompile(`(?i)x-anthropic-billing-header:[^;\n]*;?
 // 替换语义不同（整段删除 vs 最小缩写），不可合并为一个正则。
 var sanitizeBareHdrRe = regexp.MustCompile(`(?i)x-anthropic-billing-header`)
 
-// sanitizeKvRe 剥离层：尾随裸键值（cc_xxx=...;）循环清理。
-var sanitizeKvRe = regexp.MustCompile(`(?i)\bcc_[a-z0-9_]+=[^;\n]*;?\s*`)
+// sanitizeKvRe 剥离层：尾随裸键值（cc_xxx=...; / cch=...;）循环清理。
+var sanitizeKvRe = regexp.MustCompile(`(?i)\b(?:cc_[a-z0-9_]+|cch)=[^;\n]*;?\s*`)
 
 // sanitizeDshPathsRe DSH 0.3.x 系统提示里的「@ 开头的路径怎么解析」整段说明。
 //
@@ -270,7 +271,7 @@ func sanitizeTextWith(text string, brand bool) string {
 	if sanitizeHdrRe.MatchString(text) {
 		text = sanitizeHdrRe.ReplaceAllString(text, "")
 	}
-	if strings.Contains(text, "cc_") {
+	if strings.Contains(text, "cc_") || containsFoldASCII(text, "cch=") {
 		prev := ""
 		for prev != text { // 清尾随裸 kv（）
 			prev = text
@@ -371,7 +372,9 @@ func hasFingerprint(text string) bool {
 		// 正则形状变了（不再是纯 (?i) 字面量）：回落成直接跑正则，正确性优先。
 		return sanitizeBareHdrRe.MatchString(text)
 	}
-	return containsFoldASCII(text, sanitizeBareHdrProbe)
+	// cch= 大小写不敏感（CCH=abc / Cch=abc 同样是计费头指纹）；sanitizeFeatures 的
+	// strings.Contains 是大小写敏感的快速路径，混合大小写靠这里兜住。
+	return containsFoldASCII(text, sanitizeBareHdrProbe) || containsFoldASCII(text, "cch=")
 }
 
 // hasIdentityVerbShape 身份句式的廉价形状探测：「 by 」或「 on 」是否出现过。
