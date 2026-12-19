@@ -369,6 +369,10 @@ func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int) {
 	// 注意不要在这里 return：本仓 H-6 的语义是「tokens=0 仍然扣余额、记 0 单价成本
 	// 条目」，上游新加的 `if tokens <= 0 { return }` 会把 3D 扣费重新吞掉。
 	p.noteDailySpendLocked(e, credit)
+	// 余额与到期快照扣减：只要有实扣（credit > 0）就执行，不依赖 tokens。
+	// 3D 按次计费没有 token 观测（tokens=0），此前在 tokens<=0 处直接 return 会让
+	// 本地余额与到期桶都停在旧值——今日到期硬路由要等下一轮余额刷新才会换号，
+	// 期间可能继续把请求打到同一账号并消耗其后续批次积分。
 	if credit > 0 {
 		// 小数积分保留（上游 PR #104）：整数 credits 只作对外口径（最近整数），
 		// 亚积分消耗存 creditsRemainder —— 10 次 0.1 扣费不再被四舍五入吞掉。

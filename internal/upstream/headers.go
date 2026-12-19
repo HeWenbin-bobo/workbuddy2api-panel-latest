@@ -35,7 +35,7 @@ const (
 	// 本次只换版本号，形态不变：
 	//   - chat UA     = `WorkBuddy/<ver> workbuddy-ai/<ver> CLI/<cli>`
 	//   - RPC UA      = `workbuddy-ai/<ver> workbuddy-ai/<ver> CLI/<cli>`
-	//   - /v3/config  = `WorkBuddy/<ver> CLI/<cli>`
+	//   - /v3/config  = RPC UA（同上）
 	//   - X-IDE-Version / X-Client-Version / X-Client-Product = <ver> / <ver> / workbuddy-ai
 	// 依据：X-Client-* 的 product 段在客户端取 product config 的 applicationName
 	// （setClientIdentitySource 的 getProduct），X-Client-Version 取 electron app version。
@@ -123,8 +123,8 @@ func (c *Client) cliVersion(a *auth.Auth) string {
 //
 // 旧口径是「国际版不发这三头」，理由是「国际版停在 5.9.4，app.asar 里没有
 // proxy-env2 的 registerOutboundHeaderProvider」。那条理由建立在**版本**上而不是
-// realm 上，国际版升到 5.12.4 后前提消失。2026-12-02 本机国际版 5.12.4 真机抓包
-// （339 条首方 flow）实测：280 条带 X-Client-*，取值恒为 `5.12.4 / windows /
+// realm 上，国际版升到 5.12.5 后前提消失。2026-12-02 本机国际版抓包（当时 5.12.4）
+// （339 条首方 flow）实测：280 条带 X-Client-*，取值恒为 `<ver> / windows /
 // workbuddy-ai`，覆盖 chat、/v3/config、/v2/report、refresh、billing、portal 等
 // 全部 origin——与国内版 5.11.3 的「按 origin 注入」行为一致。
 //
@@ -352,7 +352,7 @@ func (c *Client) injectDeviceToken(req *http.Request, a *auth.Auth) {
 
 // sessionTraceID 按「账号 + 网关粘性会话键」派生 32 hex 的链路 trace。
 //
-// 真机的 X-Trace-ID / X-B3-TraceId 是**会话级常量**（2026-12-02 国际版 5.12.4 抓包，
+// 真机的 X-Trace-ID / X-B3-TraceId 是**会话级常量**（2026-12-02 国际版抓包，
 // 11 条 chat flow 跨 2 个会话：同会话内 trace 与 parent span 恒定、span 逐次变化），
 // 而不是每请求一换。网关此前每次出站都新造 trace，同一条用户链路在上游被拆成 N 条
 // 互不相干的链路——这是比格式更明显的自造痕迹。
@@ -792,7 +792,7 @@ func (c *Client) injectConversationHeaders(req *http.Request, uid string, meta C
 	// 的 32 hex，而 X-Conversation-Request-ID 是另一条时间有序 ID（01a160b2…），
 	// 二者从无相等。入站透传值仍优先（客户端自己给了就尊重）。
 	//
-	// 2026-12-02 国际版 5.12.4 抓包（11 条 chat flow，跨 2 个会话）修正了「每请求随机」：
+	// 2026-12-02 国际版抓包（11 条 chat flow，跨 2 个会话）修正了「每请求随机」：
 	// **trace 与 parent span 都是会话级常量，只有 span 每次调用新值**——
 	//	会话 A（acp 01a235f1…）3 条：trace 792fb0e4… parent 1ec956eb… span 各不相同
 	//	会话 B（acp 01a235fa…）8 条：trace 2cf4824d… parent 88cdb0bc… span 各不相同
