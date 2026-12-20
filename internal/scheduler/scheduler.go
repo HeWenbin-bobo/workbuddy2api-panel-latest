@@ -11,6 +11,7 @@ import (
 	"log"
 	"math"
 	"net/http"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
@@ -133,6 +134,9 @@ type Scheduler struct {
 	// retryMu/retryPending 正在延后补签的账号（checkin_retry.go）：手动与排程签到各自排补签时去重。
 	retryMu      sync.Mutex
 	retryPending map[string]bool
+
+	// checkinRunning 签到遍历互斥闸：排程 runCheckin 与面板手动 RunCheckinNow 共用。
+	checkinRunning atomic.Bool
 
 	// schedMu 保护排程参数（时点/开关）；Reconfigure 可在运行期热改（面板保存配置时调用）。
 	// rearmSchedule/rearmBalance/rearmSweep 是「排程已变，立即重算」通知：Run 与两个
@@ -669,6 +673,10 @@ var spreadRunning [6]atomic.Bool
 //
 // 账号摊开启用时不等待：一批可能持续到下一个时点，等它等于让后面所有时点排队漏跑
 // （Run() 只挑现在之后的时点，过了就是漏掉，不是延迟）。收尾靠 spreadRunning。
+//
+// 每个任务 goroutine 带 recover：无人值守进程里一个 nil 解引用/切片越界会让整个
+// 进程退出（Go 未捕获 panic 会终止进程，不只是这个 goroutine），一个坏任务不能把
+// 其它任务和定时循环一起带走（对照 SignDock 的托盘崩溃复盘）。
 func (s *Scheduler) runBatch(ctx context.Context, kinds []taskKind) {
 	spread := s.spreadEnabled()
 	var wg sync.WaitGroup
@@ -683,6 +691,11 @@ func (s *Scheduler) runBatch(ctx context.Context, kinds []taskKind) {
 			if spread {
 				defer spreadRunning[k].Store(false)
 			}
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("ERR: scheduler %s panic: %v\n%s", k, r, debug.Stack())
+				}
+			}()
 			switch k {
 			case taskCheckin:
 				s.runCheckin(ctx, spread)
@@ -731,11 +744,20 @@ func sleepCtx(ctx context.Context, d time.Duration) bool {
 // 末尾追加连登管家（streak.go）：可兑换档位自动兑换 + 抽奖次数自动抽完——
 // 连登兑换按天数解锁，挂在每日签到后即「到天数那天自动完成兑换→抽奖闭环」。
 func (s *Scheduler) RunCheckinNow() {
+	// 面板手动触发与排程 runCheckin 共用一把闸（见 runCheckin 入口）。
 	s.runCheckin(context.Background(), false)
 }
 
 // runCheckin 签到遍历。spread=true（排程路径）时按账号级偏移错开，见 spread.go。
 func (s *Scheduler) runCheckin(ctx context.Context, spread bool) {
+	// 面板手动触发（RunCheckinNow）与排程路径共用一把闸：两路同时跑会让同一账号并发
+	// 打两次签到写请求、taskhist 双记（对照 SignDock「三路触发互斥」）。spreadRunning
+	// 只覆盖摊开路径，非摊开排程与手动都拦不住。已在跑时直接返回（结果以正在跑的那轮为准）。
+	if !s.checkinRunning.CompareAndSwap(false, true) {
+		log.Printf("[checkin] 上一批签到尚未收尾，跳过本次触发")
+		return
+	}
+	defer s.checkinRunning.Store(false)
 	plan := s.spreadPlan(taskCheckin, spread, cst.Now())
 	expiringSoon := s.ExpiringSoonWindow()
 	includeDisabled := s.includeDisabledInTasks()
@@ -775,9 +797,11 @@ func (s *Scheduler) runCheckin(ctx context.Context, spread bool) {
 		// credit_floor 判定与面板额度展示的唯一数据源）。
 		if a.SupportsPersonalEndpoints() {
 			done, cerr := s.checkinOne(a, st.UID)
-			if !done && cerr != nil && upstream.IsTransientBilling(cerr) {
+			if !done && cerr != nil && upstream.IsTransientBilling(cerr) && !errors.Is(cerr, errCheckinActivityClosed) {
 				// 只有「过一会儿再试可能好」的失败才值得排补签。业务拒绝（企业号、
 				// 参数错）重试必然同样失败，排进去只会每天多打几轮无效请求。
+				// errCheckinActivityClosed（活动已结束 / 1002 无资格 / 1003 活动结束）是
+				// 普通 error，IsTransientBilling 会把它当网络错误放行，必须显式排除。
 				retryUIDs = append(retryUIDs, st.UID)
 			}
 		}

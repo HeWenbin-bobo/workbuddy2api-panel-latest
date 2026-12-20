@@ -46,6 +46,21 @@ const (
 // 不能被 already 抢走（同类项目踩过的坑，判定顺序必须 failed 先于 already）。
 var checkinFailureMarkers = []string{"失败", "fail", "not started", "未开启", "不支持"}
 
+// checkinInactiveCodes 上游签到「非故障」业务码（对照 dsh-checkin-all / SignDock 的错误分类）：
+//   - 1002：账号无资格参与该活动；
+//   - 1003：活动已结束。
+//
+// 两者不是「签到失败」：重试不会有不同结果，也不该每天刷一条 failed 告警。
+// 仍归 CheckinFailed（没有签成），但额外标 Inactive，调度器/面板按「未开放/无资格」展示。
+const (
+	checkinCodeNoQualification = 1002
+	checkinCodeActivityEnded   = 1003
+)
+
+func isCheckinInactiveCode(code int) bool {
+	return code == checkinCodeNoQualification || code == checkinCodeActivityEnded
+}
+
 // isAlreadyCheckinMsg 文案是否表示「今天已签到」：含「已签到」类词，且不含失败硬词。
 // IsAlreadyCheckin 与回执分类共用这一处，失败硬词压过 already 的规则不会在两个出口各写一份：
 // 只在回执分类里排除的话，调度器 / CLI 走 IsAlreadyCheckin 仍会把「签到失败，已签到天数不足」当成幂等成功。
@@ -64,6 +79,9 @@ type CheckinReceipt struct {
 	StreakDays  int
 	Code        int
 	Msg         string
+	// Inactive 上游回 1002（无资格）/ 1003（活动结束）：没签成，但不是故障——
+	// 不重试、不记失败、面板不报红。State 仍为 CheckinFailed。
+	Inactive bool
 }
 
 // CheckinReceipt 执行签到并回执分类结果。
@@ -93,7 +111,7 @@ func (c *Client) CheckinReceipt(a *auth.Auth) (CheckinReceipt, error) {
 //     是幂等拒绝，不是本次签到成功。
 func classifyCheckin(env apiEnvelope, raw []byte, err error) CheckinReceipt {
 	code, msg := envelopeCodeMsg(env, raw)
-	rec := CheckinReceipt{State: CheckinFailed, Code: code, Msg: msg}
+	rec := CheckinReceipt{State: CheckinFailed, Code: code, Msg: msg, Inactive: isCheckinInactiveCode(code)}
 	if err != nil {
 		if rec.Msg == "" {
 			rec.Msg = err.Error()

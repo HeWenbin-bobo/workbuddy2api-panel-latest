@@ -8,6 +8,7 @@ import (
 	"compress/gzip"
 	"compress/zlib"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -2020,20 +2021,44 @@ func (c *Client) doRefresh(a *auth.Auth, rtSnapshot string) *refreshResult {
 		return &refreshResult{err: err, at: time.Now()}
 	}
 	var tok struct {
-		AccessToken  string `json:"accessToken"`
-		RefreshToken string `json:"refreshToken"`
-		ExpiresIn    int64  `json:"expiresIn"`
-		Domain       string `json:"domain"`
+		AccessToken       string `json:"accessToken"`
+		AccessTokenSnake  string `json:"access_token"`
+		RefreshToken      string `json:"refreshToken"`
+		RefreshTokenSnake string `json:"refresh_token"`
+		ExpiresIn         int64  `json:"expiresIn"`
+		ExpiresInSnake    int64  `json:"expires_in"`
+		Domain            string `json:"domain"`
 	}
-	if err := json.Unmarshal(data, &tok); err != nil || tok.AccessToken == "" {
+	if err := json.Unmarshal(data, &tok); err != nil || (tok.AccessToken == "" && tok.AccessTokenSnake == "") {
 		return &refreshResult{
 			err: fmt.Errorf("refresh_failed: no accessToken in response — re-login required"),
 			at:  time.Now(),
 		}
 	}
+	// snake_case 兼容（对照 workbuddy-checkin wb.py::normalize_token）：不同通道的刷新响应
+	// 可能回 access_token / refresh_token / expires_in，只认 camelCase 会把成功响应当失败。
+	accessToken, refreshToken, expiresIn := tok.AccessToken, tok.RefreshToken, tok.ExpiresIn
+	if accessToken == "" {
+		accessToken = tok.AccessTokenSnake
+	}
+	if refreshToken == "" {
+		refreshToken = tok.RefreshTokenSnake
+	}
+	if expiresIn <= 0 {
+		expiresIn = tok.ExpiresInSnake
+	}
+	// 缺 expiresIn 时用 JWT exp 兜底：部分通道不回 expiresIn，旧实现保留旧 ExpiresAt，
+	// 若旧值已过 → 每次请求都触发刷新风暴。取 JWT 的 exp（Unix 秒）反推剩余秒数。
+	if expiresIn <= 0 {
+		if exp, ok := jwtExpUnix(accessToken); ok {
+			if d := exp - time.Now().Unix(); d > 0 {
+				expiresIn = d
+			}
+		}
+	}
 	res := &refreshResult{
-		accessToken:  tok.AccessToken,
-		refreshToken: tok.RefreshToken,
+		accessToken:  accessToken,
+		refreshToken: refreshToken,
 		domain:       tok.Domain,
 		at:           time.Now(),
 	}
@@ -2043,10 +2068,42 @@ func (c *Client) doRefresh(a *auth.Auth, rtSnapshot string) *refreshResult {
 	// 实测 JWT exp-iat 与 expiresIn 严格自洽（R-F），超量级值只会是上游脏数据，
 	// 照写会把 ExpiresAt 推到荒谬未来 → NeedsRefresh 永假 → token 永不刷新
 	// 反而真过期失效。
-	if tok.ExpiresIn > 0 && time.Duration(tok.ExpiresIn)*time.Second < refreshTokenExpiresInMax {
-		res.expiresAt = time.Now().Add(time.Duration(tok.ExpiresIn) * time.Second).Unix()
+	if expiresIn > 0 && time.Duration(expiresIn)*time.Second < refreshTokenExpiresInMax {
+		res.expiresAt = time.Now().Add(time.Duration(expiresIn) * time.Second).Unix()
 	}
 	return res
+}
+
+// jwtExpUnix 取 JWT payload 的数字 exp 声明（Unix 秒）；非 JWT / 无 exp / 解码失败返回 false。
+// 只读不验签：这里只用来补缺省的到期时间，签名校验不归客户端。
+func jwtExpUnix(token string) (int64, bool) {
+	parts := strings.Split(token, ".")
+	if len(parts) < 2 {
+		return 0, false
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		if raw, err = base64.URLEncoding.DecodeString(parts[1]); err != nil {
+			return 0, false
+		}
+	}
+	var payload struct {
+		Exp json.Number `json:"exp"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	if dec.Decode(&payload) != nil || payload.Exp == "" {
+		return 0, false
+	}
+	// exp 可能是整数秒，也可能带小数（少数签发方）；截断到秒。
+	if v, err := payload.Exp.Int64(); err == nil {
+		return v, v > 0
+	}
+	f, err := payload.Exp.Float64()
+	if err != nil || f <= 0 {
+		return 0, false
+	}
+	return int64(f), true
 }
 
 // applyRefresh 把刷新结果合并回 a。写回前重新校验快照（AND 语义，与旧实现一致）：

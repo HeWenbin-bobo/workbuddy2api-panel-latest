@@ -1651,7 +1651,7 @@ if ($('accGroupActions')) {
     if (b.dataset.gact !== 'checkin' &&
         !confirm('对分组「' + accGroupFilter + '」的 ' + targets.length + ' 个账号执行「' + act.verb + '」？')) return;
     b.disabled = true;
-    let ok = 0, already = 0, skippedN = 0;
+    let ok = 0, already = 0, skippedN = 0, inactiveN = 0;
     const bad = [];
     for (const s of targets) {
       const name = remarkText(s.uid, s.nickname || String(s.uid).slice(0, 8));
@@ -1664,6 +1664,7 @@ if ($('accGroupActions')) {
           const c = checkinBatchResult(r);
           if (c.already) { already++; continue; }
           if (c.skipped) { skippedN++; continue; }
+          if (c.inactive) { inactiveN++; continue; }
           if (!c.ok) { bad.push(name + '：' + c.text); continue; }
         }
         ok++;
@@ -1672,7 +1673,7 @@ if ($('accGroupActions')) {
     b.disabled = false;
     const tail = bad.length ? '，失败 ' + bad.length + ' 个（' + bad[0] + '）' : '';
     toast(b.dataset.gact === 'checkin'
-      ? '组内签到：新签到 ' + ok + ' 个' + (already ? '，今日已签 ' + already + ' 个' : '') + (skippedN ? '，不适用 ' + skippedN + ' 个' : '') + tail
+      ? '组内签到：新签到 ' + ok + ' 个' + (already ? '，今日已签 ' + already + ' 个' : '') + (skippedN ? '，不适用 ' + skippedN + ' 个' : '') + (inactiveN ? '，活动未开放 ' + inactiveN + ' 个' : '') + tail
       : '组内' + act.verb + '：成功 ' + ok + ' 个' + tail,
       bad.length ? 'warn' : 'ok');
     loadOverview(true);
@@ -3386,6 +3387,7 @@ function checkinResultNote(r) {
   if (state === 'skipped') return { message: r.checkin_message || r.skip_reason || '该账号不适用签到', severity: '' };
   if (state === 'already') return { message: '今天已签到，无需重复，上游不会再发积分' + balance, severity: '' };
   if (state === 'pending') return { message: '签到未完成：上游还在处理，稍后重试' + balance, severity: 'warn' };
+  if (state === 'inactive') return { message: '签到活动未开放或无资格' + (r.checkin_message ? '：' + r.checkin_message : '') + balance, severity: '' };
   if (state !== 'checked') return { message: '签到未完成：' + (r.checkin_message || '请稍后重试') + balance, severity: 'err' };
   const gain = typeof r.checkin_credit === 'number' ? '，+' + r.checkin_credit + ' 积分' : '';
   if (r.balance_error) return { message: '签到成功' + gain + '；余额刷新失败：' + r.balance_error, severity: 'err' };
@@ -3396,7 +3398,7 @@ function checkinResultNote(r) {
 function checkinBatchResult(r) {
   const n = checkinResultNote(r);
   const state = r.skipped ? 'skipped' : (r.checkin_state || (r.checkin_done ? 'checked' : 'failed'));
-  return { ok: state === 'checked', already: state === 'already', skipped: state === 'skipped', text: n.message };
+  return { ok: state === 'checked', already: state === 'already', skipped: state === 'skipped', inactive: state === 'inactive', text: n.message };
 }
 
 function taskOutcomeStatus(item) {

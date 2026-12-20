@@ -63,3 +63,48 @@ func TestGetCheckinActivityStatusGlobalFallsBack(t *testing.T) {
 		t.Fatalf("global fallback 路径不符: %v", paths)
 	}
 }
+
+// 字段名多形态兼容（对照 workbuddy-checkin 的 _flag）：camelCase、字符串布尔、
+// 嵌套 result/data 都要能解出来，不能静默全零（active=false 会被误当活动结束）。
+func TestGetCheckinActivityStatusKeyCompat(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want CheckinActivity
+	}{
+		{
+			name: "camelCase",
+			body: `{"code":0,"data":{"active":true,"todayCheckedIn":true,"streakDays":5,"dailyCredit":100,"todayCredit":50,"weekCheckinDays":3,"totalCredits":800,"endTime":"2026-12-31 23:59:59"}}`,
+			want: CheckinActivity{Active: true, TodayCheckedIn: true, StreakDays: 5, DailyCredit: 100, TodayCredit: 50, WeekCheckinDays: 3, TotalCredits: 800, EndTime: "2026-12-31 23:59:59"},
+		},
+		{
+			name: "string bool + alt keys",
+			body: `{"code":0,"data":{"is_active":"true","checked_in":"已签到","streak_days":"7","daily_credit":"100","end_time":" 2026-12-31 "}}`,
+			want: CheckinActivity{Active: true, TodayCheckedIn: true, StreakDays: 7, DailyCredit: 100, EndTime: "2026-12-31"},
+		},
+		{
+			name: "nested result",
+			body: `{"code":0,"data":{"result":{"active":true,"today_checked_in":true,"streak_days":9}}}`,
+			want: CheckinActivity{Active: true, TodayCheckedIn: true, StreakDays: 9},
+		},
+		{
+			name: "string false",
+			body: `{"code":0,"data":{"active":"false","today_checked_in":"0"}}`,
+			want: CheckinActivity{},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testClient(func(r *http.Request) (*http.Response, error) {
+				return jsonResp(200, tc.body), nil
+			})
+			st, err := c.GetCheckinActivityStatus(&auth.Auth{UID: "u1", AccessToken: "at"})
+			if err != nil {
+				t.Fatalf("err=%v", err)
+			}
+			if st != tc.want {
+				t.Fatalf("got %+v\nwant %+v", st, tc.want)
+			}
+		})
+	}
+}

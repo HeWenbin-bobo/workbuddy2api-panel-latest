@@ -57,7 +57,12 @@ func (s *Scheduler) checkinGlobal(a *auth.Auth) {
 		log.Printf("checkin %s: 国际版今天已签到（连登 %d 天，每日 %d 积分）", label, act.StreakDays, act.DailyCredit)
 		return
 	}
-	if err := s.cfg.Upstream.DailyCheckin(a); err != nil {
+	if rec, err := s.cfg.Upstream.CheckinReceipt(a); err != nil {
+		if rec.Inactive {
+			// 1002/1003：活动未开放或无资格，不是故障。
+			log.Printf("checkin %s: 国际版签到活动未开放/无资格（code=%d %s），跳过", label, rec.Code, rec.Msg)
+			return
+		}
 		if upstream.IsAlreadyCheckin(err) {
 			// 幂等：并发/重复触发时上游回「今天已签到」，语义是成功。
 			s.cfg.Pool.NoteCheckinDone(a.UID)

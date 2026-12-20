@@ -13,6 +13,7 @@ import (
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
 	"github.com/misakano7545/workbuddy2api-panel/internal/pool"
+	"github.com/misakano7545/workbuddy2api-panel/internal/taskhist"
 	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 )
 
@@ -292,5 +293,136 @@ func TestCheckinRetryStopsWhenActivityClosed(t *testing.T) {
 	s.retryMu.Unlock()
 	if pending != 0 {
 		t.Fatalf("补签队列未清空，仍有 %d 个号", pending)
+	}
+}
+
+// 1002（无资格）/ 1003（活动结束）不是故障：checkinOne 返回「不补签」哨兵、
+// taskhist 记 inactive（不是 failed）、不标今日已签。
+func TestCheckinInactiveCodeNotRecordedAsFailed(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"1002 无资格", http.StatusBadRequest, `{"code":1002,"msg":"无参与资格"}`},
+		{"1003 活动结束", http.StatusBadRequest, `{"code":1003,"msg":"活动已结束"}`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case strings.HasSuffix(r.URL.Path, "/daily-checkin"):
+					w.WriteHeader(c.status)
+					w.Write([]byte(c.body))
+				case strings.HasSuffix(r.URL.Path, "/checkin-activity-status"):
+					// 活动状态查询失败：逼流程走到写调用，靠回执 code 兜底。
+					w.WriteHeader(http.StatusInternalServerError)
+					w.Write([]byte(`{"code":500,"msg":"boom"}`))
+				default:
+					http.Error(w, "not found", 404)
+				}
+			}))
+			defer srv.Close()
+			p := pool.New("")
+			a := &auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999}
+			p.Add(a)
+			th := taskhist.Open(t.TempDir(), 0, 0)
+			s := New(Config{Pool: p, Tasks: th, Upstream: &upstream.Client{
+				HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL,
+			}})
+			done, err := s.checkinOne(a, "u1")
+			if done {
+				t.Fatal("1002/1003 没签成，不能返回 done")
+			}
+			if !errors.Is(err, errCheckinActivityClosed) {
+				t.Fatalf("应返回 errCheckinActivityClosed（不补签哨兵），实际 %v", err)
+			}
+			if p.CheckinDoneToday("u1") {
+				t.Fatal("不该标今日已签")
+			}
+			rows, rerr := th.Read(taskhist.Filter{UID: "u1", Task: taskhist.TaskCheckin})
+			if rerr != nil {
+				t.Fatalf("read taskhist: %v", rerr)
+			}
+			if len(rows) != 1 || rows[0].Status != taskhist.StatusInactive || rows[0].OK {
+				t.Fatalf("taskhist 应记一条 inactive/非 OK，实际 %+v", rows)
+			}
+		})
+	}
+}
+
+// runCheckin 主循环遇到活动已结束/1002/1003 时不能排补签（errCheckinActivityClosed
+// 是普通 error，IsTransientBilling 会误当网络错误放行）。
+func TestCheckinRunDoesNotQueueClosedActivityForRetry(t *testing.T) {
+	shrinkRetryDelays(t, 10*time.Millisecond)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/daily-checkin"):
+			w.WriteHeader(http.StatusBadRequest)
+			w.Write([]byte(`{"code":1003,"msg":"活动已结束"}`))
+		case strings.HasSuffix(r.URL.Path, "/checkin-activity-status"):
+			w.WriteHeader(http.StatusInternalServerError)
+		case strings.HasSuffix(r.URL.Path, "/get-user-resource"):
+			w.Write([]byte(`{"code":0,"data":{"Response":{"Data":{"Accounts":[{"CycleCapacitySize":1000,"CycleCapacityRemain":500}]}}}}`))
+		default:
+			http.Error(w, "not found", 404)
+		}
+	}))
+	defer srv.Close()
+	p := pool.New("")
+	p.Add(&auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	s := New(Config{Pool: p, Upstream: &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}})
+	s.RunCheckinNow()
+	s.retryMu.Lock()
+	pending := len(s.retryPending)
+	s.retryMu.Unlock()
+	if pending != 0 {
+		t.Fatalf("1003 活动结束不该排补签，retryPending=%d", pending)
+	}
+}
+
+// 签到互斥：runCheckin 已在跑时第二次触发直接跳过（不重复遍历账号、不重复打写请求）。
+func TestRunCheckinMutex(t *testing.T) {
+	var calls atomic.Int32
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/daily-checkin"):
+			calls.Add(1)
+			once.Do(func() { close(started) })
+			<-release
+			w.Write([]byte(`{"code":0,"msg":"ok","data":{}}`))
+		case strings.HasSuffix(r.URL.Path, "/checkin-activity-status"):
+			w.Write([]byte(`{"code":0,"data":{"active":true,"today_checked_in":false}}`))
+		case strings.HasSuffix(r.URL.Path, "/get-user-resource"):
+			w.Write([]byte(`{"code":0,"data":{"Response":{"Data":{"Accounts":[{"CycleCapacitySize":1000,"CycleCapacityRemain":500}]}}}}`))
+		default:
+			http.Error(w, "not found", 404)
+		}
+	}))
+	defer srv.Close()
+	p := pool.New("")
+	p.Add(&auth.Auth{UID: "u1", AccessToken: "at", RefreshToken: "rt", ExpiresAt: 9999999999})
+	s := New(Config{Pool: p, Upstream: &upstream.Client{HTTP: srv.Client(), ChatBaseCN: srv.URL, BillingBaseCN: srv.URL}})
+	done := make(chan struct{})
+	go func() { s.RunCheckinNow(); close(done) }()
+	<-started
+	// 第二次触发必须被闸拦下立即返回；若没拦下，它会卡在假上游的 release 上（超时判失败，
+	// 不用无限等待）。用 goroutine + select 而不是直接调用，避免变异实现把测试挂死。
+	second := make(chan struct{})
+	go func() { s.RunCheckinNow(); close(second) }()
+	select {
+	case <-second:
+	case <-time.After(2 * time.Second):
+		close(release)
+		<-done
+		t.Fatal("第二次 RunCheckinNow 未立即返回：互斥闸没有拦住并发签到")
+	}
+	close(release)
+	<-done
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("daily-checkin 调用 %d 次，want 1（第二次触发应被互斥闸跳过）", got)
 	}
 }

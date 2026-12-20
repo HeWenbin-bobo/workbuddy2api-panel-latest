@@ -133,3 +133,39 @@ func TestCheckinReceiptGlobalFallbackKeepsRaw(t *testing.T) {
 		t.Fatalf("paths=%v rec=%+v", paths, rec)
 	}
 }
+
+// TestCheckinInactiveCodes 1002（无资格）/ 1003（活动结束）不是故障：State 仍是 failed
+// （没签成），但 Inactive 必须为真，调用方据此不重试、不记失败、不报红。
+func TestCheckinInactiveCodes(t *testing.T) {
+	shortBillingRetry(t)
+	cases := []struct {
+		name     string
+		status   int
+		body     string
+		code     int
+		inactive bool
+	}{
+		{"1002 http400", 400, `{"code":1002,"msg":"无参与资格"}`, 1002, true},
+		{"1003 http400", 400, `{"code":1003,"msg":"活动已结束"}`, 1003, true},
+		{"1003 http200", 200, `{"code":1003,"msg":"活动已结束"}`, 1003, true},
+		{"10001 is not inactive", 400, `{"code":10001,"msg":"签到失败，请稍后重试"}`, 10001, false},
+		{"1002-like 10020 not inactive", 400, `{"code":10020,"msg":"x"}`, 10020, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testClient(func(r *http.Request) (*http.Response, error) {
+				return jsonResp(tc.status, tc.body), nil
+			})
+			rec, _ := c.CheckinReceipt(&auth.Auth{AccessToken: "at"})
+			if rec.State != CheckinFailed {
+				t.Fatalf("state=%q want failed（Inactive 不改 State）", rec.State)
+			}
+			if rec.Inactive != tc.inactive {
+				t.Fatalf("inactive=%v want %v (code=%d)", rec.Inactive, tc.inactive, rec.Code)
+			}
+			if tc.inactive && rec.Code != tc.code {
+				t.Fatalf("code=%d want %d", rec.Code, tc.code)
+			}
+		})
+	}
+}

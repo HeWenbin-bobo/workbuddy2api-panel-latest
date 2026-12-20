@@ -133,3 +133,33 @@ func TestCheckinFailureWordsBeatAlready(t *testing.T) {
 
 // pending（429 请求处理中）由内部重试阶梯覆盖，handler 层不重复跑 17 秒退避：
 // 见 internal/upstream/checkin_receipt_test.go 的 pending 用例。
+
+// TestCheckinInactiveCodeReportedAsInactive 1002/1003（活动未开放/无资格）不是故障：
+// 面板回 checkin_state=inactive（不是 failed），不带积分、不标 checkin_done、不带 checkin_error。
+func TestCheckinInactiveCodeReportedAsInactive(t *testing.T) {
+	useRealmForTest(t)
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{"1002", `{"code":1002,"msg":"无参与资格"}`},
+		{"1003", `{"code":1003,"msg":"活动已结束"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			up := checkinTestServer(t, http.StatusBadRequest, tc.body)
+			resp := doCheckin(t, up)
+			if resp.State != "inactive" || resp.Done || resp.OK {
+				t.Fatalf("resp=%+v want state=inactive done=false ok=false", resp)
+			}
+			if resp.Credit != nil {
+				t.Fatalf("inactive 不得带积分，got %d", *resp.Credit)
+			}
+			if resp.CheckinErr != "" {
+				t.Fatalf("inactive 不是故障，不该填 checkin_error：%q", resp.CheckinErr)
+			}
+			if !strings.Contains(resp.Message, "资格") && !strings.Contains(resp.Message, "结束") {
+				t.Fatalf("message=%q 应保留上游原文", resp.Message)
+			}
+		})
+	}
+}

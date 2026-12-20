@@ -54,10 +54,11 @@ const (
 
 // 结果状态。
 const (
-	StatusOK      = "ok"
-	StatusAlready = "already" // 上游幂等：今天已经签过
-	StatusFailed  = "failed"
-	StatusSkipped = "skipped"
+	StatusOK       = "ok"
+	StatusAlready  = "already" // 上游幂等：今天已经签过
+	StatusFailed   = "failed"
+	StatusSkipped  = "skipped"
+	StatusInactive = "inactive" // 上游 1002/1003：活动未开放/无资格，非故障（不重试、不告警）
 )
 
 const (

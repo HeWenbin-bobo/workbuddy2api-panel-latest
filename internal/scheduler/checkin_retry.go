@@ -107,9 +107,9 @@ func (s *Scheduler) checkinOne(a *auth.Auth, uid string) (bool, error) {
 	if actErr == nil && !act.Active {
 		log.Printf("WARN: checkin %s: 上游签到活动当前不生效（截止 %s），仍尝试签到", label, act.EndTime)
 	}
-	if err := s.cfg.Upstream.DailyCheckin(a); err != nil {
+	if rec, rerr := s.cfg.Upstream.CheckinReceipt(a); rerr != nil {
 		// "今天已签到"是幂等成功（上游对重复签到返回 code!=0），不再当失败打 error 行。
-		if upstream.IsAlreadyCheckin(err) {
+		if upstream.IsAlreadyCheckin(rerr) {
 			s.cfg.Pool.NoteCheckinDone(uid)
 			log.Printf("checkin %s: 今天已签到（幂等）", label)
 			_ = s.cfg.Tasks.RecordOnce(taskhist.Entry{
@@ -119,15 +119,26 @@ func (s *Scheduler) checkinOne(a *auth.Auth, uid string) (bool, error) {
 			})
 			return true, nil
 		}
-		log.Printf("WARN: checkin %s: %v", label, err)
+		// 1002（无资格）/ 1003（活动结束）不是故障：INFO 一行、不排补签、不记 failed。
+		// 沿用 errCheckinActivityClosed 哨兵（调用方一律「不重试」），taskhist 记 inactive。
+		if rec.Inactive {
+			log.Printf("checkin %s: 上游签到活动未开放/无资格（code=%d %s），跳过", label, rec.Code, rec.Msg)
+			_ = s.cfg.Tasks.RecordOnce(taskhist.Entry{
+				UID: uid, Nickname: a.NicknameValue(), Realm: a.Realm(), Task: taskhist.TaskCheckin,
+				Trigger: taskhist.TriggerSchedule, OK: false, Status: taskhist.StatusInactive,
+				Note: taskhist.SanitizeNote(fmt.Sprintf("code=%d %s", rec.Code, rec.Msg)),
+			})
+			return false, errCheckinActivityClosed
+		}
+		log.Printf("WARN: checkin %s: %v", label, rerr)
 		// 每一次失败都记（不用 RecordOnce）：失败次数本身就是信号，
 		// 一天失败三次和失败一次是两件事。
 		_ = s.cfg.Tasks.Record(taskhist.Entry{
 			UID: uid, Nickname: a.NicknameValue(), Realm: a.Realm(), Task: taskhist.TaskCheckin,
 			Trigger: taskhist.TriggerSchedule, OK: false, Status: "failed",
-			Note: taskhist.SanitizeNote(err.Error()),
+			Note: taskhist.SanitizeNote(rerr.Error()),
 		})
-		return false, err
+		return false, rerr
 	}
 	// 首次签到成功此前静默——排查「签到到底跑没跑」时无迹可循（幂等行只在重复触发时
 	// 出现），成功也落一行。

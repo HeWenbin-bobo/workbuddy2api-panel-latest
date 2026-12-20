@@ -17,6 +17,7 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -1467,6 +1468,10 @@ func (p *Panel) accountCheckin(w http.ResponseWriter, r *http.Request) {
 	} else {
 		receipt, err := p.cfg.Upstream.CheckinReceipt(a)
 		checkinState = string(receipt.State)
+		if receipt.Inactive {
+			// 1002（无资格）/ 1003（活动结束）：没签成但不是故障，前端按非错误配色展示。
+			checkinState = "inactive"
+		}
 		checkinMsg = receipt.Msg
 		if err != nil && checkinMsg == "" {
 			checkinMsg = err.Error()
@@ -1495,7 +1500,9 @@ func (p *Panel) accountCheckin(w http.ResponseWriter, r *http.Request) {
 	}
 	if checkinMsg != "" {
 		resp["checkin_message"] = checkinMsg
-		if !checkinDone {
+		// inactive（1002/1003）不是故障：保留 message 供展示，但不填 checkin_error（否则前端
+		// 兼容路径/外部脚本会把它当失败）。
+		if !checkinDone && checkinState != "inactive" {
 			resp["checkin_error"] = checkinMsg
 		}
 	}
@@ -1616,6 +1623,11 @@ func (p *Panel) checkinAll(w http.ResponseWriter, r *http.Request) {
 	}
 	go func() {
 		defer p.finishBatch()
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("ERR: panel checkinAll panic: %v\n%s", r, debug.Stack())
+			}
+		}()
 		p.cfg.Scheduler.RunCheckinNow()
 	}()
 	log.Printf("panel: 手动全量签到已触发（含猫猫旅行）")
@@ -1634,6 +1646,11 @@ func (p *Panel) travelAll(w http.ResponseWriter, r *http.Request) {
 	}
 	go func() {
 		defer p.finishBatch()
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("ERR: panel travelAll panic: %v\n%s", r, debug.Stack())
+			}
+		}()
 		p.cfg.Scheduler.RunTravelNow()
 	}()
 	log.Printf("panel: 手动全量旅行巡检已触发")
@@ -1677,6 +1694,11 @@ func (p *Panel) activityAll(w http.ResponseWriter, r *http.Request) {
 	}
 	go func() {
 		defer p.finishBatch()
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("ERR: panel activityAll panic: %v\n%s", r, debug.Stack())
+			}
+		}()
 		p.cfg.Scheduler.RunActivityNow()
 	}()
 	log.Printf("panel: 手动全量活跃上报已触发")
@@ -1695,6 +1717,11 @@ func (p *Panel) keepaliveAll(w http.ResponseWriter, r *http.Request) {
 	}
 	go func() {
 		defer p.finishBatch()
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("ERR: panel keepaliveAll panic: %v\n%s", r, debug.Stack())
+			}
+		}()
 		p.cfg.Scheduler.RunKeepaliveNow()
 	}()
 	log.Printf("panel: 手动全量保活已触发")

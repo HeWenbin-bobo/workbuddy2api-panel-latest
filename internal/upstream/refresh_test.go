@@ -1,6 +1,8 @@
 package upstream
 
 import (
+	"encoding/base64"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -267,5 +269,86 @@ func TestRefreshPanicReleasesWaiters(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("waiter hung after leader panic")
+	}
+}
+
+// 刷新响应兼容 snake_case（access_token / refresh_token / expires_in，对照 workbuddy-checkin
+// wb.py::normalize_token）：只认 camelCase 会把成功响应当成「no accessToken」失败。
+func TestRefreshSnakeCaseResponse(t *testing.T) {
+	c := testClient(func(r *http.Request) (*http.Response, error) {
+		return jsonResp(200, `{"code":0,"data":{"access_token":"newat","refresh_token":"newrt","expires_in":3600}}`), nil
+	})
+	a := &auth.Auth{AccessToken: "at", RefreshToken: "rt", ExpiresAt: 1}
+	if err := c.RefreshToken(a); err != nil {
+		t.Fatalf("snake_case 刷新应成功: %v", err)
+	}
+	if a.AccessToken != "newat" || a.RefreshToken != "newrt" {
+		t.Fatalf("tokens=%q/%q want newat/newrt", a.AccessToken, a.RefreshToken)
+	}
+	if a.ExpiresAt <= time.Now().Unix()+3000 {
+		t.Fatalf("expiresAt=%d 应按 expires_in 推进", a.ExpiresAt)
+	}
+}
+
+// 缺 expiresIn 时用 JWT exp 兜底：旧实现保留旧 ExpiresAt，旧值已过则每次请求都触发刷新风暴。
+func TestRefreshFallsBackToJWTExp(t *testing.T) {
+	exp := time.Now().Add(2 * time.Hour).Unix()
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`))
+	payload := base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(`{"exp":%d,"iat":%d}`, exp, exp-7200)))
+	at := header + "." + payload + ".sig"
+	c := testClient(func(r *http.Request) (*http.Response, error) {
+		return jsonResp(200, fmt.Sprintf(`{"code":0,"data":{"accessToken":%q}}`, at)), nil
+	})
+	a := &auth.Auth{AccessToken: "oldat", RefreshToken: "rt", ExpiresAt: 1}
+	if err := c.RefreshToken(a); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	if a.ExpiresAt != exp {
+		t.Fatalf("expiresAt=%d want JWT exp=%d", a.ExpiresAt, exp)
+	}
+}
+
+// JWT 也没有 exp / 非 JWT：保留旧 ExpiresAt（不写 0、不推进到未来）。
+func TestRefreshNoExpiresInNoJWTExpPreservesExpiry(t *testing.T) {
+	c := testClient(func(r *http.Request) (*http.Response, error) {
+		return jsonResp(200, `{"code":0,"data":{"accessToken":"not-a-jwt"}}`), nil
+	})
+	a := &auth.Auth{AccessToken: "at", RefreshToken: "rt", ExpiresAt: 1753600000}
+	if err := c.RefreshToken(a); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	if a.ExpiresAt != 1753600000 {
+		t.Fatalf("expiresAt should be preserved, got %d", a.ExpiresAt)
+	}
+}
+
+// 脏 expiresIn（>10 年）：保留旧值（不把 ExpiresAt 推到荒谬未来）。
+func TestRefreshDirtyExpiresInPreservesExpiry(t *testing.T) {
+	c := testClient(func(r *http.Request) (*http.Response, error) {
+		return jsonResp(200, `{"code":0,"data":{"accessToken":"newat","expiresIn":999999999}}`), nil
+	})
+	a := &auth.Auth{AccessToken: "at", RefreshToken: "rt", ExpiresAt: 1753600000}
+	if err := c.RefreshToken(a); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	if a.ExpiresAt != 1753600000 {
+		t.Fatalf("脏 expiresIn 应保留旧 expiresAt，got %d", a.ExpiresAt)
+	}
+}
+
+// JWT exp 已在过去：不写（保持旧值），避免写出一个已过期时间。
+func TestRefreshJWTExpInPastIgnored(t *testing.T) {
+	header := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none"}`))
+	payload := base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(`{"exp":%d}`, time.Now().Add(-time.Hour).Unix())))
+	at := header + "." + payload + ".sig"
+	c := testClient(func(r *http.Request) (*http.Response, error) {
+		return jsonResp(200, fmt.Sprintf(`{"code":0,"data":{"accessToken":%q}}`, at)), nil
+	})
+	a := &auth.Auth{AccessToken: "oldat", RefreshToken: "rt", ExpiresAt: 1753600000}
+	if err := c.RefreshToken(a); err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	if a.ExpiresAt != 1753600000 {
+		t.Fatalf("过期 JWT exp 不应写入，got %d", a.ExpiresAt)
 	}
 }
