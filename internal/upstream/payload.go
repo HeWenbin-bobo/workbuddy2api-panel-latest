@@ -25,14 +25,15 @@ var reuEscape = regexp.MustCompile(`\\u\{([0-9a-fA-F]{1,6})\}|\\u([0-9a-fA-F]{4}
 var nulPattern = regexp.MustCompile(`\\x\{0+\}|\\x00|\\u0{4}|\\u\{0+\}`)
 
 // re2Pattern 把 JS 正则里 RE2 不认的 \u 转义译成 \x{...}，并验证能编译。
-// 不含 \u 时原样返回（正常 pattern 零额外开销）；译后仍编不过返回 false，由调用方丢弃。
+// 不含 \u 时仍要编译校验：lookahead (?=...)、反向引用 \1 等 RE2 不支持的语法
+// 上游会 11133/11129 拒整包（hub v2.8.2 同口径）；编不过返回 false，由调用方丢弃。
 func re2Pattern(p string) (string, bool) {
-	if !strings.Contains(p, `\u`) {
-		return p, true
+	q := p
+	if strings.Contains(p, `\u`) {
+		q = reuEscape.ReplaceAllStringFunc(p, func(m string) string {
+			return `\x{` + strings.Trim(m[2:], "{}") + `}`
+		})
 	}
-	q := reuEscape.ReplaceAllStringFunc(p, func(m string) string {
-		return `\x{` + strings.Trim(m[2:], "{}") + `}`
-	})
 	if _, err := regexp.Compile(q); err != nil {
 		return "", false
 	}

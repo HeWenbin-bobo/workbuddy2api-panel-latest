@@ -344,7 +344,7 @@ func cleanupOrphanToolCalls(messages []any) ([]any, bool) {
 					}
 					if id, ok := tc["id"].(string); ok && id != "" {
 						callIDs[id] = true
-						if toolCallNameMissing(tc) {
+						if toolCallNameMissing(tc) || toolCallArgsTruncated(tc) {
 							nameBadIDs[id] = true
 						}
 						hasTraffic = true
@@ -458,4 +458,16 @@ func toolCallNameMissing(tc map[string]any) bool {
 		return true
 	}
 	return strings.TrimSpace(name) == ""
+}
+
+// toolCallArgsTruncated 报告调用参数是否是「非空但无法解析成 JSON」的残缺形态
+// （hub v2.8.2：断流后客户端把半截 arguments 写回历史，出站原样带上去会被上游
+// 11133 拒整包）。空串/纯空白（无参工具）与合法 JSON 一律不算残缺，零改动。
+func toolCallArgsTruncated(tc map[string]any) bool {
+	fn, ok := tc["function"].(map[string]any)
+	if !ok {
+		return false
+	}
+	args, _ := fn["arguments"].(string)
+	return isTruncatedArguments(args)
 }

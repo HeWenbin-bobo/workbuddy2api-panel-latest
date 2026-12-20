@@ -1053,3 +1053,36 @@ func TestNormalizeToolListMigratesLegacyFunctions(t *testing.T) {
 		t.Fatalf("migrated name=%v", fn["name"])
 	}
 }
+
+// TestNormalizeToolPatternsDropsRE2Unsupported 不含 \u 但 RE2 不支持的语法（lookahead /
+// 反向引用）也要编译校验并丢弃（hub v2.8.2）：留着会被上游 11133/11129 拒整包。
+func TestNormalizeToolPatternsDropsRE2Unsupported(t *testing.T) {
+	patternOf := func(t *testing.T, body string) (string, bool) {
+		t.Helper()
+		out := string(PrepareBodyOptWithEfforts([]byte(body), false, nil))
+		var obj map[string]any
+		if err := json.Unmarshal([]byte(out), &obj); err != nil {
+			t.Fatalf("out not json: %v", err)
+		}
+		props := obj["tools"].([]any)[0].(map[string]any)["function"].(map[string]any)["parameters"].(map[string]any)["properties"].(map[string]any)
+		q := props["q"].(map[string]any)
+		p, ok := q["pattern"].(string)
+		return p, ok
+	}
+	for _, pat := range []string{
+		`^a(?=b)`, // lookahead
+		`^a(?!b)`, // negative lookahead
+		`^(a)\1$`, // backreference（JSON 里反斜杠要双写）
+	} {
+		pj, _ := json.Marshal(pat)
+		body := `{"messages":[],"tools":[{"type":"function","function":{"name":"t","parameters":{"properties":{"q":{"type":"string","pattern":` + string(pj) + `}}}}}]}`
+		if got, ok := patternOf(t, body); ok {
+			t.Errorf("RE2 不支持的 pattern 应被丢弃，得到 %q（输入 %q）", got, pat)
+		}
+	}
+	// 合法无 \u pattern 原样保留（回归：不能因提前编译误删正常 pattern）。
+	body := `{"messages":[],"tools":[{"type":"function","function":{"name":"t","parameters":{"properties":{"q":{"type":"string","pattern":"^[a-z0-9_-]+$"}}}}}]}`
+	if got, ok := patternOf(t, body); !ok || got != `^[a-z0-9_-]+$` {
+		t.Errorf("合法 pattern 应原样保留，得到 %q ok=%v", got, ok)
+	}
+}
