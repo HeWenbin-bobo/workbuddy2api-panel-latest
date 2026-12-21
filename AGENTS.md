@@ -206,7 +206,8 @@ git ls-files --others --exclude-standard   # 未跟踪文件：空才算干净
 - 未经明确确认不执行 `git commit/tag/push`；`reset/rebase`、强推和删除历史必须明确指示。提交前检查 `git status` 与 `git diff --cached`。
 - 提交信息沿用本仓惯例：`<type>(<scope>): 中文描述`（`feat/fix/chore/test`，scope 如 `panel`/`pool`/`upstream`/`proxypool`/`autobot`/`server`）；关联 issue 在句尾标 `（issue #N）`。
 - **commit 必须写详细**（用户要求，2026-12-19；2026-12-21 再次强调「把这条规则写进去」）：**每一次** commit（不只是大改/合并）标题之外都必须有 body，逐条写清楚「做了什么 / 为什么这样做 / 涉及哪些模块或文件 / 验证方式与结果 / 未验证项（如有） / 风险与回滚」。不要一句话 commit、不要只写标题；合并/大改的 body 按条目列关键决策；纯文档/测试提交也要写清核对方式。正文用中文，结尾带 `Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>`。
-- **用户明确说「commit / push / 合回 main」时即视为授权**：按「先 commit（详细 body）→ 在 main 上 ff-only 合入分支 → `git push origin main`」执行；仍只推 `origin`，绝不推上游（见「上游边界」）。未获明确指示时不得擅自 commit/tag/push。
+- **用户明确说「commit / push / 合回 main」时即视为授权**：按「先 commit（详细 body）→ 在 main 上 ff-only 合入分支（若分支领先 main 多笔，`main` 上 `git merge --ff-only <分支>` 即可把整条分支的提交线性带入）→ `git push origin main`」执行；仍只推 `origin`，绝不推上游（见「上游边界」）。未获明确指示时不得擅自 commit/tag/push。
+- **每次收尾交付（保存进度 / 整理文件 / 更新文档 / 合回 main）都要按同一条 checklist 走**：① 读 `git status` 与 `git log`，确认工作区干净、无未跟踪文件、无子目录残留 `.omc/`（`internal/panel/.omc/` 这种会随 OMC 在子目录运行再生，`rm -rf` 即可）；② 根目录只留受跟踪的 16 个文件 + `.gitignore` 覆盖的 `.omc/`/`.idea/`/`.remember/`；③ 新学到的经验写进「踩过的坑」（编号 +1，不重排）、进度写进顶部对应轮次段、基线计数更新为当前 `git ls-files` 实数；④ commit 用详细 body（见上一条）；⑤ `bash` 里验证并清理临时文件/容器后，再 ff-only 合 main 并 push。
 - 在 main 上直接做小修可以，但较大改动或 CI/发布相关改动先开分支验证，再合 main。
 - **验证没做完就不许合 main**：分支上必须把本轮约定的全部验证跑完（编译 / 测试 / `-race` / 端到端冒烟 / 浏览器真实渲染冒烟），**验证报告里不允许出现"未验证项"还照常合并**。写完"未做 X"却仍然合并，等于把 X 的风险推给线上——这条不因为"测试大体都绿了"而豁免。合 main 前把「未验证项」一节再过一遍：有就补做，补不了就明确告诉用户并等其决定。
 
