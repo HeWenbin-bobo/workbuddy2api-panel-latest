@@ -136,7 +136,7 @@ const ends = (a, n) => (a || []).find(b => b.act === n) || null;
   ctx.mrRules = [];
   assert.equal(ctx.mrRulePlan(noExp, 'exec'), null, '没规则时无到期号不挂');
 
-  // 列头合计与悬停：按当前渲染行数、逐日明细。
+  // 列头合计与悬停：按当前渲染行数、逐日明细；disabled 号不进合计（快照冻结）。
   ctx.mrRules = [{ id: 'r1', name: '不烧积分', mode: 'deny' }];
   const sum = ctx.mrExpSummary([expiring, noExp]);
   assert.equal(sum.accounts, 1);

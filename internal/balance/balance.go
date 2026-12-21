@@ -17,7 +17,9 @@ package balance
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -85,6 +87,9 @@ type Recorder struct {
 	path   string
 	points []Point // 按 TS 升序维护（Add 时追加，采样本身即时间递增）
 	dirty  bool
+	// flushMu 串行化落盘（快照→写盘→rename 整段）：后台 ticker 与面板 Save() 可并发进
+	// flush，没有它时旧快照会盖掉新快照。锁序：先 flushMu 后 mu。
+	flushMu sync.Mutex
 
 	// 每账号的上次采样时刻，用于「距上次不足 sampleInterval 则跳过」的节流
 	// （防止高频调用把曲线打成锯齿）。
@@ -302,9 +307,10 @@ func (r *Recorder) pruneDaysLocked(now time.Time) {
 // ---------------------------------------------------------------- 持久化 ----
 
 func (r *Recorder) load() error {
-	raw, err := os.ReadFile(r.path)
+	// safefile.Read：正文坏（掉电留全 0/被截断）时回退 .bak，不把唯一历史当成空。
+	raw, err := safefile.Read(r.path, nil)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, fs.ErrNotExist) {
 			return nil // 首次启动：空历史
 		}
 		return err
@@ -344,6 +350,8 @@ func (r *Recorder) flush(force bool) {
 	if r == nil || r.path == "" {
 		return
 	}
+	r.flushMu.Lock()
+	defer r.flushMu.Unlock()
 	r.mu.Lock()
 	if !r.dirty && !force {
 		r.mu.Unlock()
@@ -354,34 +362,21 @@ func (r *Recorder) flush(force bool) {
 	r.mu.Unlock()
 
 	raw, err := json.Marshal(snap)
+	if err == nil {
+		err = os.MkdirAll(filepath.Dir(r.path), 0o755)
+	}
+	if err == nil {
+		err = safefile.WriteKeep(r.path, raw, 0o600)
+	}
 	if err != nil {
-		log.Printf("[balance] 序列化失败: %v", err)
-		r.retryDirty()
-		return
-	}
-	if err := os.MkdirAll(filepath.Dir(r.path), 0o755); err != nil {
-		log.Printf("[balance] 建目录失败: %v", err)
-		r.retryDirty()
-		return
-	}
-	// 走 safefile（2026-12-03 持久化审查 M3）：原先 os.WriteFile(tmp)+Rename
-	// 无 fsync、无 .bak —— 掉电留下截断文件后，启动时按空历史开始，30 秒后
-	// 第一次 flush 用空数据覆盖原文件，整段历史静默丢失且无 .bak 可救。
-	if err := safefile.WriteKeep(r.path, raw, 0o600); err != nil {
-		log.Printf("[balance] 落盘失败（下轮重试）: %v", err)
-		r.retryDirty()
+		// 写失败恢复 dirty：否则要等下一条采样才再试，期间崩溃即丢（同族：usage 的 noteFlushFailure）。
+		log.Printf("[balance] 落盘失败: %v", err)
+		r.mu.Lock()
+		r.dirty = true
+		r.mu.Unlock()
 	}
 }
 
-// retryDirty 落盘失败时把 dirty 置回，让下一轮 flush 重试。
-//
-// 原先失败路径直接返回而 dirty 已被清掉：若之后再没有新采样（账号都停用、
-// 或只是长时间无变化），这次修改就永远不重试（同族：usage 的 noteFlushFailure）。
-func (r *Recorder) retryDirty() {
-	r.mu.Lock()
-	r.dirty = true
-	r.mu.Unlock()
-}
 
 // Save 立即落盘（关闭前调用）。
 func (r *Recorder) Save() { r.flush(true) }

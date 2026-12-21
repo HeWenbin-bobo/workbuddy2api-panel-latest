@@ -98,9 +98,11 @@ func TestContinueReaderUsageRidesFinishFrame(t *testing.T) {
 	utAssertNoFakeChoiceUsage(t, chunks, "stop")
 }
 
-// TestContinueReaderTruncationTerminalCarriesUsage 断流降级路径：补的截断终态帧
-// （finish_reason=length）就是那条「最后一条终态帧」，usage 必须并进它，而不是
-// 再单独发一条纯 usage 帧。
+// TestContinueReaderTruncationTerminalCarriesUsage 断流降级路径（issue #418 之后）：
+// 收尾补的是 error 帧（StreamInterruptedPayload，不再补 finish_reason=length），
+// 跨段合计 usage 不能因此丢掉——没有任何带 finish_reason 的终态帧时回退成标准
+// 纯 usage 帧 choices:[]（OpenAI 网关靠空 choices 的 usage 帧收尾），且绝不出现
+// 「假 choice + usage」帧；同时断流 error 帧恰好一条、位于正文之后。
 func TestContinueReaderTruncationTerminalCarriesUsage(t *testing.T) {
 	cut := `data: {"id":"c1","model":"m","choices":[{"index":0,"delta":{"content":"半截正文"}}]}` + "\n\n" +
 		`data: {"id":"c1","model":"m","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}` + "\n\n"
@@ -112,7 +114,57 @@ func TestContinueReaderTruncationTerminalCarriesUsage(t *testing.T) {
 		t.Fatalf("read: %v", err)
 	}
 	chunks, _ := utParseChunks(t, string(out))
-	utAssertNoFakeChoiceUsage(t, chunks, upstream.TruncationFinishReason)
+	// 断流收尾 = error 帧（恰好一条，不是 finish_reason=length）。
+	errFrames, usageFrames := 0, 0
+	usageOnFinish := false
+	for _, obj := range chunks {
+		if e, ok := obj["error"].(map[string]any); ok {
+			if e["code"] == "upstream_stream_interrupted" {
+				errFrames++
+			}
+			continue
+		}
+		chs, _ := obj["choices"].([]any)
+		u, hasUsage := obj["usage"].(map[string]any)
+		if !hasUsage || u == nil {
+			if len(chs) == 0 {
+				t.Errorf("严格客户端会拒收的空 choices 帧: %v", obj)
+			}
+			continue
+		}
+		usageFrames++
+		if len(chs) == 0 {
+			continue // 标准纯 usage 帧（(a) 分支）合法
+		}
+		for _, ci := range chs {
+			c, _ := ci.(map[string]any)
+			if c == nil {
+				continue
+			}
+			d, _ := c["delta"].(map[string]any)
+			if fr, _ := c["finish_reason"].(string); fr != "" {
+				usageOnFinish = true
+			} else if len(d) == 0 {
+				t.Errorf("假 choice + usage 帧（OpenAI 网关认不出收尾）: %v", obj)
+			}
+		}
+	}
+	if errFrames != 1 {
+		t.Errorf("断流 error 帧数=%d want 1:\n%s", errFrames, out)
+	}
+	if strings.Contains(string(out), `"finish_reason":"length"`) {
+		t.Errorf("断流不该再补 finish_reason=length（issue #418）:\n%s", out)
+	}
+	if usageFrames != 1 {
+		t.Errorf("usage 帧数=%d want 1（usage 不能丢）:\n%s", usageFrames, out)
+	}
+	_ = usageOnFinish
+	if errIdx, bodyIdx := strings.Index(string(out), `"code":"upstream_stream_interrupted"`), strings.Index(string(out), "半截正文"); errIdx < 0 || bodyIdx < 0 || errIdx < bodyIdx {
+		t.Errorf("error 帧必须在正文之后:\n%s", out)
+	}
+	if upstream.TruncationFinishReason != "length" {
+		t.Fatalf("非流式聚合仍用 length 标截断，常量被改了: %q", upstream.TruncationFinishReason)
+	}
 }
 
 // TestContinueReaderUsageOnlyStreamFallsBackToEmptyChoices 全程没有终态帧（异常路径：

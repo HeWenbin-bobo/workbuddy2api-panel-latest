@@ -1,9 +1,9 @@
 package server
 
-// issue #407（上游 b973708）：全池原模型 6004 → 自动降级到等价模型后，粘性在循环外按
-// **原模型**解析一次，可用集合为空 → stickyUID 空，降级模型上每轮加权随机选号（报告
-// 实测：同一会话降级后 423 个请求切号 278 次）。修复后降级入口按新模型重解析，会话钉
-// 在降级模型的同一账号上。
+// issue #407：全池原模型 6004 → 自动降级到等价模型后，粘性在循环外按**原模型**解析
+// 一次，可用集合为空 → stickyUID 空，降级模型上每轮加权随机选号（报告实测：同一会话
+// 降级后 423 个请求切号 278 次）。修复后降级入口按新模型重解析，会话钉在降级模型的
+// 同一账号上。
 //
 // 判定口径：给两个号，pool 的随机源固定取下标 0（无修复时降级模型恒选 u1）；
 // 会话键选成 FNV-1a(key)%2==1（粘性分配恒选 u2）。断言降级模型（-sg）上的两次
@@ -25,7 +25,7 @@ import (
 	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 )
 
-// modelAuthUpstream 记录每次出站请求的 model 与 Authorization：本测试的判据是
+// modelAuthUpstream = modelAwareUpstream 加 Authorization 捕获：本测试的判据是
 // 「降级模型上的请求用了哪个账号的 token」，只看模型不够。
 type modelAuthUpstream struct {
 	mu    sync.Mutex
