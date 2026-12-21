@@ -701,6 +701,19 @@ DMG 未公证，首次打开需要右键 →「打开」。
 | **刷新响应 snake_case + JWT exp 兜底** | refresh 响应同时认 `access_token`/`refresh_token`/`expires_in`（camelCase 优先）；缺 `expiresIn` 时解码新 token 的 JWT `exp` 反推剩余秒数（仍受 10 年上限与「过期/脏值保留旧 ExpiresAt」约束）（workbuddy-checkin） |
 | **checkin-activity-status 多键兼容** | 活动状态解析对字段名归一（去下划线/连字符小写）：兼容 camelCase、`is_active`/`enabled`/`checked_in` 等别名、字符串布尔（`"true"`/`"1"`/`"已签到"`）与嵌套 `result`/`data`；认不出的字段保持零值（fail-open） |
 | **签到触发互斥 + 后台任务 recover** | `Scheduler.checkinRunning` 闸让排程 `runCheckin` 与面板手动 `RunCheckinNow` 互斥（已在跑时跳过本次触发）；`runBatch` 每类任务 goroutine 与面板手动全量任务 goroutine 加 `recover`（打 ERR + 堆栈，一个坏任务不带走整个进程/定时循环，`batchRunning` 闸仍归还）（SignDock） |
+| **断流收尾补 error 帧（#418）** | 上游流无 finish_reason、无 [DONE] 就断且网关续写/盲重试接不上时，补 `{"error":{"code":"upstream_stream_interrupted",...}}` 帧（不再是 `finish_reason=length`——那是「输出撞上限」语义，Agent 客户端会当正常结束不重试）；responses 折成 `response.failed`、messages 折成 `event: error`；上游真给过 `length` 的收尾照旧回放；非流式聚合仍用 `length` 标截断 |
+| **到期积分优先清仓硬路由 1~7 日窗口** | `pool.expiring_first_days`（含今天的 CST 自然日窗口，默认 1=仅今日，范围 1..7 越界夹紧；热生效，保留 `expiring_today_first` 开关）：窗口内最早到期号优先，桶扣完切下一个；面板「清仓窗口」下拉含仅今日 / 今日+明日 / 3 天 / 4/5/6/7 天；`HasExpiringFirstCandidate` 只在确有窗口内候选时绕过会话粘性，成功仍 Bind |
+| **首条 tool 结果前 system/developer 插入消息后移（#419）** | 工具配对整理里，插在首条 tool 结果之前的 system/developer 消息同样后移到配对之后，避免上游把工具结果当非法历史 |
+| **跟随上游限流行标「不拦截」（#420）** | 模型限流映射页对「跟随上游」的限流行标「不拦截」，与手动限流行区分开 |
+| **OpenCode 2.x 模板（#417）** | 客户端接入页 OpenCode 模板切到 2.x 的 providers / package / settings 语法 |
+| **配置页语音合成/识别开关（#414）** | 「配置 → 功能」补 `features.tts_enabled` / `features.asr_enabled` 勾选框 |
+| **积分到期分布：账号 × 剩余天数矩阵** | 「积分构成」页到期分布改为账号 × 剩余天数的热力矩阵（格值按最大格归一化、右侧合计列、底部逐日合计行），配「7 天内到期 / 30 天内到期 / 合计积分」药丸与可点图例（图例即筛选：点账号从统计剔除/恢复）；账号池页到期快照仍为分档列表 |
+| **落盘写侧互斥 / 坏文件降级 / 失败恢复 dirty** | `balance` / `quotascan` / `usage` 的 flush 加串行锁（快照→写盘→rename 整段，旧快照不再盖新快照）；`balance`/`quotascan`/`ratelimit`/`taskjobs` 读取走 `safefile.Read`（坏主文件回退 `.bak`）；写失败恢复 dirty 下轮重试；`ratelimit` Upsert/Save 串行化（并发改策略不丢覆盖项）；坏 `task-jobs.json` 不阻断启动 |
+| **首片无 name 的工具调用不丢 name** | `stripToolCallNames` 只在真正透传非空 name 后才记 seen：上游首片只有 id+arguments、name 后到时不删；messages 适配器给 tool_use 加参数缓冲，name 到达前收到的 arguments 开块时整段补发 `input_json_delta` |
+| **入站体超限统一 413 `payload_too_large`** | `/v1/search`、`/v1/fetch`、`/v1/audio/speech`（1 MiB）、`/v1/videos/generations`（4 MiB）、`/mcp`（12 MiB）由静默截断改 `LimitReader(limit+1)` 判超限回 413；watermark multipart 解析前 `MaxBytesReader` 钳体（超限 413，不先落盘） |
+| **面板跨站写闸 + API no-store** | 非 GET/HEAD 请求遇浏览器跨站证据（`Sec-Fetch-Site: cross-site` / `Origin: null` / Origin 或 Referer 与 Host 不符）回 403 `cross_site_request_blocked`（`Sec-Fetch-Site` 存在时以它为准，nginx 改写 Host 不误拦同源；脚本不带这些头照常）；面板所有响应统一 `Cache-Control: no-store` |
+| **三处静默不生效修复** | `transferRollback` 回滚已执行但 manifest 标记落盘失败时响应带 `warning`；`panel.poll_interval_sec` 加入 `restartRequiredFields`（UI 可改但仅装配期读取）；模型页 `mdLocks` 改请求 `/panel/api/overview`（此前打不存在的 `/panel/api/status` 恒 404） |
+| **示例配置全覆盖** | `config.example.json` 补齐 26 个缺失 Config 键（`server.head_keepalive`、`pool.reserve_credits_by_realm`、`models.aliases`、整段 `alerting` 等）+ `TestConfigExampleCoversAllConfigKeys` 覆盖守护测试 |
 | **模型行内「测」弹框修复** | 「模型与档位」行内「测」弹出的账号选择框原先 `cell.insertBefore(box, btn)` 抛 `NotFoundError`（按钮包在 `<div>` 里不是 `td` 直接子节点，点「测」无反应）；改为插到 `btn.parentNode`（issue #334 回归） |
 | **配置页档位降级提示按当前下拉重算** | 「默认网关档位」下拉改动未保存时，降级提示用模型 `supported_efforts` + 已保存 `thinking.model_defaults` 在本地按 `ResolveGatewayEffort` 同规则重算（此前拿后端按已保存策略算的 `gateway_effort_wanted` 对比，未保存时提示为空/误报） |
 
