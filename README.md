@@ -701,4 +701,6 @@ DMG 未公证，首次打开需要右键 →「打开」。
 | **刷新响应 snake_case + JWT exp 兜底** | refresh 响应同时认 `access_token`/`refresh_token`/`expires_in`（camelCase 优先）；缺 `expiresIn` 时解码新 token 的 JWT `exp` 反推剩余秒数（仍受 10 年上限与「过期/脏值保留旧 ExpiresAt」约束）（workbuddy-checkin） |
 | **checkin-activity-status 多键兼容** | 活动状态解析对字段名归一（去下划线/连字符小写）：兼容 camelCase、`is_active`/`enabled`/`checked_in` 等别名、字符串布尔（`"true"`/`"1"`/`"已签到"`）与嵌套 `result`/`data`；认不出的字段保持零值（fail-open） |
 | **签到触发互斥 + 后台任务 recover** | `Scheduler.checkinRunning` 闸让排程 `runCheckin` 与面板手动 `RunCheckinNow` 互斥（已在跑时跳过本次触发）；`runBatch` 每类任务 goroutine 与面板手动全量任务 goroutine 加 `recover`（打 ERR + 堆栈，一个坏任务不带走整个进程/定时循环，`batchRunning` 闸仍归还）（SignDock） |
+| **模型行内「测」弹框修复** | 「模型与档位」行内「测」弹出的账号选择框原先 `cell.insertBefore(box, btn)` 抛 `NotFoundError`（按钮包在 `<div>` 里不是 `td` 直接子节点，点「测」无反应）；改为插到 `btn.parentNode`（issue #334 回归） |
+| **配置页档位降级提示按当前下拉重算** | 「默认网关档位」下拉改动未保存时，降级提示用模型 `supported_efforts` + 已保存 `thinking.model_defaults` 在本地按 `ResolveGatewayEffort` 同规则重算（此前拿后端按已保存策略算的 `gateway_effort_wanted` 对比，未保存时提示为空/误报） |
 

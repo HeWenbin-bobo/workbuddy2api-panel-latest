@@ -2196,7 +2196,9 @@ $('mdBody').addEventListener('click', async ev => {
   box.innerHTML = '<select style="max-width:150px">' + opts + '</select> ' +
     '<button class="xs primary" type="button" data-go="1">发</button> ' +
     '<button class="xs ghost" type="button" data-cancel="1">取消</button>';
-  cell.insertBefore(box, btn);
+  // btn 包在 <div style="margin-top:4px"> 里，不是 td 的直接子节点：直接
+  // cell.insertBefore(box, btn) 会抛 NotFoundError（issue #334 的「测」点了没反应）。
+  btn.parentNode.insertBefore(box, btn);
   const sel = box.querySelector('select');
   box.querySelector('[data-cancel]').addEventListener('click', () => box.remove());
   const go = box.querySelector('[data-go]');
@@ -2864,11 +2866,43 @@ async function loadConfig() {
 
 /* 默认网关档位不支持提示：选中档位若高于/低于某些模型的支持范围，网关会按
    「≤ 目标档的最高支持档，没有更低的正档则取最低正档」降级（off 不参与降级）。
-   数据来自 /panel/api/models 的 gateway_effort_wanted vs gateway_effort——
-   后端用出站同一套 ResolveGatewayEffort 算的，提示与真实注入不会漂移。
+   后端 /panel/api/models 的 gateway_effort_wanted / gateway_effort 用出站同一套
+   ResolveGatewayEffort 算，但那是按**已保存**的策略算的：下拉刚改、还没保存时
+   拿它对比新选的档位会永远对不上（保存前看不到影响面）。所以这里用模型条目里
+   的 supported_efforts + 已保存的 thinking.model_defaults（逐模型覆盖优先）在本地
+   按同一套规则重算，保存前后都能如实提示。resolveGatewayEffortJS 是 Go 侧
+   ResolveGatewayEffort 的镜像（internal/upstream/effort_policy.go），改一边必须
+   同步另一边并跑 internal/panel 的 TestAppJSEffortDowngradeNote。
 
    只在「改了默认档」时才需要重算，但模型目录是异步拉的（可能比配置晚到），
    所以两处都调：配置回填后、模型列表加载后。目录为空时静默隐藏（不编造）。 */
+const EFFORT_RANK_JS = { off: 0, minimal: 1, low: 2, medium: 3, high: 4, xhigh: 5, max: 6 };
+function resolveGatewayEffortJS(want, supported) {
+  want = String(want == null ? '' : want).trim().toLowerCase();
+  if (want === 'off' || want === 'none' || want === 'disabled') return 'off';
+  const sup = (Array.isArray(supported) ? supported : []).map(s => String(s == null ? '' : s).trim().toLowerCase()).filter(Boolean);
+  if (!sup.length) return '';
+  if (want === '' || want === 'max') {
+    let best = '', bestRank = -1;
+    for (const s of sup) {
+      const idx = EFFORT_RANK_JS[s];
+      if (idx !== undefined && idx > bestRank) { best = s; bestRank = idx; }
+    }
+    return best || sup[sup.length - 1];
+  }
+  const wantRank = EFFORT_RANK_JS[want];
+  if (wantRank === undefined) return '';
+  let best = '', bestRank = -1, lowest = '', lowestRank = 1 << 30;
+  for (const s of sup) {
+    const idx = EFFORT_RANK_JS[s];
+    if (idx === undefined) continue;
+    if (s === want) return s;
+    if (idx === 0) continue; // off 只作为显式目标，不参与降级（与 Go 侧同口径）
+    if (idx < lowestRank) { lowest = s; lowestRank = idx; }
+    if (idx <= wantRank && idx > bestRank) { best = s; bestRank = idx; }
+  }
+  return best || lowest;
+}
 function refreshEffortDowngradeNote() {
   const el = $('effortDowngradeNote');
   if (!el) return;
@@ -2876,20 +2910,33 @@ function refreshEffortDowngradeNote() {
   const want = sel ? String(sel.value || '').trim().toLowerCase() : '';
   const models = (typeof mdAll !== 'undefined' && Array.isArray(mdAll)) ? mdAll : [];
   if (!want || !models.length) { el.textContent = ''; return; }
-  // 只统计「真正会降级」的模型：目标档与生效档不同，且生效档非空（空 = 不改写，
-  // 比如该模型根本没声明档位，不属于降级）。
-  const downgraded = models.filter(m => {
-    const got = String(m.gateway_effort || '').trim().toLowerCase();
-    const w = String(m.gateway_effort_wanted || '').trim().toLowerCase();
-    return got && w === want && got !== want;
-  });
+  // 逐模型覆盖（thinking.model_defaults）：键 "realm:model" 精确优先，其次裸名。
+  const md = (typeof cfgLoaded !== 'undefined' && cfgLoaded && cfgLoaded.thinking && cfgLoaded.thinking.model_defaults) || {};
+  const overrides = {};
+  for (const k of Object.keys(md || {})) {
+    const v = String(md[k] == null ? '' : md[k]).trim().toLowerCase();
+    if (v && v !== 'inherit') overrides[String(k).trim().toLowerCase()] = v;
+  }
+  // 只统计「真正会降级」的模型：目标档解析后与目标不同，且解析结果非空/非 off
+  // （空 = 不改写，比如该模型根本没声明档位，不属于降级）。目标档被 model_defaults
+  // 覆盖成别的档的模型不参与「默认档 want」的提示——它按自己的覆盖档走（与后端
+  // gateway_effort_wanted 只按 DefaultEffortFor 算的口径一致）。
+  const downgraded = [];
+  for (const m of models) {
+    const id = String(m.id || '');
+    const i = id.indexOf(':');
+    const realm = i > 0 ? id.slice(0, i).toLowerCase() : '';
+    const bare = (i > 0 ? id.slice(i + 1) : id).toLowerCase();
+    const target = overrides[realm + ':' + bare] || overrides[bare] || want;
+    if (target !== want) continue;
+    const got = resolveGatewayEffortJS(target, m.supported_efforts);
+    if (!got || got === 'off' || got === target) continue;
+    downgraded.push({ id, got });
+  }
   if (!downgraded.length) { el.textContent = ''; return; }
   // 按落点聚合，最多列前三个，其余归到「等 N 个」——几十个模型全列出来会把面板撑爆。
   const byTarget = {};
-  for (const m of downgraded) {
-    const t = String(m.gateway_effort || '').toLowerCase();
-    (byTarget[t] || (byTarget[t] = [])).push(m.id || '');
-  }
+  for (const d of downgraded) (byTarget[d.got] || (byTarget[d.got] = [])).push(d.id);
   const parts = Object.keys(byTarget).sort().map(t => byTarget[t].length + ' 个降到 ' + t);
   el.textContent = '⚠ 当前有 ' + downgraded.length + ' 个模型不支持 ' + want + '：' + parts.join('、') +
     '（逐个模型可在「模型与档位」页的「网关档位」列单独指定）';
