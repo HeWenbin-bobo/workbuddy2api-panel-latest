@@ -3435,8 +3435,16 @@ const packageEndLayout = "2006-01-02 15:04:05"
 // parsePackageEndTime 统一解析上游套餐到期时间。空值、格式异常返回 false，
 // 调用方据此保守地不把该包计入最早到期路由。
 func parsePackageEndTime(raw string) (time.Time, bool) {
+	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return time.Time{}, false
+	}
+	// 显式时区偏移（RFC3339 / ISO-8601，含 Z）按偏移解析，不再硬套北京时间
+	// （hub v2.8.4：_package_expire_epoch 优先显式偏移）；无偏移仍按 UTC+8 墙钟。
+	for _, layout := range []string{time.RFC3339Nano, "2006-01-02T15:04:05Z0700", "2006-01-02 15:04:05Z07:00"} {
+		if t, err := time.Parse(layout, raw); err == nil {
+			return t.In(softRateResetLoc), true
+		}
 	}
 	t, err := time.ParseInLocation(packageEndLayout, raw, softRateResetLoc)
 	if err != nil {

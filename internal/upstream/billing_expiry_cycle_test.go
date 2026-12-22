@@ -308,3 +308,32 @@ func TestGlobalExpiryMarksEstimatedBucket(t *testing.T) {
 		t.Fatalf("有 DeductionEndTime 的批次不该标注：%+v", buckets[1])
 	}
 }
+
+// parsePackageEndTime 对显式时区偏移（RFC3339 / ISO-8601 / Z）按偏移解析，
+// 无偏移仍按 UTC+8 墙钟（hub v2.8.4 同口径）。
+func TestParsePackageEndTimeExplicitOffset(t *testing.T) {
+	// 2026-12-24T00:00:00+08:00 == 2026-12-23T16:00:00Z == UTC+8 的 12-24 00:00。
+	want := time.Date(2026, 12, 24, 0, 0, 0, 0, softRateResetLoc)
+	cases := []string{
+		"2026-12-24T00:00:00+08:00",
+		"2026-12-23T16:00:00Z",
+		"2026-12-23T16:00:00.000Z",
+		"2026-12-24T00:00:00+0800",
+		"2026-12-24 00:00:00+08:00",
+		"2026-12-24 00:00:00", // 无偏移：UTC+8 墙钟
+	}
+	for _, raw := range cases {
+		got, ok := parsePackageEndTime(raw)
+		if !ok || !got.Equal(want) {
+			t.Fatalf("parsePackageEndTime(%q) = %v ok=%v, want %v", raw, got, ok, want)
+		}
+	}
+	// 显式偏移不是 +08:00 时按偏移换算：UTC 的 12-24 00:00 是 UTC+8 的 12-24 08:00。
+	got, ok := parsePackageEndTime("2026-12-24T00:00:00Z")
+	if !ok || got.Hour() != 8 || got.Day() != 24 {
+		t.Fatalf("UTC 偏移未换算: %v ok=%v", got, ok)
+	}
+	if _, ok := parsePackageEndTime("  "); ok {
+		t.Fatal("空白串应解析失败")
+	}
+}
