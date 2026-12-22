@@ -717,3 +717,4 @@ DMG 未公证，首次打开需要右键 →「打开」。
 | **模型行内「测」弹框修复** | 「模型与档位」行内「测」弹出的账号选择框原先 `cell.insertBefore(box, btn)` 抛 `NotFoundError`（按钮包在 `<div>` 里不是 `td` 直接子节点，点「测」无反应）；改为插到 `btn.parentNode`（issue #334 回归） |
 | **配置页档位降级提示按当前下拉重算** | 「默认网关档位」下拉改动未保存时，降级提示用模型 `supported_efforts` + 已保存 `thinking.model_defaults` 在本地按 `ResolveGatewayEffort` 同规则重算（此前拿后端按已保存策略算的 `gateway_effort_wanted` 对比，未保存时提示为空/误报） |
 
+| **吐字速率折线空档淡虚线（上游 942bfe1）** | 用量页「吐字速率」折线在无样本空档（该小时无非流式请求，AvgTPS=0）两侧有效点之间画淡虚线（`<line class="speedgap">`，不冒充 0 tok/s），图注追加「空档 N 段（虚线 = 该小时无非流式速率样本）」并同步 title |

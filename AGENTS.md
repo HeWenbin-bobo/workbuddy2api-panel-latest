@@ -18,7 +18,14 @@
 | 参考了哪些外部实现、各自贡献了什么 | 「参考上游与借鉴来源」（`misakano7545/workbuddy2api-panel` 与 `niyouqianma/workbuddy2api-hub`） |
 | 验证 / 起服务 / 跑测试 | 「验证与验收」（Docker、node、GOPROXY、浏览器冒烟的具体命令与坑） |
 
-> **当前基线**：Go 1.26.10，全部包跑 `go build ./...` + `go test ./...`（2026-12-22 计数：599 个 `*_test.go`、33 个测试包、890 个跟踪文件、84 个 `TestAppJS*`；以后写新文件后按 `git ls-files '*_test.go' | wc -l` 与 `git ls-files '*_test.go' | xargs -n1 dirname | sort -u | wc -l` 更新，别沿用过时数字）。执行事实以当前代码为准；历史记录用于追溯，不用旧结果替代本轮验收。
+> **当前基线**：Go 1.26.10，全部包跑 `go build ./...` + `go test ./...`（2026-12-22 计数：600 个 `*_test.go`、33 个测试包、891 个跟踪文件、84 个 `TestAppJS*`；以后写新文件后按 `git ls-files '*_test.go' | wc -l` 与 `git ls-files '*_test.go' | xargs -n1 dirname | sort -u | wc -l` 更新，别沿用过时数字）。执行事实以当前代码为准；历史记录用于追溯，不用旧结果替代本轮验收。
+
+> **12-22 本轮（分支 `feat/upstream-fusion-2026-12-22`，merge 提交 `3b96593` 合入 upstream/main `942bfe1`）**：
+> - **真 merge 上游**：`git fetch upstream` 后 upstream/main 从 `33505d9` 推进到 `942bfe1`（新增 1 个提交 `feat(panel): 吐字速率折线空档改淡虚线连接并标注段数`）。`git merge-tree` 预演零冲突，`git merge --no-ff --no-commit upstream/main` 自动合并干净。上游改动：`internal/panel/app.js` 的 `renderUsageSpeedChart` 在无样本空档两侧有效点之间画 `<line class="speedgap">` 淡虚线（不画 0 tok/s）、统计 `gapCount`、图注追加「· 空档 N 段（虚线 = 该小时无非流式速率样本）」并同步 `note.title`；`index.html` 加 `.uschart-body .speedgap` 样式（accent 色、1.2 宽、3 3 虚线、0.4 透明度）；新增 `internal/panel/usage_speed_gap_frontend_test.go`（`TestUsageSpeedChartGapBridge`）。本地上一轮修复（`btn.parentNode.insertBefore`、`resolveGatewayEffortJS`）原样保留。
+> - **参考仓巡查（只读，未整仓搬运）**：`niyouqianma/workbuddy2api-hub` 12-22 新提交 `0607710`（v2.8.4：SSE 写超时 1s→30s #203、Go MCP 鉴权与 `/v1/tools/*` 转发 #205、身份版本 CLI 2.191.3 / VSCode 1.151.1 / OpenAI Node SDK 7.2.0、`X-Agent-Core: agent-cli`、RE2 不支持 pattern 字符类漏判修复、`refresh_revocation_confirmed` 优先、`_package_expire_epoch` 显式时区偏移优先、弹窗交互修复）与 `16cef47`（`soonest_today_expiring_ts` 按 UTC+8 当日午夜）。逐项对照：① 本仓 Go `http.Server` 未设 `WriteTimeout`（只设 `IdleTimeout` 流中空闲上限），不存在 SSE 1s 写超时问题，不搬；② 本仓 `POST /mcp` 已是原生实现（`internal/server/mcp.go`），无 Go/Python 双内核转发问题；③ 身份版本本仓按官方分发包静态取证钉死 CN 5.13.2/CLI 2.185.0、GL 5.12.5/CLI 2.181.0，hub 的 CLI 2.191.3 是另一套版本线，不套用；④ RE2 pattern 本仓 `re2Pattern` 一律 `regexp.Compile` 校验，Go RE2 原生拒绝 `(?P=)`/`(?#)`/`(?x)`/`\G`/`\Z`/`\R`/`\h`/`\K` 与字符类内误判，不存在 hub 手写检测器的漏判；⑤ `refresh_revocation_confirmed`：本仓 `MarkRenewDead` 已区分 `renew_dead`/`session_dead` 且禁用需人工 revive，等价；⑥ **吸收 1 项**：`parsePackageEndTime`（`internal/upstream/client.go`）优先解析 RFC3339/ISO-8601 显式时区偏移（含 `Z`、`+0800`、`YYYY-MM-DD HH:MM:SS±HH:MM`），无偏移仍按 UTC+8 墙钟；新增 `TestParsePackageEndTimeExplicitOffset`（`billing_expiry_cycle_test.go`）；⑦ 到期「今日午夜」本仓 `cst` 已统一 UTC+8 自然日，等价。`yreidev/workbuddy2api-panel` 最新仍是 `1fc0c6d`（1.16.0），无新提交。
+> - **发版命名/历史规则（写进「版本发布」）**：按用户要求，AGENTS.md「版本发布」补明 releases 命名参考上游规则（`v<上海时间 YYYY.M.D.HHMM>`、Release 标题 = 标签、`--generate-notes` 生成 `## What's Changed` + `**Full Changelog**` compare 链接，或手写中文 `## 本次发版包含` / `### 新增` / `### 修复` / `### 验证` 结构），每次 Release 必须有 history 写清做了什么。
+> - **验收（12-22）**：容器 `wb-smoke5`（`wb-gonode:1.26` = golang 1.26.12 + node v20.19.2）`go build ./...`、`go vet ./...` 通过；`go test -count=1 -v ./...` **33 包 ok / 0 FAIL / 3010 PASS / 24 SKIP / 84 个 `TestAppJS*`**；`go test -race` 6 包（pool/upstream/panel/scheduler/server/cmd/server）+ 改动后 `internal/upstream` 单包 `-race` ok；隔离实例 `wb-smoke5` + mock 上游 + 自签 CA + 宿主机 Playwright 真 Chrome 全细节 E2E（重建二进制后重跑）：**476/476 PASS / 0 FAIL**，0 page JS 错误、0 未预期 console 错误、0 5xx（15 条 409 批量互斥噪声、4 条 400/422 负向输入预期）。**未覆盖**：真实上游账号链路（全部由单测/契约测试 + mock 上游 E2E 覆盖）。
+> - **文档**：README「与上游的差异」表补 942bfe1 行（吐字速率折线空档淡虚线 + 空档 N 段标注）；基线计数更新 891 跟踪文件 / 600 `*_test.go` / 33 测试包 / 84 `TestAppJS*`。
 
 > **12-19 本轮（`check/upstream-2026-12-19` → merge `9e1638a` 已合 main 并推送；调研分支 `research/upstream-fusion-2026-12-19`）**：
 > - **真 merge 上游**：把 `upstream/main`（`117210a`，相对上次基线 `6cc1616` 共 59 个提交）**真正 merge** 进 main（merge commit `9e1638a`，父 `06b40ec` + `117210a`），`git rev-list --left-right --count main...upstream/main` 从 `65 59` 变为 `76 0`，GitHub compare 显示 ahead 76 / behind 0，**消除「59 commits behind」横幅**。此前只 cherry-pick 等价内容永远不减 behind（git 只看祖先关系）。
@@ -112,6 +119,7 @@
 - 媒体保留线 / 出站字段清理 / 异常收尾 / 裸 500 不 `NoteError` / `WWW-Authenticate` 诊断头等 12-16 批次（提交 `3cd9f52`，见「当前进度」）。
 - 12-17 融合批次：托管 web_search 开关 `features.hosted_web_search_enabled`（上游 `13f2f63` / #396）、事件页 off 说明与推理筛选（`cc8fb0c` / #393）、到期提醒三档（PR #385）、账号池多选批量暂停/恢复（PR #386 + `b242c71` 列序）、出站 prompt 双向脱敏（`a3123b8` / #378，`internal/upstream/redact.go`）；对照 hub #163 补 `/v1/responses` 标准历史项兼容（`function` role、`reasoning_text`/`refusal`）；对照 hub #158 给 `NoteModelCost` 加单次 credit 异常值上限（>5000 忽略）。**B1 调研结论（不改代码）**：`3304711297/workbuddy2api` 的 12 项审计缺陷对本仓无新增可移植项（B-02 分域连坐已按 realm 实现、B-03 11140 rate-limiting 已落 softRate、B-04/B-06 对应机制本仓不存在或已用 `time.Time` 统一）；`bluechonk/modelmux` #472 的「连接层失败不计账号连败」本仓已由 `egress.go` 出口级归因覆盖；其「睡眠唤醒跳一轮」只对本地常驻桌面进程有意义，本仓余额刷新 ticker 在服务端/容器部署下不适用（仅 Windows 桌面场景可后续考虑）。
 - **12-19 调研（`research/upstream-fusion-2026-12-19`，仅文档未改代码）**：直接上游已 100% 融合（behind 0）；上游 4 个未合 `autobot/*` 分支仅剩 `prompt.token_budget` 配置键未接线（`payload.go` 已有 `PromptInputLimit`/`trimToTokenBudget` 无调用方）与 `config.forward` 旁路反代（产品决策）；hub `6ed5eed` 可借鉴 `/v1/messages` 顶层 `effort`、`cch=` 计费头清洗、SSE 顶层 `credit` 采集；yreidev `10dc388` 的 refreshToken 一次性重放防护（立即落盘 + 12153 回读磁盘）；3304711297 的 `textParts` 裸字符串。**不取**：hub 403/11140 改 12h 冷却（本地 11140 = 硬禁用，四层风控语义）、`?key=` 查询参数（只认 Bearer，安全取舍）、`strict_settlement`（本仓无 SQLite 账本锁）。计划见 `.omc/plans/upstream-fusion-improvements-2026-12-19.md`。
+- **12-22 调研（hub v2.8.4 `0607710` + `16cef47`）**：逐项对照后**吸收 1 项**——`parsePackageEndTime` 优先解析 RFC3339/ISO-8601 显式时区偏移（含 `Z` / `+0800` / `YYYY-MM-DD HH:MM:SS±HH:MM`），无偏移仍按 UTC+8 墙钟（hub `_package_expire_epoch`），测试 `TestParsePackageEndTimeExplicitOffset`。其余不搬：SSE 1s 写超时（本仓 `http.Server` 未设 `WriteTimeout`）、Go MCP 双内核转发（本仓 `POST /mcp` 原生）、身份版本 CLI 2.191.3（另一套版本线，本仓钉官方分发包 CN 5.13.2/CLI 2.185.0、GL 5.12.5/CLI 2.181.0）、RE2 pattern 手写检测漏判（本仓 `re2Pattern` 一律 `regexp.Compile`）、`refresh_revocation_confirmed`（本仓 `MarkRenewDead` 已分 `renew_dead`/`session_dead`）、今日午夜 UTC+8（本仓 `cst` 已统一）。`yreidev/workbuddy2api-panel` 无新提交（仍 `1fc0c6d` 1.16.0）。
 - 12-18 融合批次（第 1~3 批，见「当前进度」）：`IsRefreshThrottled` 频控不计死（hub / wb-desktop `04042c9`）、refresh 频控 5 分钟重试、11-128 通道风控等 1.6s 同号重发（hub / wb-desktop）、429 `X-RateLimit-Reset(-At)` 头（hub #720）、`normalizeToolList` 工具名/裸工具/旧 `functions` 整理（hub `normalize_tools`）、11115 裁剪重试与 token 估算（hub `context_budget.py`）、导出 `device_token`（jiangwanying 分支）、`glm-5.4` 元数据（hub #162）；上游 `f234340` / `86a8d5f`（PR #361）/ `8b4682e`（#400）/ `3e19b9d`（PR #357）。完整调研与优先级表在 `.omc/plans/upstream-hub-fusion-plan-2026-12-18.md`（该目录被 `.gitignore` 覆盖，不入库）。
 
 **吸收纪律**：hub 的实现是 Python/另一套架构，吸收时**按本仓 Go 架构重写并补回归测试**，不直接搬运；引用处写明 hub 的 issue/PR 号或文件名便于追溯。新增「参考上游」只在 `AutoBot.yml` 的 `repos` 清单里登记，**不**新增 git remote（`upstream` 只指向 `misakano7545/workbuddy2api-panel`，避免 `git fetch upstream` 拉错仓）。
@@ -438,12 +446,32 @@ docker run -d --name wb2api-test-merge --restart no --user 10001:10001 \
 
 不跟上游 `1.x`。发版是打时间标签并推送，工作流看到 `v*` 才创建 Release。
 
-版本号是上海时间，形如 `v2026.9.26.711`：
+### 命名规则（参考上游 releases）
 
-- `2026.9.26` 是日期，月和日不补零
-- `711` 是 7:11，时不补零、分两位、不带秒
+标签 / Release 命名对齐直接上游 `misakano7545/workbuddy2api-panel` 的 releases（上游实例：`v2026.12.19.1002`、`v2026.12.16.1225`、`v2026.12.6.750`）：
+
+- 格式 `v<上海日期>.<上海时分>`，日期与时间均不补零：`2026.9.26` 是日期（月、日不补零），`711` 是 7:11（时不补零、分两位、不带秒）
+- **Release 标题与标签同名**（`--title "v${VERSION}"`，不另起中文标题）
 - 标签、Release、二进制用同一个号；二进制里不带 `v`，面板会自己加
 - 不要打 `v1.x` 标签，也不要手改 `appVersion`
+- 只有 `v*` 标签触发 release；`workflow_dispatch` 只构建 artifact，不隐式建标签
+
+### 发布历史（Release body 必须写清每次做了什么）
+
+**每次 Release 都必须有 history 正文**，写清楚这次发版包含什么——不能留空 body。上游两种形态都可以参考：
+
+1. **自动生成（默认，上游多数版本用）**：工作流 `gh release create "v${VERSION}" dist/*.zip --title "v${VERSION}" --generate-notes` 生成
+   - `## What's Changed` + 逐条 `* <提交/PR 标题> by @<作者> in <PR 链接>`
+   - 可选 `## New Contributors`
+   - 结尾 `**Full Changelog**: https://github.com/<owner>/<repo>/compare/<上一标签>...<当前标签>`
+   - 发布前确认上一标签以来确实有提交（`git log --oneline <上一标签>..HEAD`），否则说明这是误发/重发
+2. **手写中文（上游部分版本用，如 `v2026.11.29.1052`）**：`## 本次发版包含`，按 `### 新增` / `### 修复` / `### 验证` 分节，逐条写清改动点、涉及模块与验证方式。补写/改写用：
+   ```bash
+   gh release edit "v$VERSION" --notes-file release-notes.md
+   ```
+   新建时也可以 `--notes-file` 替代 `--generate-notes`（两者都行，但正文不能空）。
+
+### 打标签
 
 ```bash
 # 注意：本机（Windows / git-bash）没有 tzdata，`TZ=Asia/Shanghai date` 会**静默回落 UTC**，
@@ -458,9 +486,9 @@ git push origin "v$VERSION"
 
 ## 踩过的坑（Bug 教训，勿重蹈）
 
-> 编号是历史交叉引用的稳定标识，不因整理而重排。新增教训从当前最大编号 +1 开始（当前下一条为 45）。按函数名、提交号或错误文本全文检索。
+> 编号是历史交叉引用的稳定标识，不因整理而重排。新增教训从当前最大编号 +1 开始（当前下一条为 46）。按函数名、提交号或错误文本全文检索。
 >
-> **分段索引**：1～3 判据同源 / 账号分支｜4～6 鉴权 / 兜底 / 幂等｜7 网络与代理｜8 AutoBot｜9～10 验收假绿（依赖缺失 / ok 不等于做成）｜11～15 并发 / 作用域 / 批量操作与测试有效性｜16～17 随机粒度与判据时效｜18～19 指针字段与文案一致性｜20～22 配置校验 / 远程部署 / 代理出口真实性｜23 验证流程（合并前必做项）｜24 协议字段兼容性（对端收尾契约）｜25 本机中文编码（GBK vs UTF-8）｜26 本机代理与浏览器（Tailscale 段绕过）｜27 合并上游的「提前 return」语义回退｜28 真机旁路测试的隔离判据｜29 远端构建与密钥外显（apk 源 / agent 脱敏）｜30 客户端版本跟版（4 处常量 / CN-GL CLI 不同步 / 安装包静态取证）｜31 浏览器冒烟（agent-browser 登录与清理）｜32 选择性吸收上游提交（cherry-pick 冲突与 reset --merge 陷阱）｜33 积分包单位过滤（CapacityUnit=point 资源点包不算积分）｜34 代理池自愈边界（0 值 omitempty / 退役解耦额度 / 熔断 / 手动修复 / 同出口 IP / 多探针 / 按需探测 / 告警桥接）｜35 出站脱敏（请求级会话 / 128 位占位符 / 精确模板豁免 / 变异判据）｜36 出站工具整理（无名占位工具 / 顶层 name 扁平工具 / 裸服务端工具）｜37 本轮验证与浏览器实操（容器装 PyYAML / config API 裸对象 / agent-browser 登录与截图）｜38 真 merge 上游消 behind 横幅（-race 抓上游测试 race / 合并冲掉本地测试 / 语义回退再查）｜39 共享底层副作用式落盘的 FilePath 归属｜40 不补签哨兵被当瞬时失败｜41 DOM insertBefore 参照节点必须是直接子节点｜42 前端未保存预览不能拿后端按已保存配置算的派生值｜43 隔离容器真 Chrome E2E 实操清单｜44 merge 上游前确认上游 main 是否只推了测试（生产实现被误留后推）。
+> **分段索引**：1～3 判据同源 / 账号分支｜4～6 鉴权 / 兜底 / 幂等｜7 网络与代理｜8 AutoBot｜9～10 验收假绿（依赖缺失 / ok 不等于做成）｜11～15 并发 / 作用域 / 批量操作与测试有效性｜16～17 随机粒度与判据时效｜18～19 指针字段与文案一致性｜20～22 配置校验 / 远程部署 / 代理出口真实性｜23 验证流程（合并前必做项）｜24 协议字段兼容性（对端收尾契约）｜25 本机中文编码（GBK vs UTF-8）｜26 本机代理与浏览器（Tailscale 段绕过）｜27 合并上游的「提前 return」语义回退｜28 真机旁路测试的隔离判据｜29 远端构建与密钥外显（apk 源 / agent 脱敏）｜30 客户端版本跟版（4 处常量 / CN-GL CLI 不同步 / 安装包静态取证）｜31 浏览器冒烟（agent-browser 登录与清理）｜32 选择性吸收上游提交（cherry-pick 冲突与 reset --merge 陷阱）｜33 积分包单位过滤（CapacityUnit=point 资源点包不算积分）｜34 代理池自愈边界（0 值 omitempty / 退役解耦额度 / 熔断 / 手动修复 / 同出口 IP / 多探针 / 按需探测 / 告警桥接）｜35 出站脱敏（请求级会话 / 128 位占位符 / 精确模板豁免 / 变异判据）｜36 出站工具整理（无名占位工具 / 顶层 name 扁平工具 / 裸服务端工具）｜37 本轮验证与浏览器实操（容器装 PyYAML / config API 裸对象 / agent-browser 登录与截图）｜38 真 merge 上游消 behind 横幅（-race 抓上游测试 race / 合并冲掉本地测试 / 语义回退再查）｜39 共享底层副作用式落盘的 FilePath 归属｜40 不补签哨兵被当瞬时失败｜41 DOM insertBefore 参照节点必须是直接子节点｜42 前端未保存预览不能拿后端按已保存配置算的派生值｜43 隔离容器真 Chrome E2E 实操清单｜44 merge 上游前确认上游 main 是否只推了测试（生产实现被误留后推）｜45 发 Release 的命名与历史照上游规则（每次 Release 必须有 history 正文）。
 
 1. **签到判据两处漂移**（`f6c4a45`）：面板登录入口的签到判据没对齐 `SupportsPersonalGrowth`，同一账号「能不能签到」在 UI 显示和实际执行不一致。**凡「某账号该不该做某事」的判据，只许一份实现，UI 与引擎必须同源。**
 
@@ -546,6 +574,8 @@ git push origin "v$VERSION"
 43. **隔离容器真 Chrome E2E 的实操清单（mock 上游 + 断言写法）**（2026-12-21）：① mock 上游要按 uid 返回昵称（`/console/account` 读昵称表），否则面板 `balance_all`→`syncNicknames` 会把全部昵称改成 `MockNick-<uid4>` 并写回 auths；② mock 控制面 `null` 值重置为默认空容器（不是删键）；③ 401 失效潮第一次只累计 `session_dead_fails=1`（阈值 3 才禁用），断言应看 `auth_state=session_dead`/`session_dead_fails>=1`；④ 派发暂停卡片等 overview 刷新（5s 轮询或点刷新）后才渲染，11140/401 触发后立即断言会读到旧 DOM；⑤ `#cfgForm [data-realm]` 会先命中 tab 按钮（用 `label.fld[data-realm]`）；⑥ 日志频道单独筛选时无频道标签（`logNote` 才有 `N 行`）；种子行 7 位 uid 前缀不满足 `remarkSysLog` 的 8 位匹配（真实行 `CN主号(u-cn-ok-)` 才替换）；角色块 `innerText` 被 CSS 大写，用 `textContent`；⑦ 批量互斥 409 会作为 `console error` 出现（预期噪声），负向输入校验用例的 400/422 同理——测试里分类计数而非一律当失败；⑧ 每次改完 `app.js` 要 `docker cp` 进容器并重编 `/tmp/wb` 再跑浏览器（面板资源是 `go:embed`）；⑨ 冒烟容器固定名（`wb-smoke3`），跑完按 PID 停 mock/server、`docker rm -f`、删临时目录；⑩ 断言详情要截全（如整行 `innerText` 而非前 120 字符），否则失败时看不到后半段。
 
 44. **merge 上游前要确认「上游 main 刚推的是不是只有测试」**（2026-12-21/22，`032612f`）：上游 `419e182`（跨站写闸标题）只提交了 `csrf_test.go`，`ff1f2c9`/`9234433`/`db4f7e5` 同样只提交了测试，生产实现（`172c639`/`9c6a652`/`8bbd685`/`c6506b7`/`7376163` 等，提交信息写明「上一批只提交了回归测试，生产改动被误留在 stash/随后才推」）在之后才推上 main。第一次 merge 到 `419e182` 后 `go test ./...` 12 项红（实测 `upstream/main@419e182` 自身也红：TestCrossSiteWriteBlocked / TestLoadCorruptFallsBackToBak / TestConcurrentUpsertKeepsAllOverrides / TestFlushStaleSnapshotCannotOverwriteNewer / TestSmallEndpointOverLimitIs413 / TestLateToolNameNotStripped / TestMessagesToolArgsBeforeNameNotLost / TestWatermarkMultipartBodyCappedBeforeSpool），核对 `git log upstream/main` 发现有新提交后 `git merge --abort` 重来。**教训**：① merge 前后各 `git fetch upstream` 一次并看 `git log --oneline <旧>..upstream/main`；② 合并产物测试红时先判断「是本地冲突解错」还是「上游自己就没实现」，可另解一份 `git archive upstream/main` 到容器跑同测试对照；③ 看到只有 `*_test.go` 的 commit 要警惕，它可能是「测试先行、实现待补」的半成品。
+
+45. **发 Release 的命名与历史要照上游规则来**（2026-12-22，用户要求）：本仓发版标签/标题/正文对齐直接上游 `misakano7545/workbuddy2api-panel` 的 releases——标签 `v<上海日期不补零>.<HHMM>`（如 `v2026.12.19.1002`）、Release 标题 = 标签、`gh release create ... --generate-notes` 生成 `## What's Changed` + `**Full Changelog**: compare/<prev>...<cur>`；**每次 Release 必须有 history 正文**写清做了什么（自动 notes 或手写中文 `## 本次发版包含` / `### 新增` / `### 修复` / `### 验证`，`gh release edit --notes-file` 可补写），不许空 body。详规见「版本发布」。
 
 ## 用户偏好
 
