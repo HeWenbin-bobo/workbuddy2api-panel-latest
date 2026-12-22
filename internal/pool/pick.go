@@ -41,38 +41,98 @@ func (p *Pool) PickExcludingForRealm(tried map[string]bool, reqModel, realm stri
 	return p.pick(tried, reqModel, realm)
 }
 
+// PickExcludingForRealmTokens 同 PickExcludingForRealm，但带上本次请求的预估计费 token
+// （输入+输出预算，见 upstream.EstimateCostTokens）：保留积分与积分保底按
+// 「当前余额 − 在途占用 − 本次预估扣费」判定，防止一笔大请求把余额打穿保留线/保底线。
+// tokens<=0 时与 PickExcludingForRealm 完全一致（零回归）。
+func (p *Pool) PickExcludingForRealmTokens(tried map[string]bool, reqModel, realm string, tokens int) *auth.Auth {
+	a, _ := p.pickCost(tried, reqModel, realm, 0, tokens, false)
+	return a
+}
+
+// PickExcludingForRealmTokensHold 同 PickExcludingForRealmTokens，但选中即在同一把锁内
+// 按本次预估扣费占住积分（pool.creditsHeld），返回 (账号, 实际占住的积分)。调用方必须
+// 在请求结束时 ReleaseCreditHold(uid, held)（held>0 时）。选号与占住原子完成，避免
+// 「两个并发请求同时通过检查、都按旧余额放行」的竞态。
+func (p *Pool) PickExcludingForRealmTokensHold(tried map[string]bool, reqModel, realm string, tokens int) (*auth.Auth, float64) {
+	return p.pickCost(tried, reqModel, realm, 0, tokens, true)
+}
+
 // PickExcludingForRealmCost 媒体派发选号：同 PickExcludingForRealm，但候选还须满足
 // 「余额 − 本次预估 cost ≥ 该号保留线」（免费档 / 余额未知 / 保留线 0 不拦）。
 // 上游 hub 96085081f：账户级 reserveBlocked 只比「当前余额」，一条 103 积分的视频
 // 能把余额 150、保留线 100 的号一次打到 47。
 func (p *Pool) PickExcludingForRealmCost(tried map[string]bool, reqModel, realm string, cost float64) *auth.Auth {
-	return p.pickCost(tried, reqModel, realm, cost)
+	a, _ := p.pickCost(tried, reqModel, realm, cost, 0, false)
+	return a
+}
+
+// PickExcludingForRealmCostHold 同 PickExcludingForRealmCost，但选中即在同一把锁内按
+// 本次预估 cost 占住积分（免费档不占），返回 (账号, 实际占住的积分)。调用方结束时
+// ReleaseCreditHold(uid, held)（held>0 时）。
+func (p *Pool) PickExcludingForRealmCostHold(tried map[string]bool, reqModel, realm string, cost float64) (*auth.Auth, float64) {
+	return p.pickCost(tried, reqModel, realm, cost, 0, true)
 }
 
 // pick 在 healthy 候选集中按权重加权随机选出账号，并记录 lastUsed（防并发撞号）。
 // reqModel 非空时把健康口径换成 healthyForModel（6004 模型豁免生效）。
 // realm 非空时候选过滤叠加 Realm()==realm 谓词（分池选号域）。
 func (p *Pool) pick(tried map[string]bool, reqModel, realm string) *auth.Auth {
-	return p.pickCost(tried, reqModel, realm, 0)
+	a, _ := p.pickCost(tried, reqModel, realm, 0, 0, false)
+	return a
 }
 
-// pickCost 是 pick 的实现；cost > 0 时叠加「扣完本次预估不跌破保留线」的候选过滤。
-func (p *Pool) pickCost(tried map[string]bool, reqModel, realm string, cost float64) *auth.Auth {
+// pickCost 是 pick 的实现；cost > 0 时叠加「扣完本次预估不跌破保留线」的候选过滤；
+// tokens > 0 时保留积分与积分保底按「余额 − 在途占用 − 本次预估扣费」判（预估见
+// requestCostEstimateLocked）。hold=true 时选中即在锁内把本次预估占住（creditsHeld）
+// 并作为第二返回值交出，选号与占用原子完成。
+func (p *Pool) pickCost(tried map[string]bool, reqModel, realm string, cost float64, tokens int, hold bool) (*auth.Auth, float64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
 	// 域级派发闸（SetRealmHold）：token 失效潮 / 11140 连坐期间该域整个停派。
 	// 放在最前——此时拿任何号去打上游都是白送一次失败（甚至把号送进风控/计死）。
 	if p.realmHeldLocked(realm, now) {
-		return nil
+		return nil, 0
 	}
 	realmOK := func(e *entry) bool { return realm == "" || e.a.Realm() == realm }
+	// 本次请求在候选上的预估扣费：媒体传固定 cost，chat 按 tokens 估（每候选按其实测
+	// 单价/目录倍率算，见 requestCostEstimateLocked）；都不传 = 0（旧判据）。
+	estCost := func(e *entry) float64 {
+		if cost > 0 {
+			return cost
+		}
+		if tokens <= 0 {
+			return 0
+		}
+		return p.requestCostEstimateLocked(e, reqModel, realm, tokens, now)
+	}
+	// holdFor 选中后在同一把锁内占住本次预估（hold=true 时），返回实际占住的积分。
+	holdFor := func(e *entry) float64 {
+		if !hold {
+			return 0
+		}
+		if p.modelFreeOf(e, reqModel) {
+			return 0 // 免费档不占（媒体 cost 固定、chat est 也会是 0；免费档统一豁免）
+		}
+		est := estCost(e)
+		if est <= 0 || math.IsNaN(est) || math.IsInf(est, 0) {
+			return 0
+		}
+		e.creditsHeld += est
+		return est
+	}
 	// 不健康 / 在途占满 / 保留积分停牌：都不接单（判据统一在 Pool.selectable；
 	// reqModel 非空时用 healthyForModel 口径）。
-	selectableOf := func(e *entry) bool { return realmOK(e) && p.selectable(e, now, reqModel, false) }
+	selectableOf := func(e *entry) bool {
+		return realmOK(e) && p.selectableWithCost(e, now, reqModel, false, estCost(e))
+	}
 	// floorBlocked 积分保底拦截判定（实现在 floorBlockedForRealmModel，与粘性路径共用）：
 	// 触底 + 收费（本地实测台账 或 上游目录倍率）即拦；免费/未知倍率不受限。
-	floorBlocked := func(e *entry) bool { return p.floorBlockedForRealmModel(e, reqModel, realm, now) }
+	floorBlocked := func(e *entry) bool {
+		return p.floorBlockedForRealmModel(e, reqModel, realm, now) ||
+			p.projectedFloorBlocked(e, reqModel, realm, now, estCost(e))
+	}
 	var cands []*entry
 	// exclusiveHeld 只因为「模型免费号调不通」被挡下的号（见下方 relaxation）。
 	var exclusiveHeld []*entry
@@ -124,7 +184,7 @@ func (p *Pool) pickCost(tried map[string]bool, reqModel, realm string, cost floa
 			selected.lastUsed = now // 锁内即时标记：下一个进入 pick 的 goroutine 立即看到本号已用
 			p.pickSeq++
 			selected.usedSeq = p.pickSeq
-			return selected.a
+			return selected.a, holdFor(selected)
 		}
 	}
 	// 池里只剩「已知免费」的号：放行。宁可撞一次 11158（随后进模型级负缓存），
@@ -135,7 +195,7 @@ func (p *Pool) pickCost(tried map[string]bool, reqModel, realm string, cost floa
 	if len(cands) == 0 {
 		// 全冷却兜底：无 healthy 候选时，从冷却账号里选 until 最早到期的一个
 		// （熔断/冷却共用 expiry 口径，取较早截止者）。禁用的账号永不参与兜底。
-		return p.pickEarliestExpiryLocked(tried, now, realm, reqModel, cost)
+		return p.pickEarliestExpiryLocked(tried, now, realm, reqModel, cost, tokens, hold)
 	}
 	// 账号优先级（issue #62）：配了优先级的号构成「先烧层」，层内有号可用时其余号一律
 	// 不接单——「优先消耗某个账号的余额」是一条硬语义，加权排序做不到（排序只改抽签
@@ -331,7 +391,7 @@ func (p *Pool) pickCost(tried map[string]bool, reqModel, realm string, cost floa
 	e.lastUsed = now // 锁内即时标记：下一个进入 pick 的 goroutine 立即看到本号已用
 	p.pickSeq++
 	e.usedSeq = p.pickSeq // 单调序号：保证 usedSeq 严格全序（防惊群/LRU 的权威依据）
-	return e.a
+	return e.a, holdFor(e)
 }
 
 // floorBlockedForModel 积分保底拦截判定（pick 普通轮换与 PickByUIDForModel 粘性
@@ -364,7 +424,7 @@ func (p *Pool) floorBlockedForModel(e *entry, model string, now time.Time) bool 
 // floorBlockedForRealmModel 同上，但带 realm 上下文（倍率按 (realm, 模型) 分桶，
 // 同名模型在 CN / global 两域倍率可不同）。realm 为空时按倍率表的空域键查。
 func (p *Pool) floorBlockedForRealmModel(e *entry, model, realm string, now time.Time) bool {
-	if p.creditFloor <= 0 || model == "" || e.exactCredits() >= float64(p.creditFloor) {
+	if p.creditFloor <= 0 || model == "" || e.exactCredits()-e.creditsHeld >= float64(p.creditFloor) {
 		return false
 	}
 	// 1) 本地实测台账：最权威（真实扣费证据）。
@@ -386,6 +446,35 @@ func (p *Pool) floorBlockedForRealmModel(e *entry, model, realm string, now time
 	v, err := strconv.ParseFloat(rate, 64)
 	if err != nil {
 		return false // 倍率非数值（异常形态）：不据此惩罚账号
+	}
+	return v > p.creditFloorMaxRate
+}
+
+// projectedFloorBlocked 积分保底的「本次扣完预计触底」判定：余额 − 在途占用 − 本次预估
+// 扣费 < 保底线 且模型收费时拦。与 floorBlockedForRealmModel 同一收费判据（本地实测
+// 台账 > 目录倍率），区别只在比较的余额扣掉了预估：旧判据下余额 120、保底 100 的号
+// 一笔 100+ 积分的请求照样放行，一笔打穿到 0。est<=0（免费/未知/无 tokens）不拦。
+// 调用方须持锁。
+func (p *Pool) projectedFloorBlocked(e *entry, model, realm string, now time.Time, est float64) bool {
+	if p.creditFloor <= 0 || model == "" || est <= 0 {
+		return false
+	}
+	if e.exactCredits()-e.creditsHeld-est >= float64(p.creditFloor) {
+		return false
+	}
+	if mc, ok := e.modelCostOf(model, now); ok {
+		return mc.CostPer1k > 0
+	}
+	if p.modelRateOf == nil {
+		return false
+	}
+	rate := p.modelRateOf(realm, model)
+	if rate == "" {
+		return false
+	}
+	v, err := strconv.ParseFloat(rate, 64)
+	if err != nil {
+		return false
 	}
 	return v > p.creditFloorMaxRate
 }
@@ -421,7 +510,7 @@ func (p *Pool) exclusiveBlockedForRealmModel(e *entry, model, realm string) bool
 // 这里，若兜底不看保底，触底号会被「捞回来」继续接收费模型——表现为同一条
 // floor WARN 反复刷同一个号（实测：credits=1 < floor=150 仍持续中选）。
 // 兜底是**最后一道**选号路径，保底在它之前挡不住就等于没挡。
-func (p *Pool) pickEarliestExpiryLocked(tried map[string]bool, now time.Time, realm, model string, cost float64) *auth.Auth {
+func (p *Pool) pickEarliestExpiryLocked(tried map[string]bool, now time.Time, realm, model string, cost float64, tokens int, hold bool) (*auth.Auth, float64) {
 	var best *entry
 	for uid, e := range p.byUID {
 		if tried != nil && tried[uid] {
@@ -439,8 +528,12 @@ func (p *Pool) pickEarliestExpiryLocked(tried map[string]bool, now time.Time, re
 		if e.coolKind == CoolHard && !e.until.IsZero() && now.Before(e.until) {
 			continue // 余额耗尽号（处于有效 hard 冷却期）不参与兜底：等签到恢复，调了必 402
 		}
-		if p.floorBlockedForRealmModel(e, model, realm, now) {
-			continue // 积分保底：触底号不接收费模型（兜底路径同判据）
+		est := cost
+		if est <= 0 && tokens > 0 {
+			est = p.requestCostEstimateLocked(e, model, realm, tokens, now)
+		}
+		if p.floorBlockedForRealmModel(e, model, realm, now) || p.projectedFloorBlocked(e, model, realm, now, est) {
+			continue // 积分保底：触底号不接收费模型（兜底路径同判据；含本次预估扣完会触底）
 		}
 		// 保留积分停牌（reserve）：与正常路径 selectable 的第一判据同源。兜底是
 		// **最后一道**选号路径——上面那段注释怎么论证 floor 必须在这里生效，reserve
@@ -449,7 +542,7 @@ func (p *Pool) pickEarliestExpiryLocked(tried map[string]bool, now time.Time, re
 		// 是按 reserve 判「不可服务」的，会出现 healthz 报不可用、真请求却还能选到的
 		// 口径裂缝）。免费档豁免复用 reserveBlocked 的 modelFree 口径（modelFreeOf 查
 		// 上游目录倍率 == 0），保证余额见底的号最后一点额度仍能服务于免费模型。
-		if p.reserveBlocked(e, p.modelFreeOf(e, model), false) {
+		if p.reserveBlockedWithCost(e, p.modelFreeOf(e, model), false, est) {
 			continue
 		}
 		if p.mediaReserveBlocked(e, model, cost) {
@@ -470,7 +563,7 @@ func (p *Pool) pickEarliestExpiryLocked(tried map[string]bool, now time.Time, re
 		}
 	}
 	if best == nil {
-		return nil
+		return nil, 0
 	}
 	log.Printf("WARN: [pool] fallback_earliest_expiry acct=%s until=%s kind=%s", logfmt.Label(best.a.UID, best.a.NicknameValue()), best.expiry(now).Format(time.RFC3339), best.fallbackKind(now))
 	best.lastUsed = time.Now()
@@ -480,7 +573,18 @@ func (p *Pool) pickEarliestExpiryLocked(tried map[string]bool, now time.Time, re
 	// 防集中/防惊群失效（entry.usedSeq 契约：每次被选中时取 p.pickSeq 自增值）。
 	p.pickSeq++
 	best.usedSeq = p.pickSeq
-	return best.a
+	var held float64
+	if hold && !p.modelFreeOf(best, model) {
+		est := cost
+		if est <= 0 && tokens > 0 {
+			est = p.requestCostEstimateLocked(best, model, realm, tokens, now)
+		}
+		if est > 0 && !math.IsNaN(est) && !math.IsInf(est, 0) {
+			best.creditsHeld += est
+			held = est
+		}
+	}
+	return best.a, held
 }
 
 // inFlightFull 报告账号是否已占满在途名额（上限按 realm 分档，见 inFlightLimit；

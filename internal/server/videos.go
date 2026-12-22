@@ -72,6 +72,13 @@ type videoTaskOwner struct {
 	Created time.Time
 	// Charged 已记账标记：轮询到 completed 时按 usage.credit 记一次，重复查询不再记。
 	Charged bool
+	// CreditHeld 该任务提交时按预估占住的积分（PickExcludingForRealmCostHold 返回）：
+	// 出片完成/失败记账、任务被淘汰或超时兜底时退回。视频提交即占用预估，直到终态才释放——否则
+	// 同时提交的多个视频都按旧余额放行，合计直接打穿保留线（对照 hub 任务表持有
+	// release_credit 直到终态/取消）。
+	CreditHeld float64
+	// releaseCredit 退回 CreditHeld 的函数（pool.ReleaseCreditHold 闭包）；nil = 没占。
+	releaseCredit func()
 	// 出片用量快照。上游 usage 只在**第一次**查到 completed 时回一次，之后重复查询没有 usage
 	// （kling 连 size 都不回）；不记住的话，客户端复查时这笔账会凭空消失。
 	Credit   float64
@@ -115,9 +122,40 @@ func (s *videoTaskStore) put(id, uid, realm, model string) {
 		return
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.m[id] = &videoTaskOwner{UID: uid, Realm: realm, Model: model, Created: time.Now()}
-	s.gcLocked()
+	releases := s.gcLocked()
+	s.mu.Unlock()
+	for _, fn := range releases {
+		if fn != nil {
+			fn()
+		}
+	}
+}
+
+// putHeld 同 put，并记下该任务提交时占住的预估积分与退回函数（终态记账或淘汰时退回）。
+// 同 id 重复提交时旧条目的占用先退回再覆盖，避免旧 release 闭包丢失后泄漏。
+func (s *videoTaskStore) putHeld(id, uid, realm, model string, held float64, release func()) {
+	if s == nil || id == "" {
+		if release != nil {
+			release() // 台账不可用（nil store）时立刻退回，不泄漏占用
+		}
+		return
+	}
+	s.mu.Lock()
+	var releases []func()
+	if old, ok := s.m[id]; ok && old.releaseCredit != nil {
+		releases = append(releases, old.releaseCredit)
+		old.releaseCredit = nil
+		old.CreditHeld = 0
+	}
+	s.m[id] = &videoTaskOwner{UID: uid, Realm: realm, Model: model, Created: time.Now(), CreditHeld: held, releaseCredit: release}
+	releases = append(releases, s.gcLocked()...)
+	s.mu.Unlock()
+	for _, fn := range releases {
+		if fn != nil {
+			fn()
+		}
+	}
 }
 
 func (s *videoTaskStore) get(id string) (videoTaskOwner, bool) {
@@ -251,18 +289,29 @@ func (s *videoTaskStore) noteLimited(id string, d time.Duration) {
 	}
 }
 
-// noteState 记下最近一次看到的任务状态。
+// noteState 记下最近一次看到的任务状态。任务进入终态（completed/failed）时顺带
+// 退回提交时占住的预估积分（终态后不再有未结成本；释放函数在锁外调用）。
 func (s *videoTaskStore) noteState(id string, st upstream.VideoTaskState) {
 	if s == nil || id == "" || st.Status == "" {
 		return
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	o, ok := s.m[id]
 	if !ok {
+		s.mu.Unlock()
 		return
 	}
 	o.State, o.HasState, o.StateAt = st, true, time.Now()
+	var fn func()
+	if st.Done() && o.releaseCredit != nil {
+		fn = o.releaseCredit
+		o.releaseCredit = nil
+		o.CreditHeld = 0
+	}
+	s.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
 }
 
 // cachedState 取台账里的状态快照。
@@ -322,16 +371,27 @@ func (s *videoTaskStore) pollShared(id string, fn func() (upstream.VideoTaskStat
 	return f.state, f.uid, f.nick, f.err
 }
 
-func (s *videoTaskStore) gcLocked() {
+// gcLocked 清理过期/超容量的任务；返回被淘汰任务仍需退回的积分占用函数（调用方在
+// 释放 s.mu 后逐个调用）。调用方须持 s.mu。
+func (s *videoTaskStore) gcLocked() []func() {
+	var releases []func()
+	drop := func(id string) {
+		if o := s.m[id]; o != nil && o.releaseCredit != nil {
+			releases = append(releases, o.releaseCredit)
+			o.releaseCredit = nil
+			o.CreditHeld = 0
+		}
+		delete(s.m, id)
+	}
 	if len(s.m) <= videoTaskMax {
 		// 容量内也可能有超龄的（长时间低负载）：顺手按 TTL 清一遍。
 		cut := time.Now().Add(-videoTaskTTL)
 		for id, o := range s.m {
 			if o.Created.Before(cut) {
-				delete(s.m, id)
+				drop(id)
 			}
 		}
-		return
+		return releases
 	}
 	// 超容量：按创建时间淘汰最旧的一批（留 3/4 容量，避免每次都全量排序）。
 	type pair struct {
@@ -347,10 +407,11 @@ func (s *videoTaskStore) gcLocked() {
 			all[j], all[j-1] = all[j-1], all[j]
 		}
 	}
-	drop := len(all) - videoTaskMax*3/4
-	for i := 0; i < drop; i++ {
-		delete(s.m, all[i].id)
+	n := len(all) - videoTaskMax*3/4
+	for i := 0; i < n; i++ {
+		drop(all[i].id)
 	}
+	return releases
 }
 
 // firstAllowedGenerationVideo 白名单兜底（与首个可用出图模型同一条设计）：白名单启用时，
@@ -487,7 +548,10 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
 	tried := map[string]bool{}
 	var lastErr error
 	for attempt := 0; attempt < videoAttempts; attempt++ {
-		a := h.cfg.Pool.PickExcludingForRealmCost(tried, bare, realm, videoCostEstimate(req))
+		videoCost := videoCostEstimate(req)
+		// 选号即在同一把锁内按预估占住积分；提交成功后把占用转交台账（终态记账/淘汰时
+		// 退回），失败则立即退回再换号。
+		a, heldCredit := h.cfg.Pool.PickExcludingForRealmCostHold(tried, bare, realm, videoCost)
 		if a == nil {
 			break
 		}
@@ -495,8 +559,27 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
 		st.uid, st.nick = a.UID, a.Nickname
 		st.attempts = attempt + 1
 
+		amt := heldCredit // 闭包捕获值：heldCredit 随后会清零表示已转交
+		var releaseOnce sync.Once
+		var holdTimer *time.Timer
+		releaseHold := func() {
+			releaseOnce.Do(func() {
+				if holdTimer != nil {
+					holdTimer.Stop()
+				}
+				if amt > 0 {
+					h.cfg.Pool.ReleaseCreditHold(a.UID, amt)
+					amt = 0
+				}
+			})
+		}
+		// 兜底超时：任务提交后若一直无人轮询到终态（客户端不再查询 / 任务卡在 running），
+		// 占住会永久挂在账号上。videoTaskTTL 后强制退回一次（与台账 TTL 同口径；
+		// releaseHold 用 sync.Once 保证与终态退回不重复释放）。
+		holdTimer = time.AfterFunc(videoTaskTTL, releaseHold)
 		data, err := h.cfg.Upstream.VideoGenerations(a, json.RawMessage(out))
 		if err != nil {
+			releaseHold()
 			lastErr = err
 			if proxypool.IsError(err) {
 				break
@@ -534,13 +617,15 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
 
 		taskID, taskStatus := upstream.ParseVideoSubmit(data)
 		if taskID == "" {
+			releaseHold()
 			// 上游 200 但没给任务 id：这不是「成功」，别让客户端拿着空 id 去轮询。
 			lastErr = fmt.Errorf("上游提交回执缺少任务 id：%s", clipText(string(data), 200))
 			log.Printf("videos %s model=%s: %v", logfmt.Label(a.UID, a.NicknameValue()), bare, lastErr)
 			continue
 		}
 		st.status, st.outcome = http.StatusOK, "success"
-		h.videoLedger.put(taskID, a.UID, realm, bare)
+		h.videoLedger.putHeld(taskID, a.UID, realm, bare, heldCredit, releaseHold)
+		heldCredit = 0 // 占用已转交台账
 		seed := videoTaskStateFromSubmit(taskStatus)
 		if seed.Status == "" {
 			seed.Status = "queued"

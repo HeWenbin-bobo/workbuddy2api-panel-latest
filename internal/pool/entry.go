@@ -207,7 +207,10 @@ type Status struct {
 	// InFlightMax 单账号在途上限（按 realm 分档，见 inFlightLimit）。
 	// 0/负 = 不限。透出给面板是为了让「在途 3」有意义 —— 光看 3 不知道离满还有多远，
 	// 也不明白「为什么这个号突然分不到流量」（撞满被 selectable 排除）。
-	InFlightMax  int       `json:"in_flight_max"`
+	InFlightMax int `json:"in_flight_max"`
+	// CreditsHeld 在途请求按预估占住的积分（仅运行态）。保留积分/积分保底判定看的是
+	// credits − credits_held；透出让运维看出「余额看着够、为什么选不到号」。
+	CreditsHeld  float64   `json:"credits_held,omitempty"`
 	BreakerFails int       `json:"breaker_fails"`
 	BreakerUntil time.Time `json:"breaker_until,omitempty"`
 }
@@ -293,7 +296,15 @@ type entry struct {
 	// 小于 1 的消费差在这里保号——credits 恒为「最接近真实余额的整数」，故余量
 	// ∈ [-0.5, 0.5)。没有它时 10 次 0.1 级扣费会被逐次四舍五入吞掉（余额虚高）。
 	creditsRemainder float64
-	creditsTotal     int64 // 积分总额度（UserResource 聚合；0 = 未知）
+	// creditsHeld 在途请求已按「本次预估积分」占住的余额（仅运行态，不持久化）。
+	// 选号判定（reserveBlocked / floorBlocked / mediaReserveBlocked）与余额保护闸门
+	// 看的是「当前余额 − 在途占用」：多个在途请求同时选号时，若不扣掉已发出的预估，
+	// 每个请求都会看到同一份旧余额（如 120 > 保留线 50）并全部放行，并发一叠余额就被
+	// 打穿到 0（对照 hub #442 的 credit_held）。由选号入口（Pick*Hold）在锁内按本次
+	// 预估加、请求结束时 ReleaseCreditHold 退；按请求各自占各自退，不在 NoteModelCost
+	// 里整笔清零（同账号并发时清掉别人的占用会让闸门短暂失真）。
+	creditsHeld  float64
+	creditsTotal int64 // 积分总额度（UserResource 聚合；0 = 未知）
 	// dailySpent / dailyDay 账号当日累计实扣积分（跨模型求和）与该计数所属的上游
 	// 自然日（cst.Day，形如 2026-12-09）。只有 NoteModelCost 写（持 p.mu），读侧
 	// 只比较日期字符串——跨天就当 0，不在这里做清零写操作。持久化

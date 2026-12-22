@@ -2508,7 +2508,7 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
                 <span class="hint">按账号在该模型窗口内的 token 用量反比降权，把热点号打散；0 关停</span></label>
               <label class="fld"><span class="lb">积分保底</span>
                 <input name="credit_floor" type="number" min="0" placeholder="100">
-                <span class="hint">余额低于此值不再接实测收费模型（保住免费模型可用）；0 关闭</span></label>
+                <span class="hint">余额低于此值不再接实测收费模型（保住免费模型可用）；选号前会按本次请求预估扣费（输入+输出预算×实测单价/目录倍率）扣除，在途请求也计入；0 关闭</span></label>
               <label class="fld"><span class="lb">保底倍率上限</span>
                 <input name="credit_floor_max_rate" type="number" min="0" step="0.01" placeholder="0">
                 <span class="hint">无实测账本时，目录倍率 ≤ 此值才放行（让便宜新模型跑出第一笔账本）；0 = 任何已知收费倍率都拦</span></label>
@@ -2520,7 +2520,7 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
                 <span class="hint">改动需重启进程</span></label>
               <label class="fld"><span class="lb">保留积分</span>
                 <input name="reserve_credits" type="number" min="0" placeholder="10">
-                <span class="hint">余额低于该值的账号停止接单（0 = 关闭，缺省 10）</span></label>
+                <span class="hint">余额低于该值的账号停止接单（0 = 关闭，缺省 10）；按「余额 − 在途预估 − 本次请求预估扣费」判，一笔大请求不会把余额打穿保留线</span></label>
               <label class="fld"><span class="lb">保留积分软线</span>
                 <input name="reserve_credits_soft" type="number" min="0" placeholder="0">
                 <span class="hint">余额跌破此值只停<b>新会话</b>，已绑定的会话继续烧到「保留积分」才换号（0 = 关闭）。上游缓存按账号算，临界点换号等于整段前缀重算</span></label>

@@ -50,6 +50,12 @@ func (n NoPick) String() string {
 // 域级派发闸（SetRealmHold）在 pick 里排在最前，这里同样先判：闸落下时所有号都
 // 「健康但选不中」，若继续按号归类就会把 healthy 报成非 0，日志归因失真。
 func (p *Pool) NoPickForRealm(model, realm string, tried map[string]bool) NoPick {
+	return p.NoPickForRealmTokens(model, realm, tried, 0)
+}
+
+// NoPickForRealmTokens 同 NoPickForRealm，但按本次预估 token 复刻 pick 的带成本判定
+// （保留积分/保底扣掉预估后触线也归入 Reserve/Floor）。tokens<=0 与 NoPickForRealm 一致。
+func (p *Pool) NoPickForRealmTokens(model, realm string, tried map[string]bool, tokens int) NoPick {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	now := time.Now()
@@ -64,6 +70,7 @@ func (p *Pool) NoPickForRealm(model, realm string, tried map[string]bool) NoPick
 		if model != "" {
 			healthy = e.healthyForModel(now, model)
 		}
+		est := p.requestCostEstimateLocked(e, model, realm, tokens, now)
 		switch {
 		case tried != nil && tried[uid]:
 			n.Tried++
@@ -73,14 +80,14 @@ func (p *Pool) NoPickForRealm(model, realm string, tried map[string]bool) NoPick
 			n.Paused++
 		case p.inFlightFull(e):
 			n.InFlightFull++
-		case p.reserveBlocked(e, p.modelFreeOf(e, model), false):
+		case p.reserveBlockedWithCost(e, p.modelFreeOf(e, model), false, est):
 			n.Reserve++
 		case model != "" && e.blockedByRules(model):
 			// 规则拒绝不是冷却：混进 Cooling 会让「我把这个模型拉黑了」显示成「号全挂了」（issue #304）。
 			n.RulesBlocked++
 		case !healthy:
 			n.Cooling++
-		case p.floorBlockedForRealmModel(e, model, realm, now):
+		case p.floorBlockedForRealmModel(e, model, realm, now) || p.projectedFloorBlocked(e, model, realm, now, est):
 			n.Floor++
 		case p.dailyCapped(e, now):
 			// 满额不是冷却：混进 Cooling 会让运维按「号挂了」去查（同 RulesBlocked 口径）。
