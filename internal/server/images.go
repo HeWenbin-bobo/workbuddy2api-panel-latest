@@ -138,7 +138,10 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
 	tried := map[string]bool{}
 	var lastErr error
 	for attempt := 0; attempt < imageAttempts; attempt++ {
-		a := h.cfg.Pool.PickExcludingForRealmCost(tried, bare, realm, imageCostEstimate)
+		// 选号即在同一把锁内按预估占住积分（与聊天路径同一机制）：并发的出图/视频/对话
+		// 都能看到这笔在途成本，保留积分/积分保底不会都按旧余额放行。上游调用一结束
+		// 立即退回（成功时随后由 recordImageUsage 的 NoteModelCost 按实扣扣余额）。
+		a, heldCredit := h.cfg.Pool.PickExcludingForRealmCostHold(tried, bare, realm, imageCostEstimate)
 		if a == nil {
 			break
 		}
@@ -151,6 +154,9 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
 			data, err = h.cfg.Upstream.ImageEdits(a, json.RawMessage(out))
 		} else {
 			data, err = h.cfg.Upstream.ImageGenerations(a, json.RawMessage(out))
+		}
+		if heldCredit > 0 {
+			h.cfg.Pool.ReleaseCreditHold(a.UID, heldCredit)
 		}
 		if err != nil {
 			lastErr = err
@@ -273,13 +279,16 @@ func (h *Handler) imageGenerate(ctx context.Context, req map[string]any) ([]byte
 			lastErr = err
 			break
 		}
-		a := h.cfg.Pool.PickExcludingForRealmCost(tried, bare, realm, imageCostEstimate)
+		a, heldCredit := h.cfg.Pool.PickExcludingForRealmCostHold(tried, bare, realm, imageCostEstimate)
 		if a == nil {
 			break
 		}
 		tried[a.UID] = true
 		st.uid, st.nick, st.attempts = a.UID, a.Nickname, attempt+1
 		data, ierr := h.cfg.Upstream.ImageGenerations(a, json.RawMessage(out))
+		if heldCredit > 0 {
+			h.cfg.Pool.ReleaseCreditHold(a.UID, heldCredit)
+		}
 		if ierr != nil {
 			lastErr = ierr
 			if proxypool.IsError(ierr) {

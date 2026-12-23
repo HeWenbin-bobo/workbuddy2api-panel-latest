@@ -608,21 +608,40 @@ func (p *Pool) CapacityForModel(model, realm string) (modelAvailable, poolAvaila
 // 这是粘性能"换得动"的关键：绑定只记 uid，若只按账号级 healthy 校验，
 // 被模型级限额的号（账号整体仍健康）会被持续选中直到轮换次数耗尽。
 func (p *Pool) PickByUIDForModel(uid, model string) *auth.Auth {
+	return p.PickByUIDForModelTokens(uid, model, 0)
+}
+
+// PickByUIDForModelTokens 同 PickByUIDForModel，但带上本次请求的预估计费 token（chat
+// 路径用）：保留积分与积分保底按「余额 − 在途占用 − 本次预估扣费」判定。tokens<=0
+// 时与 PickByUIDForModel 完全一致。
+func (p *Pool) PickByUIDForModelTokens(uid, model string, tokens int) *auth.Auth {
+	a, _ := p.pickByUIDForModelTokens(uid, model, tokens, false)
+	return a
+}
+
+// PickByUIDForModelTokensHold 同 PickByUIDForModelTokens，但选中即在同一把锁内按本次
+// 预估扣费占住积分，返回 (账号, 实际占住的积分)；调用方结束时 ReleaseCreditHold。
+func (p *Pool) PickByUIDForModelTokensHold(uid, model string, tokens int) (*auth.Auth, float64) {
+	return p.pickByUIDForModelTokens(uid, model, tokens, true)
+}
+
+func (p *Pool) pickByUIDForModelTokens(uid, model string, tokens int, hold bool) (*auth.Auth, float64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	e, ok := p.byUID[uid]
 	if !ok {
-		return nil
+		return nil, 0
 	}
 	now := time.Now()
 	// 域级派发闸：粘性路径同样停派（否则「域已暂停」只对普通轮转生效，
 	// 绑定了会话的客户端仍会持续打上游）。
 	if p.realmHeldLocked(e.a.Realm(), now) {
-		return nil
+		return nil, 0
 	}
+	est := p.requestCostEstimateLocked(e, model, e.a.Realm(), tokens, now)
 	// continuation=true：这个号已经在服务当前会话，按硬线判（软线只停新会话）。
-	if !p.selectable(e, now, model, true) {
-		return nil
+	if !p.selectableWithCost(e, now, model, true, est) {
+		return nil, 0
 	}
 	// 积分保底（粘性路径）：与 pick 的 floorBlocked 同判据——触底 + 收费即拦
 	// （判据含上游目录倍率兜底，realm 取账号所属域——粘性号已确定，无需外部传入）。
@@ -630,15 +649,20 @@ func (p *Pool) PickByUIDForModel(uid, model string) *auth.Auth {
 	// 后下次会话重新绑定。
 	// 日志频次：天然每请求至多一条——首次返回 nil 即解绑，后续轮转不再调入本路径
 	// （无需额外节流）；粘性续期中每个新请求一条，恰好是「余额仍在线下」的持续提醒。
-	if p.floorBlockedForRealmModel(e, model, e.a.Realm(), now) {
-		log.Printf("WARN: [pool] credit floor: sticky acct=%s model=%s credits=%d < floor=%d, unbind (paid model held out)",
-			logfmt.Label(e.a.UID, e.a.NicknameValue()), model, e.credits, p.creditFloor)
-		return nil
+	if p.floorBlockedForRealmModel(e, model, e.a.Realm(), now) || p.projectedFloorBlocked(e, model, e.a.Realm(), now, est) {
+		log.Printf("WARN: [pool] credit floor: sticky acct=%s model=%s credits=%d held=%.2f est=%.2f floor=%d, unbind (paid model held out)",
+			logfmt.Label(e.a.UID, e.a.NicknameValue()), model, e.credits, e.creditsHeld, est, p.creditFloor)
+		return nil, 0
 	}
 	e.lastUsed = now
 	p.pickSeq++
 	e.usedSeq = p.pickSeq
-	return e.a
+	var held float64
+	if hold && est > 0 && !math.IsNaN(est) && !math.IsInf(est, 0) && !p.modelFreeOf(e, model) {
+		e.creditsHeld += est
+		held = est
+	}
+	return e.a, held
 }
 
 // PickByUID 若 uid 当前 healthy 且未占满在途名额，返回其凭证（记录 lastUsed 防撞号）；
@@ -792,6 +816,15 @@ func (p *Pool) AllHardCreditForRealm(realm string) bool {
 // continuation=true（这个号已经在服务当前会话）时按硬线判，反之按软线（见
 // reserveSoftThresholdFor）——软线只用来停新会话，避免在临界点把暖缓存的老会话换走。
 func (p *Pool) reserveBlocked(e *entry, modelFree, continuation bool) bool {
+	return p.reserveBlockedWithCost(e, modelFree, continuation, 0)
+}
+
+// reserveBlockedWithCost 在 reserveBlocked 之上再扣本次请求的预估扣费 cost（chat 按
+// 输入+输出预算估算，见 requestCostEstimateLocked；媒体传媒体成本）。判据
+// 「当前余额 − 在途占用 − 本次预估 <= 保留线」：旧判据只看当前余额，余额 120、保留线
+// 50 的号一笔 100 分的请求照样放行、一笔打到 0；并发请求也都会看到同一份旧余额。
+// 调用方须持锁。
+func (p *Pool) reserveBlockedWithCost(e *entry, modelFree, continuation bool, cost float64) bool {
 	if modelFree {
 		return false
 	}
@@ -799,7 +832,20 @@ func (p *Pool) reserveBlocked(e *entry, modelFree, continuation bool) bool {
 	if !continuation {
 		t = p.reserveSoftThresholdFor(e)
 	}
-	return t > 0 && e.creditsTotal > 0 && e.credits <= t
+	if cost < 0 || math.IsNaN(cost) || math.IsInf(cost, 0) {
+		cost = 0
+	}
+	if t <= 0 || e.creditsTotal <= 0 {
+		return false
+	}
+	// 可用余额 = 当前余额 − 在途预估占用；本次请求的预估（cost）再扣一次：
+	// 扣完严格跌破保留线才拦（恰好等于放行，同 mediaReserveBlocked 语义）；
+	// 无预估时保持旧语义「余额 <= 阈值即停牌」。
+	avail := e.exactCredits() - e.creditsHeld
+	if cost > 0 {
+		return avail-cost < float64(t)
+	}
+	return avail <= float64(t)
 }
 
 // mediaReserveBlocked 报告「扣完本次预估 cost 后余额会跌破保留线」。
@@ -812,7 +858,47 @@ func (p *Pool) mediaReserveBlocked(e *entry, model string, cost float64) bool {
 		return false
 	}
 	t := p.reserveThresholdFor(e)
-	return t > 0 && e.creditsTotal > 0 && float64(e.credits)-cost < float64(t)
+	// 在途请求已占住的预估积分同样要扣掉：否则并发的两条视频都看到「150−103 ≥ 100」
+	// 前的旧余额 150，各放行一次，实际合计 206 直接打穿保留线。
+	return t > 0 && e.creditsTotal > 0 && e.exactCredits()-e.creditsHeld-cost < float64(t)
+}
+
+// HoldCredit 记一笔在途请求的「预估积分占用」（由调用方在上游调用前调用，传入本次
+// 请求按输入+输出预算与实测单价/目录倍率估出的上界，见 requestCostEstimateLocked）。
+// 结束时调用方用 ReleaseCreditHold 退回。返回占住后的可用余额。
+func (p *Pool) HoldCredit(uid string, est float64) float64 {
+	if uid == "" || math.IsNaN(est) || math.IsInf(est, 0) || est <= 0 {
+		return 0
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.byUID[uid]
+	if !ok {
+		return 0
+	}
+	e.creditsHeld += est
+	return e.exactCredits() - e.creditsHeld
+}
+
+// HoldRequestCredit / HoldMediaCredit 已由「选号即占住」的原子入口取代：
+// PickExcludingForRealmTokensHold / PickExcludingForRealmCostHold / PickByUIDForModelTokensHold
+// （选号与占住在同一把锁内完成，避免先选后占之间被并发插队）。HoldCredit 保留为低层
+// 原语（按已算好的预估积分直接占住），供测试与内部组合使用。
+
+// ReleaseCreditHold 退回该 uid 一笔在途占用（同账号多请求并发时各自占一笔、各自退一笔）。
+// amount <= 0 忽略；累计占用不为负。
+func (p *Pool) ReleaseCreditHold(uid string, amount float64) {
+	if uid == "" || math.IsNaN(amount) || math.IsInf(amount, 0) || amount <= 0 {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if e, ok := p.byUID[uid]; ok {
+		e.creditsHeld -= amount
+		if e.creditsHeld < 0 {
+			e.creditsHeld = 0
+		}
+	}
 }
 
 // modelFreeOf 报告 (账号域, 模型) 是否免费档：上游目录倍率数值为 0。
@@ -918,7 +1004,13 @@ func (p *Pool) dailyCapped(e *entry, now time.Time) bool {
 // 未占满在途 + 未因保留积分停牌（免费档豁免，见 modelFreeOf）+ 当日预算未用完
 // （dailyCapped，免费档不豁免）。选号入口统一走这里，「不可选」的 policy 只此一处。
 func (p *Pool) selectable(e *entry, now time.Time, model string, continuation bool) bool {
-	if p.inFlightFull(e) || p.reserveBlocked(e, p.modelFreeOf(e, model), continuation) {
+	return p.selectableWithCost(e, now, model, continuation, 0)
+}
+
+// selectableWithCost 在 selectable 之上再扣本次请求的预估扣费 cost（见 reserveBlockedWithCost）。
+// 调用方须持锁。
+func (p *Pool) selectableWithCost(e *entry, now time.Time, model string, continuation bool, cost float64) bool {
+	if p.inFlightFull(e) || p.reserveBlockedWithCost(e, p.modelFreeOf(e, model), continuation, cost) {
 		return false
 	}
 	// 每日积分预算：当日实扣到线即让位，其他号继续接单。
@@ -1068,6 +1160,7 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		DegradeUntil:         e.degradeUntil,
 		InFlight:             int(e.inFlight.Load()),
 		InFlightMax:          p.inFlightLimit(e),
+		CreditsHeld:          e.creditsHeld,
 		BreakerFails:         e.fails,
 		BreakerUntil:         e.breakerUntil,
 	}

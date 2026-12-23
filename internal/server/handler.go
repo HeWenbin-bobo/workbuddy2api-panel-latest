@@ -2027,14 +2027,24 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	reqHasImage := imagePartIfPresent(body)
 
 	// 在途租约：成功选中即占名额；函数出口（含成功 return 与 panic）统一释放。
+	// 同时按本次预估扣费占住积分（creditHold）：保留积分/积分保底在并发选号时能
+	// 看到「已经发出去还没回来的请求」，不会都按同一份旧余额放行、一波打穿。
 	var heldUID string
+	var heldCredit float64
 	defer func() {
 		if heldUID != "" {
+			if heldCredit > 0 {
+				h.cfg.Pool.ReleaseCreditHold(heldUID, heldCredit)
+			}
 			h.cfg.Pool.Release(heldUID)
 		}
 	}()
 	releaseHeld := func() {
 		if heldUID != "" {
+			if heldCredit > 0 {
+				h.cfg.Pool.ReleaseCreditHold(heldUID, heldCredit)
+				heldCredit = 0
+			}
 			h.cfg.Pool.Release(heldUID)
 			heldUID = ""
 		}
@@ -2281,6 +2291,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	accountTries := 0
 	accountBudgetSpent := false
+	// 本次请求的预估计费 token（输入 + 输出预算）：选号时交给 pool 预估扣费，保留积分/
+	// 积分保底按「余额 − 在途占用 − 本次预估」判，防止一笔大请求打穿阈值。
+	costTokens := upstream.EstimateCostTokens(body)
 	tryPoolQuotaFallback := func(to string) bool {
 		if !poolQuotaPair(to) || !modelBlockAllQuota(h.cfg.Pool.ModelBlockedForRealm(curModel, realm)) {
 			return false
@@ -2316,24 +2329,28 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// acct==nil 的 fallback/429 出口。这保证「最后一个号 6004」也能进入备用模型，
 		// 不会因为 for i < MaxRotate 的条件先退出循环。
 		var acct *auth.Auth
+		// pickHold 选号时已在池锁内占住的本次预估积分（Pick*Hold 返回）；Acquire 成功后
+		// 转交 heldCredit，失败/弃用则立即退回，避免占着不放。
+		var pickHold float64
 		if !accountBudgetSpent && paramInvalidRetryUID != "" {
 			// 11133 偶发重试：钉死同号（保住账号级前缀缓存，不走 sticky / tried 路径）；
 			// 该号若已不可用（冷却 / 在途占满 / 模型限额）→ PickByUIDForModel 返回 nil，下面照常回落常规选号。
-			acct = h.cfg.Pool.PickByUIDForModel(paramInvalidRetryUID, curModel)
+			acct, pickHold = h.cfg.Pool.PickByUIDForModelTokensHold(paramInvalidRetryUID, curModel, costTokens)
 			paramInvalidRetryUID = ""
 			if acct != nil && realm != "" && acct.Realm() != realm {
-				acct = nil
+				h.cfg.Pool.ReleaseCreditHold(acct.UID, pickHold)
+				acct, pickHold = nil, 0
 			}
 		}
 		if acct == nil && !accountBudgetSpent && promptRetryUID != "" {
-			acct = h.cfg.Pool.PickByUIDForModel(promptRetryUID, curModel)
+			acct, pickHold = h.cfg.Pool.PickByUIDForModelTokensHold(promptRetryUID, curModel, costTokens)
 			promptRetryUID = ""
 		}
 		if acct == nil && !accountBudgetSpent && retryUID != "" {
 			// 11-128 重发：优先复用被拦的那个号（同号同 body，换号必然撞同一处风控）。
 			// 本地配额到线的号不放行（与粘性路径同一条判据）。
 			if !quotaExcluded[retryUID] {
-				acct = h.cfg.Pool.PickByUIDForModel(retryUID, curModel)
+				acct, pickHold = h.cfg.Pool.PickByUIDForModelTokensHold(retryUID, curModel, costTokens)
 			}
 			retryUID = ""
 		}
@@ -2346,13 +2363,16 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			if quotaExcluded[stickyUID] {
 				unbindSticky()
 			} else {
-				acct = h.cfg.Pool.PickByUIDForModel(stickyUID, curModel)
+				acct, pickHold = h.cfg.Pool.PickByUIDForModelTokensHold(stickyUID, curModel, costTokens)
 			}
 			if !accountBudgetSpent && (acct == nil || (realm != "" && acct.Realm() != realm)) {
 				// 粘性号在当前模型不可用（冷却/占满/该模型被 6004 限额）或 realm 不符 → 解绑，
 				// 本次回落普通轮换。
+				if acct != nil {
+					h.cfg.Pool.ReleaseCreditHold(acct.UID, pickHold)
+				}
 				demoteSticky()
-				acct = nil
+				acct, pickHold = nil, 0
 			}
 		}
 		if acct == nil && !accountBudgetSpent {
@@ -2371,7 +2391,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					pickSkip[uid] = true
 				}
 			}
-			acct = h.cfg.Pool.PickExcludingForRealm(pickSkip, curModel, realm)
+			acct, pickHold = h.cfg.Pool.PickExcludingForRealmTokensHold(pickSkip, curModel, realm, costTokens)
 		}
 		if acct != nil {
 			// 去重表跟着当前账号走：A 试过的降级目标不能挡住 B；同一账号内
@@ -2507,7 +2527,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 在这里取一次快照，供下方错误构造区分；按 realm 统计，否则另一域的
 			// 健康号会把「本域全被模型级冷却挡住」掩盖成还有号可服务。
 			modelBlock = h.cfg.Pool.ModelBlockedForRealm(curModel, realm)
-			noPick = h.cfg.Pool.NoPickForRealm(curModel, realm, triedFor(curModel))
+			noPick = h.cfg.Pool.NoPickForRealmTokens(curModel, realm, triedFor(curModel), costTokens)
 			noPickFailed = true
 			break
 		}
@@ -2519,6 +2539,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 		// 占用在途名额：Pick 已跳过满额账号，此处 CAS 兜底并发抢名额的竞态。
 		if !h.cfg.Pool.Acquire(acct.UID) {
+			// 抢名额失败：选号时占住的预估积分要退回，否则该号被凭空扣掉一份可用额度。
+			if pickHold > 0 {
+				h.cfg.Pool.ReleaseCreditHold(acct.UID, pickHold)
+				pickHold = 0
+			}
 			// 若被抢的正是粘性号，立即解绑并回落普通轮换，避免下一轮仍撞同一个
 			// 满载粘性号再浪费一次 PickByUID 往返（语义与 fail()/PickByUID-nil 的解绑一致）。
 			if stickyUID != "" && acct.UID == stickyUID {
@@ -2531,6 +2556,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			continue // 最后一个名额被并发抢走 → 换号
 		}
 		heldUID = acct.UID
+		// 选号时已在池锁内占住的预估积分转交 heldCredit（releaseHeld/fail/failKeepBinding
+		// 与函数出口 defer 统一退回，各自占各自退）。
+		heldCredit = pickHold
+		pickHold = 0
 
 		// token 临近过期 → 先 refresh（失败冷却换号）
 		if acct.NeedsRefresh(h.cfg.RefreshSkew) {
@@ -2876,6 +2905,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					if trimmed, ok := upstream.TrimToTokenBudget(body, before/2); ok {
 						promptRetries++
 						body = trimmed
+						costTokens = upstream.EstimateCostTokens(body) // 裁完历史：按新体量重估
 						// 请求级错误：只释放租约、保留会话绑定与账号（前缀缓存还热着）。
 						// 下一轮按 promptRetryUID 取同一个号；i-- 让这次重试不消耗换号
 						// 预算，上限由 promptRetries 单独把住。
