@@ -348,8 +348,11 @@ const modelSwitchModelHint = "切换其他模型"
 
 // softRateResetPatternCN/EN 匹配重置文案（CN「将在 … 重置」/ global 域英文
 // "reset at <固定格式时间>"），捕获中间的时间串。
+// EN 形态允许 T 分隔、小数秒与显式时区偏移（Z / +08:00 / UTC+8 后缀）：
+// 只认「空格分隔、无后缀」会把带偏移的英文文案整条漏掉（对照 3304711297 #63：
+// 显式偏移优先解析，无偏移才回落 UTC+8 墙钟）。
 const softRateResetPatternCN = `将在 (.+?) 重置`
-const softRateResetPatternEN = `(?i)reset at (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})`
+const softRateResetPatternEN = `(?i)reset at (\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?(?:\s+UTC[+-]\d{1,2}(?::\d{2})?)?)`
 
 // 限流判定正则预编译为包级 var：IsModelRateLimit / ParseRateReset 在每次错误
 // 分类、每个限流 body 上调用，函数体内 MustCompile 是纯浪费；错误风暴（429
@@ -750,12 +753,41 @@ func ParseRateReset(body string) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	ts := strings.TrimSpace(m[1])
-	ts = strings.TrimSuffix(ts, " UTC+8") // 去掉后缀，固定按 softRateResetLoc 解释
-	t, err := time.ParseInLocation(softRateTimeLayout, ts, softRateResetLoc)
-	if err != nil {
-		return time.Time{}, false
+	// 显式时区偏移优先（RFC3339 / ISO-8601，含 Z / +08:00 / +0800 / UTC+8 后缀）：按偏移
+	// 换算成绝对时刻；无偏移才按上游文案惯例的 UTC+8 墙钟解释（对照 3304711297 #63
+	// 「显式偏移优先，无偏移回落 UTC+8」）。带偏移却硬套 UTC+8 墙钟会整体偏掉几小时。
+	ts = normalizeResetZoneSuffix(ts)
+	for _, layout := range []string{time.RFC3339Nano, "2006-01-02T15:04:05Z0700", "2006-01-02 15:04:05Z07:00", "2006-01-02 15:04:05Z0700"} {
+		if t, err := time.Parse(layout, ts); err == nil {
+			return t, true
+		}
 	}
-	return t, true
+	// 无偏移：按 UTC+8 墙钟解释（上游文案惯例；空格或 T 分隔都认）。
+	for _, layout := range []string{softRateTimeLayout, "2006-01-02T15:04:05"} {
+		if t, err := time.ParseInLocation(layout, ts, softRateResetLoc); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// resetUTCSuffixRe / resetSpaceOffsetRe 把「 UTC+8」「 UTC+08:00」与「 +08:00」
+// （空格分隔的偏移）归一成紧贴时间的 RFC3339 偏移形态，供 time.Parse 统一解析。
+var (
+	resetUTCSuffixRe   = regexp.MustCompile(`(?i)\s+UTC([+-])(\d{1,2})(?::?(\d{2}))?$`)
+	resetSpaceOffsetRe = regexp.MustCompile(`\s+([+-]\d{2}:?\d{2})$`)
+)
+
+func normalizeResetZoneSuffix(ts string) string {
+	if m := resetUTCSuffixRe.FindStringSubmatch(ts); m != nil {
+		hh, _ := strconv.Atoi(m[2])
+		mm := 0
+		if m[3] != "" {
+			mm, _ = strconv.Atoi(m[3])
+		}
+		ts = strings.TrimSpace(ts[:len(ts)-len(m[0])]) + fmt.Sprintf("%s%02d:%02d", m[1], hh, mm)
+	}
+	return resetSpaceOffsetRe.ReplaceAllString(ts, "$1")
 }
 
 // Classify 按 HTTP 状态码 + body 判定错误类别。

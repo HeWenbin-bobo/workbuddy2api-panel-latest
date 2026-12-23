@@ -253,6 +253,40 @@ func TestParseSoftRateReset(t *testing.T) {
 	}
 }
 
+// TestParseRateResetExplicitOffset 重置文案带显式时区偏移时按偏移换算成绝对时刻
+// （对照 3304711297 #63：显式偏移优先，无偏移才回落 UTC+8 墙钟）。
+func TestParseRateResetExplicitOffset(t *testing.T) {
+	want := time.Date(2026, 12, 24, 4, 0, 0, 0, time.UTC)
+	bodies := []string{
+		`{"code":6004,"msg":"will reset at 2026-12-24T04:00:00Z"}`,
+		`{"code":6004,"msg":"will reset at 2026-12-24T12:00:00+08:00"}`,
+		`{"code":6004,"msg":"will reset at 2026-12-24T04:00:00.123Z"}`,
+		`{"code":6004,"msg":"will reset at 2026-12-24 04:00:00 UTC+0"}`,
+		`{"code":6004,"msg":"将在 2026-12-24 12:00:00 +08:00 重置"}`,
+		`{"code":6004,"msg":"将在 2026-12-24T12:00:00+08:00 重置"}`,
+	}
+	for _, body := range bodies {
+		got, ok := ParseRateReset(body)
+		// 小数秒只校验到秒（.123 截断不影响恢复时刻）。
+		if !ok || !got.Truncate(time.Second).Equal(want) {
+			t.Errorf("ParseRateReset(%s) = %v ok=%v, want %v", body, got, ok, want)
+		}
+	}
+	// 无偏移：仍按 UTC+8 墙钟（12:00 UTC+8 = 04:00 UTC）。
+	got, ok := ParseRateReset(`{"code":6004,"msg":"将在 2026-12-24 12:00:00 重置"}`)
+	if !ok || !got.Equal(want) {
+		t.Errorf("无偏移按 UTC+8 墙钟解析失败: %v ok=%v", got, ok)
+	}
+	got, ok = ParseRateReset(`{"code":6004,"msg":"will reset at 2026-12-24 12:00:00 UTC+8"}`)
+	if !ok || !got.Equal(want) {
+		t.Errorf("英文无偏移按 UTC+8 墙钟解析失败: %v ok=%v", got, ok)
+	}
+	// 自然语言仍不匹配（不猜）。
+	if _, ok := ParseRateReset(`{"code":6004,"msg":"will reset at the end of the day"}`); ok {
+		t.Error("自然语言不应解析出时间")
+	}
+}
+
 // TestParseQueueRetryAfter 6020 排队信封的重试口径在 body（data.retry_after，
 // 实测真机：429 + code 6020，data 含 queue_position/retry_after/estimated_wait，
 // 头侧无 Retry-After）。ParseRetryAfter 只认头，拿不到这个口径——
