@@ -717,4 +717,7 @@ DMG 未公证，首次打开需要右键 →「打开」。
 | **模型行内「测」弹框修复** | 「模型与档位」行内「测」弹出的账号选择框原先 `cell.insertBefore(box, btn)` 抛 `NotFoundError`（按钮包在 `<div>` 里不是 `td` 直接子节点，点「测」无反应）；改为插到 `btn.parentNode`（issue #334 回归） |
 | **配置页档位降级提示按当前下拉重算** | 「默认网关档位」下拉改动未保存时，降级提示用模型 `supported_efforts` + 已保存 `thinking.model_defaults` 在本地按 `ResolveGatewayEffort` 同规则重算（此前拿后端按已保存策略算的 `gateway_effort_wanted` 对比，未保存时提示为空/误报） |
 
+| **面板路径可配置 panel.path（上游 22afd9d）** | `panel.path`（默认 `/panel`）：面板对外挂载前缀可改（x-ui 风格隐藏入口，如 `/secret-x`）；`NormalizePanelPath` 只允许 `[A-Za-z0-9_-]` 片段、拒绝根路径与保留顶层路由（`v1/v2/admin/healthz/metrics/status/mcp/messages/codex`），非法值保存即 400；`panelAt` 把外部前缀改写成内部 `/panel/*`（面板内部路由/鉴权一处不改），`isPanelPath` 让自定义路径同样豁免跨站写闸与 IP 黑名单；**根路径 `/` 不再 302 跳转到面板，改 404**；`app.js` 全部 fetch 改相对路径 `api/...` 以适配任意前缀。**改了需重启**（仅启动装配期注册 mux，已列 `restartRequiredFields`）；面板配置页无此输入框，改 `config.json` 或 `POST /panel/api/config`。隐藏入口不等于凭据，鉴权不变 |
+| **模型 ID 复制按钮（上游 PR #425）** | 「模型与档位」每行模型 ID 后加复制图标 `button.mid-copy[data-copy-id]`（`copyText`：安全上下文走 clipboard API，远程 http 面板降级 `execCommand`），成功 toast `已复制模型 ID：<id>`，失败 `复制失败，请手动选择模型 ID：<id>`；不干扰行内「测」按钮 |
+| **限流重置文案显式偏移优先（对照 3304711297 #63）** | `ParseRateReset`（429/6004「将在 … 重置」）改为显式时区偏移优先：英文形态允许 `T` 分隔/小数秒/`Z`/`±HH:MM`/`±HHMM`/`UTC±N` 后缀，按偏移换算绝对时刻；无偏移仍按 UTC+8 墙钟（与 12-22 的 `parsePackageEndTime` 同口径） |
 | **吐字速率折线空档淡虚线（上游 942bfe1）** | 用量页「吐字速率」折线在无样本空档（该小时无非流式请求，AvgTPS=0）两侧有效点之间画淡虚线（`<line class="speedgap">`，不冒充 0 tok/s），图注追加「空档 N 段（虚线 = 该小时无非流式速率样本）」并同步 title |
