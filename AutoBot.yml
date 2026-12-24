@@ -175,6 +175,7 @@ policy:
     - deploy
     - .github/workflows/**
     - AGENTS.md
+    - references/
     - config.example.json
 
   # 「不做」清单：不是禁动作，是这个仓明确不要的能力。加一条只改这里。

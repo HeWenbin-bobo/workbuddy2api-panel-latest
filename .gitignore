@@ -38,6 +38,9 @@ docs/
 !README.md
 !AGENTS.md
 !CLAUDE.md
+# AGENTS.md 的从属参考资料（拆出的体量大的章节）：只允许 references/ 下的 AGENTS-*.md 入库
+!references/
+!references/AGENTS-*.md
 # AGENTS 之外要进库的 md：装进 CI Hermes 的技能（AutoBot 写 PR 正文时读它）与项目专属记忆
 !.github/autobot-skills/**/*.md
 !.github/autobot-memories/*.md

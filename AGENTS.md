@@ -6,19 +6,33 @@
 
 | 要做的事 | 先读这里 |
 |---|---|
-| 了解目录、入口和模块职责 | 下方「项目结构速查」 |
-| 文件该放哪、临时产物怎么归档 | 「文件分类与仓库整洁」 |
-| 改签到 / 成长任务 / 账号类型分支 | 「面板与引擎判据同源」与「踩过的坑」按关键词检索 |
+| 了解目录、入口和模块职责 | `references/AGENTS-structure.md`（项目结构速查 / 文件分类 / 账号文件命名） |
+| 文件该放哪、临时产物怎么归档 | `references/AGENTS-structure.md` →「文件分类与仓库整洁」 |
+| 改签到 / 成长任务 / 账号类型分支 | 「面板与引擎判据同源」+ `references/AGENTS-pitfalls.md` 按关键词检索 |
 | 提交、开 PR、处理 issue | 「Git / GitHub 协作规则」 |
 | 改 AutoBot 流水线 | 「AutoBot 协作规则」及 `AutoBot.yml` / `.github/workflows/autobot.yml` |
-| 发版本 | 「版本发布」（时间标签，禁打 v1.x） |
+| 发版本 | 「版本发布」（时间标签，禁打 v1.x；命名参考上游 releases，Release 必须有 history 正文） |
 | 改冷却 / 熔断 / 封禁判据 | 「账号风控语义」+ `internal/pool/transition.go`（状态机唯一权威） |
-| 查历史缺陷教训 | 「踩过的坑」按编号/函数/错误文本检索，编号不因整理重排 |
+| 查历史缺陷教训 | `references/AGENTS-pitfalls.md`（按编号/函数/错误文本检索，编号不因整理重排） |
 | 合并上游更新 | 「Git / GitHub 协作规则」→「合并上游更新」（含语义冲突核查清单） |
 | 参考了哪些外部实现、各自贡献了什么 | 「参考上游与借鉴来源」（`misakano7545/workbuddy2api-panel` 与 `niyouqianma/workbuddy2api-hub`） |
-| 验证 / 起服务 / 跑测试 | 「验证与验收」（Docker、node、GOPROXY、浏览器冒烟的具体命令与坑） |
+| 验证 / 起服务 / 跑测试 / 浏览器冒烟 / 远端部署 | `references/AGENTS-verification.md`（Docker、node、GOPROXY、Playwright/agent-browser 的具体命令与坑） |
+| 查某轮改了什么 / 验收数字 / 参考仓巡查结论 | `references/AGENTS-progress.md`（进度记录，最新轮在最前） |
 
 > **当前基线**：Go 1.26.10，全部包跑 `go build ./...` + `go test ./...`（2026-12-24 融合后计数：614 个 `*_test.go`、34 个测试包、914 个跟踪文件、85 个 `TestAppJS*`；以后写新文件后按 `git ls-files '*_test.go' | wc -l` 与 `git ls-files '*_test.go' | xargs -n1 dirname | sort -u | wc -l` 更新，别沿用过时数字）。执行事实以当前代码为准；历史记录用于追溯，不用旧结果替代本轮验收。
+
+## 参考资料（references/）
+
+本文件只放**长期生效的规则**（红线、Git 协作、交付纪律、风控语义、判据同源、版本发布、用户偏好）。体量大、按需查阅的材料拆到 `references/`，**不要每次会话全读**，按上表命中再打开：
+
+| 文件 | 内容 | 什么时候读 |
+|---|---|---|
+| `references/AGENTS-structure.md` | 项目结构速查（命令入口 / 核心包 / 脚本与 CI）、文件分类与仓库整洁、账号文件命名约定 | 找目录、判断文件该放哪、改账号文件命名 |
+| `references/AGENTS-verification.md` | 验证与验收（Docker 测试、起真实二进制冒烟、浏览器 E2E、协议验收、远端部署与 QwenPaw 通道） | 跑测试、起服务、做浏览器冒烟、远端部署 |
+| `references/AGENTS-pitfalls.md` | 踩过的坑 1–47（编号稳定，不重排，新增从 48 起） | 排查 / 回写历史缺陷教训 |
+| `references/AGENTS-progress.md` | 进度记录（各轮改动 / 合并 / 验收记录，最新轮在最前） | 追溯某轮改了什么、验收数字、参考仓巡查结论 |
+
+> 这些文件都是 `AGENTS.md` 的从属材料：与 `AGENTS.md` 冲突时以 `AGENTS.md` 为准；改 `AGENTS.md` 的规则时记得同步检查对应 references 文件。
 
 ## 上游边界（红线）
 
@@ -51,89 +65,6 @@
 
 **吸收纪律**：hub 的实现是 Python/另一套架构，吸收时**按本仓 Go 架构重写并补回归测试**，不直接搬运；引用处写明 hub 的 issue/PR 号或文件名便于追溯。新增「参考上游」只在 `AutoBot.yml` 的 `repos` 清单里登记，**不**新增 git remote（`upstream` 只指向 `misakano7545/workbuddy2api-panel`，避免 `git fetch upstream` 拉错仓）。
 
-## 项目结构速查
-
-### 命令入口
-
-- `cmd/server` — 主服务入口（网关 + 面板一体单二进制）
-- `cmd/login` / `cmd/signin` / `cmd/credit` / `cmd/trial` — 独立小工具命令（登录、签到、查积分、试用）
-
-### 核心包（internal/）
-
-- `internal/server` — HTTP 服务与路由（OpenAI / Anthropic 兼容端点）。含 MCP 端点 `mcp.go`（`POST /mcp`，JSON-RPC 2.0 纯 POST，工具复用网关自己的 handler）、3D 端点 `three_d.go`、11140 风控连坐 `restrict.go`、401 失效潮连坐 `hold401.go`（`HoldView` / `HoldsSnapshot` / `ReleaseHold` / `SetHolds` 都在这两个文件里）、首帧保活 `headkeepalive.go`、裸名域偏好 `realmroute.go`（`models.bare_realm` 与 `models.routes` 的纯判定）、选号失败归因 `noselect.go`（域级闸优先于一切按号归因）、**`responses.go` 的 `responses_store` 段落（有状态 `/v1/responses`：`responsesStore` 进程内 TTL 表 + `expandPreviousResponse` 回放 + 四个子资源端点，常量集中在 `responsesStoreTTL` / `responsesChainMaxDepth` 附近）**、**`shape.go`（大请求体图片整形，`WB2A_SHAPE_MAX_BYTES` 开启，默认零分配直通）**、**`advisory.go`（11-128「请求被重新发送」同 body 重发预算）**、**`listing.go`（`/v1/models` 的 reasoning 档位声明修正）**
-- `internal/upstream` — 上游 API 适配、连接复用、TLS 指纹（`testdata/` 有钉行为的测试）。`three_d*.go`（3D + TC3 签名与临时云凭证签发）、`campaign.go`（运营活动）、`sse_frame_split.go`（逐帧拆分）、`checkin_receipt.go`（签到回执）、**`connpool.go`（出站连接池按账号凭据隔离，默认开：同一 TCP/TLS 上不出现两个 Authorization）**、`verify.go` 的 `RefreshDeadKind`（refresh 失败按原文归成 revoked/expired/12153/gateway401）
-- `internal/pool` — 账号池轮转、熔断与冷却、会话粘性。`SetBreaker(threshold, cooldown, cooldownMax)` 注入熔断参数（非正值保留默认）；`model_cooldowns` 持久化到 `state.json` 跨重启。**`transition.go` 是账号状态机唯一权威（见「账号风控语义」）；`modelrules.go` 是模型规则（deny 优先于 allow 与自动冷却）**。`SetRealmHold(fn)` 注入域级派发闸（`realmHeldLocked` 在 `pick` / `PickByUIDForModel` 最前面判，命中即返回 nil）——新增端点只要走这两个选号入口就自动受闸，不必各自接线。**`reserveBlocked(e, modelFree, continuation)` 与 `selectable(e, now, model, continuation)` 的 `continuation` 参数**：`true` = 该号已在服务当前会话，按硬线 `reserve_credits` 判；`false` = 新会话，按软线 `reserve_credits_soft` 判（软线只停新会话，保上游前缀缓存）。**`dailyCapped(e, now)`**（`pool.daily_credit_limit`，CST 切日）在 `selectable` 与 `pickEarliestExpiryLocked` 兜底路径都要判，漏一处就漏掉一条选号路径
-- `internal/panel` — Web 管理面板（账号、配置、签到/成长任务入口、锁池表与降级标注）。`reload.go`（账号目录热重载，七道护栏）、`tasklive.go`（实时任务卡）、`modelrules.go`、`campaign.go`、`import.go`（cockpit 导入导出：JSON/ZIP、逐个子集、批次备份回滚）、**`agentconfig.go`（「客户端接入」页后端，委托 `internal/agentcfg`）**、`app.js`（前端逻辑全在这里，Go 编译器不检查它）
-- `internal/agentcfg` — 把网关渲染成常见 AI 客户端可直接使用的配置片段（Claude Code / Codex / opencode / dsh / crush / zcode / hermes）。**只做文本生成：不读、不写任何文件，也不访问网络**——面板常部署在远端或容器里，让 HTTP 请求按参数决定写哪个文件等于把面板变成任意文件写入入口。要加新客户端只改这里的 `CLIENTS` 表
-- `internal/scheduler` — 定时签到 / 活跃 / 旅行 / 保活。`checkin_retry.go`（补签退避）、`windowprobe.go`（额度窗口探针）、`quotascan_probe.go`（主动额度扫描的调度接线）。**任务历史与配额扫描都经这里写**：`Tasks *taskhist.Store` 与 `QuotaScan *quotascan.Recorder` 为 nil 时静默跳过，别假设它们一定装配了。
-- `internal/auth` / `internal/httpauth` — 鉴权（面板路由「默认拒绝」，见踩坑 4）。**`Auth` 的字段读写必须走加锁访问器**（`NicknameValue()` / `ExpiresAtValue()` / `AccessTokenValue()` / `DomainValue()` / `RefreshTokenValue()`）：`a.mu` 与 `p.mu` 是两层锁，只持 `p.mu` 时直读 `a.Nickname` 这类 string 字段可能撕裂（2026-12-03 实测，见「合并上游更新」的语义冲突清单）。
-- `internal/session` — 会话粘性路由：同一会话（conversationId / metadata 键）尽量绑定同一账号，支持从 Redis 恢复绑定（fast-path RLock / 双段分配 / TTL / 持久化）。**绑定已从单值改为 MRU 候选列表**（`history_depth` 默认 3）：降级只把号后移（`Demote`）而不解绑，保留暖号以便复用上游 prompt 缓存；`max_messages` 可让超长请求不参与粘性。
-- `internal/livecfg` — 热配置
-- `internal/taskhist` — **账号每日任务的结构化历史**（一行一次真实尝试，落盘可查）。三个硬约束：只记运维元数据不记凭证、写盘失败不能拖垮签到主流程、门控跳过与纯读轮询不入表。`Open` 返回 nil 时各调用点静默跳过。
-- `internal/quotascan` — **上游模型额度的主动扫描**（真计费请求，**默认关闭**，`quota_scan_*`）。与 `windowprobe` 的分工：探针管「已知满了、等开窗」，扫描管「不知道满没满、打一枪」。
-- `internal/jsonscan` — 零分配 JSON 局部扫描（如 `CountMessages` 数顶层 messages 数组，超限即停）
-- `internal/proxypool` — 代理池。查表顺序 **账号绑定 > realm 默认 > 随机池 > 直连**（`selectLocked`）；全停用时回落直连（见踩坑 5）。
-  - `lease.go` — **账号级出口租约**：`random` 绑定的号在 `lease_minutes`（缺键 = 30 分钟）内固定走同一条节点，到期按「被租账号数最少」重挑并尽量避开原节点。节点停用/删除/探测失败/分区默认改动都会立刻失效指向它的租约。租约只存内存，重启重挑。
-  - `distribute.go` — **批量分配出口**（`Distribute`）与**孤儿绑定自动修复**（`AutoRepair`）。分配按「该节点已绑账号数最少」+ UID 排序（同输入同结果）；候选集只看**启用**、不看瞬时探测健康（见踩坑 17）。`overwrite` 的语义是**修复**：只改绑在已删/停用节点上的号，已绑在启用节点上的号重跑不动（见踩坑 14）。`AutoRepair` 每分钟被 `cmd/server/main.go` 调一次、内部节流 10 分钟，只迁「绑到已删节点」的孤儿（停用不迁）。
-  - **启动校验必须容忍孤儿绑定**：订阅更新会把节点整条换掉，落盘的 `fixed` 绑定必然悬空。`New()` 只拒「配置本身写坏」（fixed 缺 proxy_id / random 带 proxy_id / mode 拼错），悬空绑定留给 `AutoRepair`（见踩坑 20）。
-  - `ssrf.go` — **订阅拉取的出站守卫**（strict / lenient 两模式）。`ipForbidden` 是分类器（`Unmap()` 防 IPv4-mapped 绕过；`IsPrivate` 不含 CGNAT，所以另有 `blockedPrefixes` 含 `100.64/10`；元数据地址 `169.254.169.254` / `100.100.100.200` / `fd00::ec2::254` 两模式都拒）。**真正的 rebinding 防线在 `DialContext`**：重新解析、逐个校验、按校验过的 IP 字面量拨号——只在 `validateURL` 校验主机名挡不住第二次解析。`CheckRedirect` 一律 `ErrUseLastResponse`。
-  - `subscriptions.go` — **订阅拉取与节点同步**。`RunSubscriptions` 1 分钟 ticker + 按 `LastFetchAt + refresh_hours` 判到期；**网络 I/O 在锁外**（持 `m.mu` 拉 20 秒会卡死整个网关）。合并按归一化 URL：命中则**ID 不变**（绑定存活）；消失且无引用 → 删；消失但有绑定 → `Retired=true, Enabled=false`（**绝不删**——删了会变孤儿，`AutoRepair` 迁孤儿不限次、不看订阅，会静默绕开每日额度）。新 URL 必须**全局**去重（`New()` 拒绝重复 URL，重复会让进程起不来）。`maskSubURL` 是脱敏出口，原始 URL 不进任何响应/日志/错误串。
-  - `switchrepair.go` — **每日限次的出口迁移**（`RepairSwitches`，挂在 main 的 1 分钟 ticker）。触发条件只有「节点已退役」或「unhealthy 且持续超过 `switchUnhealthyGrace`（10 分钟）」；手工停用不触发。目标**同订阅优先**，同负载按 ID 排序。每账号每 UTC+8 自然日最多 `MaxSwitchPerDay` 次（0 = 关闭），记账落盘跨重启存活；**换不成（无候选）不扣额度**。realm 默认出口同样会迁但不受额度约束（realm 不是账号）。**换线不在 `selectLocked` 里做**——那是请求路径且持全局锁，换绑定要写盘 fsync。
-- `internal/safefile` — 原子写文件：tmp + fsync + rename，防止掉电留下长度正确但内容全 0 的文件；`.bak` 保留替换前有效内容。**读取时剥 UTF-8 BOM**（Windows 记事本保存的 JSON 会带 `﻿`，否则 `json.Unmarshal` 直接报错）
-- `internal/cst` — 固定 UTC+8：上游「自然日」的唯一定义（额度、签到、每日活跃、积分到期都按北京时间切日；网关可能跑在任意时区）。
-- `internal/loginsite` — 官方登录站点表与登录协议常量（对齐 CodeBuddy CLI 的 product.json 域表与 auth 码表），设备授权链路有多个调用方。
-- `internal/prompt` — 网关自有系统提示词：内置默认 + 文件覆盖 + 降级中性提示词。
-- `internal/ratelimit` — 模型限流映射与分类汇总别名的处理。`events.go` 是**真实限流事件账本**（6004 / 429 触发时冻结窗口累计，5 分钟同 key 合并、上限 300 条、落盘 `limit_events.json`）：来源五类（`upstream_6004` / `upstream_429` / `local_quota` / `local_hold` / `pool_credit`），`SetAccountQuota` 是「建议配额」的后端入口。**`CreditSamples=0` 表示没观测到积分样本，面板必须显示「—」而不是 0**。
-- `internal/media` — 上游产出图片的本地后处理（目前只有「裁掉右下角水印」，默认关闭）。
-- `internal/debugcap` — 一次性取证落盘（JSONL）。**默认完全不启用**：不设 `WB2API_CAPTURE_DIR` 就没有任何 IO。
-- `internal/probe` — 真机测量工具（如跨账号前缀缓存是否共享、issue #169 的测量）。
-- `internal/redisstore` — Redis 存储
-- `internal/usage` / `internal/balance` / `internal/credithist` — 用量与积分
-- `internal/alert` / `internal/reqlog` / `internal/logfmt` — 告警、请求日志（`logfmt.Truncate` 按字节安全截断，中文不会被切坏）
-- `internal/updater` — 自更新
-
-### 脚本与 CI
-
-- `scripts/` — Python 辅助脚本，按前缀分类（**新增脚本沿用这些前缀，别再引入新的命名风格**）：
-  - `autobot.py` / `acp_run.py` / `autobot_test.py` — AutoBot 流水线与 ACP 会话；`autobot_test.py` 是分片预算自检，CI 里 3 秒跑完
-  - `probe_active.py` / `probe_max_tokens.py` — 上游探针（活跃上报 / 最大 token）
-  - `task_*.py` — 一次性积分任务（`task_common.py` 是共享库，含 `time.sleep(gap)` 节流）
-  - `cache_audit.py` — 按输入大小审计上游前缀缓存命中率
-- `.github/workflows/` — `autobot.yml`（每日差异分析，已停每日定时、只留手动触发）、`binaries.yml`（`v*` 标签触发构建发布）、`docker-ghcr.yml`
-- 根目录 `AutoBot.yml` — AutoBot 流水线配置（第 132 行起「硬禁项」段：给执行者的线，不是软约束）
-- `internal/upstream/testdata/` — 真实上游响应头样本（official_*_head.txt 等），钉解析行为的测试素材
-- `internal/scheduler/` — 定时任务核心：`growth.go`（成长任务，阶段 0 快照跳过已完成项）、`scheduler.go`（签到/保活调度）、`enterprise_gate_test.go`（企业版分支判据测试，判据同源的执行端）
-
-### 文件分类与仓库整洁
-
-| 类别 | 应该放哪 | 禁止 |
-|---|---|---|
-| 命令入口 | `cmd/<name>/`（server / login / signin / credit / trial） | 在根目录新建 `.go` |
-| 业务代码 | `internal/<领域>/`，与现有包同域；测试用同包 `xxx_test.go` | 跨域新建平行包、把测试塞进 `testdata/` |
-| 辅助脚本 | `scripts/`，沿用既有前缀（`autobot_` / `probe_` / `task_` / `cache_`） | 另起命名风格、把一次性脚本留在根目录 |
-| 工作流 | `.github/workflows/` | 在别处放 workflow 期望被 CI 发现 |
-| 钉行为的样本数据 | 所属包的 `testdata/`（如 `internal/upstream/testdata/`） | 提交真实账号响应里的凭证/正文 |
-| 项目文档 | 根目录只留 `README.md`（定位 + 快速开始 + 入口）与 `AGENTS.md`（AI 协作唯一真源，`CLAUDE.md` 仅 `@AGENTS.md` 导入） | 在根目录堆 `NOTES.md` / `TODO.md` / 临时分析稿 |
-| 一次性验证脚本、容器内产物 | **容器 `/tmp`**（脚本走 stdin 传入，源码 `:ro` 挂载），不落工作区 | 把冒烟脚本/输出提交进仓库 |
-| 运行态与浏览器产物 | `.omc/`、`.idea/`、`.remember/`、`.playwright-mcp/`、`auths/`、`data/`、`config.json` 等**已被 `.gitignore` 覆盖的运行目录** | 入库；Playwright 快照含面板表单明文（踩坑 13） |
-
-收尾自检（一轮改动结束时跑，几秒钟）：
-
-```bash
-git status --short                 # 只应出现本轮真要提交的文件
-git ls-files --others --exclude-standard   # 未跟踪文件：空才算干净
-```
-
-发现临时产物时**先看清是什么再处理**：「整理」不等于必须挪动东西，也不允许把历史备份回搬进工作区（见「通用协作与交付纪律」）；`.omc/` 下的计划稿/截图/OMC state 属被忽略的运行态素材，保留不入库。移动源码只会制造巨大 diff 并打断上游合并——真正要管的是**新产生的文件落在哪**。
-
-**最近复查（2026-12-24）**：`git status` 干净、无未跟踪文件、无子目录残留 `.omc/`；根目录 16 个受跟踪文件 + 被忽略的 `.omc/`/`.idea/`/`.remember/`；`scripts/` 11 个 Python 文件前缀合规（`autobot_`/`acp_`/`cache_`/`probe_`/`task_`）；`scripts/__pycache__`、`.playwright-mcp/`、`auths/`、`data/` 均不存在；全仓 **914 跟踪文件**（含融合后新增 `internal/cachestat`、`cmd/cachestat-analyze`）、**614 个 `*_test.go`、34 个测试包、85 个 `TestAppJS*`**（`git ls-files` 实测，与顶部「当前基线」同源）。每轮收尾的复查写进该轮 commit body。
-
-历史复查要点：2026-12-18 把根目录忽略计划稿移进 `.omc/plans/`、删 `scripts/__pycache__/`；2026-12-19 `.omc/artifacts/workbuddy-5.13.2`（1.8G 解包产物）按「先看清再处理」保留（客户端指纹跟版的静态取证素材）；2026-12-22 删宿主机临时目录 `wb-smoke5`/`wb-smoke5-src`/`wb-ref` 与容器 `wb-smoke5`；`.omc/plans/` 计划稿均被 `.gitignore` 覆盖、不入库。
-
-### 账号文件命名约定（热重载的硬前提）
-
-`internal/auth` 只认**文件名匹配 `workbuddy*.json`** 的账号文件（`auth.LoadDirReport` 里 `filepath.Match("workbuddy*.json", ...)`）。其余名字**会被静默忽略**：账号目录热重载会报告 `files:0` 并「成功」返回，看起来一切正常但一个号都没加载。外部脚本往 `auths/` 同步账号时必须遵守这个命名；排查「号导入后没进池」先看文件名。
-
 ## Git / GitHub 协作规则
 
 ### 提交与分支
@@ -142,7 +73,7 @@ git ls-files --others --exclude-standard   # 未跟踪文件：空才算干净
 - 提交信息沿用本仓惯例：`<type>(<scope>): 中文描述`（`feat/fix/chore/test`，scope 如 `panel`/`pool`/`upstream`/`proxypool`/`autobot`/`server`）；关联 issue 在句尾标 `（issue #N）`。
 - **每次 commit 都要写详细到底做了什么**（用户要求，2026-12-19；2026-12-21 再次强调「把这条规则写进去」；2026-12-24 收尾再次确认保留）：**每一次** commit（不只是大改/合并）标题之外都必须有 body，逐条写清楚「做了什么 / 为什么这样做 / 涉及哪些模块或文件 / 验证方式与结果 / 未验证项（如有） / 风险与回滚」。不要一句话 commit、不要只写标题；合并/大改的 body 按条目列关键决策；纯文档/测试提交也要写清核对方式。正文用中文，结尾带 `Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>`。
 - **用户明确说「commit / push / 合回 main」时即视为授权**：按「先 commit（详细 body）→ 在 main 上 ff-only 合入分支（若分支领先 main 多笔，`main` 上 `git merge --ff-only <分支>` 即可把整条分支的提交线性带入）→ `git push origin main`」执行；仍只推 `origin`，绝不推上游（见「上游边界」）。未获明确指示时不得擅自 commit/tag/push。
-- **每次收尾交付（保存进度 / 整理文件 / 更新文档 / 合回 main）都要按同一条 checklist 走**：① 读 `git status` 与 `git log`，确认工作区干净、无未跟踪文件、无子目录残留 `.omc/`（`internal/panel/.omc/` 这种会随 OMC 在子目录运行再生，`rm -rf` 即可）；② 根目录只留受跟踪的 16 个文件 + `.gitignore` 覆盖的 `.omc/`/`.idea/`/`.remember/`；③ 新学到的经验写进「踩过的坑」（编号 +1，不重排）、每轮做了什么写进 commit body（`git log` 即历史）、基线计数更新为当前 `git ls-files` 实数；④ commit 用详细 body（见上一条）；⑤ `bash` 里验证并清理临时文件/容器后，再 ff-only 合 main 并 push。
+- **每次收尾交付（保存进度 / 整理文件 / 更新文档 / 合回 main）都要按同一条 checklist 走**：① 读 `git status` 与 `git log`，确认工作区干净、无未跟踪文件、无子目录残留 `.omc/`（`internal/panel/.omc/` 这种会随 OMC 在子目录运行再生，`rm -rf` 即可）；② 根目录只留受跟踪的 16 个文件 + `references/`（AGENTS 参考资料）+ `.gitignore` 覆盖的 `.omc/`/`.idea/`/`.remember/`；③ 新学到的经验写进 `references/AGENTS-pitfalls.md` 的「踩过的坑」（编号 +1，不重排）、每轮做了什么写进 commit body（`git log` 即历史）、基线计数更新为当前 `git ls-files` 实数；④ commit 用详细 body（见上一条）；⑤ `bash` 里验证并清理临时文件/容器后，再 ff-only 合 main 并 push。
 - 在 main 上直接做小修可以，但较大改动或 CI/发布相关改动先开分支验证，再合 main。
 - **验证没做完就不许合 main**：分支上必须把本轮约定的全部验证跑完（编译 / 测试 / `-race` / 端到端冒烟 / 浏览器真实渲染冒烟），**验证报告里不允许出现"未验证项"还照常合并**。写完"未做 X"却仍然合并，等于把 X 的风险推给线上——这条不因为"测试大体都绿了"而豁免。合 main 前把「未验证项」一节再过一遍：有就补做，补不了就明确告诉用户并等其决定。
 
@@ -155,7 +86,7 @@ git ls-files --others --exclude-standard   # 未跟踪文件：空才算干净
 3. **先预演冲突，别急着 merge**：`git merge-tree --write-tree --name-only main upstream/main` 能列出会冲突的文件，不落工作区、不动 index。
 4. 真要合时 `git merge --no-ff --no-commit upstream/main`，解完冲突后先 `git diff --cached --diff-filter=U` 确认无未解项、再 grep 全仓确认无 `<<<<<<<` 残留。
 5. **文本冲突只是表面，语义冲突才是重点**（见下）。
-6. 全量验证（build / test / SKIP 数 / `-race` / 端到端冒烟 / 浏览器渲染冒烟）——见「验证与验收」。
+6. 全量验证（build / test / SKIP 数 / `-race` / 端到端冒烟 / 浏览器渲染冒烟）——见 `references/AGENTS-verification.md`。
 7. 提交 → `git switch main` → `git merge --ff-only <检查分支>` → 删分支 → `git push origin main`。
 
 **语义冲突核查清单**（每轮合并必过，文本合并不报错不代表没问题）：
@@ -276,114 +207,6 @@ AutoBot（`scripts/autobot.py` + `AutoBot.yml` + `.github/workflows/autobot.yml`
 - 仓库识别用分支名等稳定信号，不要依赖会变的目标文本（标题正则曾失效）。
 - 它应读自己的历史 PR（改了哪些文件、人关的理由），避免反复提同一件事；「不做清单」（如多密钥、按人计量）要真的生效。
 
-## 验证与验收
-
-### 本机工具链与 Docker 测试
-
-- 改动后至少跑 `go build ./...`；有测试的包跑 `go test ./...`（全仓跑，别只跑自己改的那个包）。
-- **本机（Windows / 开发机）没有 Go 工具链，但 `node.exe` 在 PATH 里**（2026-12-11 实测更正，旧文写成"没有 node"是错的）：`go build` / `go test` 仍必须走 Docker（`golang:1.26` 镜像，实际 1.26.11 满足 `go 1.26.10`），而**浏览器冒烟可以直接用宿主机的 node + agent-browser**，不必为浏览器再装一套。**不要**因为本机 `go: command not found` 就跳过编译与测试，也不要把「没跑」说成「跑过了」。每次先 `where node` / `docker version` 实测，别照抄旧结论。
-- **用 Docker 跑测试必须装 node，否则前端测试会被静默跳过**：`internal/panel` 有大量 `exec.LookPath("node")` 兜底 `t.Skip`，`golang` 官方镜像里**没有 node**，所以裸跑 `go test ./...` 会输出 `ok ... 32s`（退出码 0）却把整批 `TestAppJS*` 前端渲染用例跳过。**不要写死 SKIP 数**——它随上游新增测试浮动（2026-12-14 实测 24 个；当前 `TestAppJS*` 85 个，见顶部「当前基线」）。SKIP 的构成稳定：root 下权限用例 4 个（`TestSaveConfigWhenDirNotWritable` / `TestLoadDirReportDirErrors` / `TestSaveAtomicPermissionHint` / `TestFaultReadOnlyDirPOSIX`）、升级/fixture 冒烟 4 个（`TestUpgBinaryUpgradeSmoke` 需 `WB2API_UPGRADE_OLD_SRC`，`TestRestartFixtureProcess` / `TestInstallFixtureProcess` / `TestInstallReplacesRestartsAndRecovers`）、`TestOfficialParity` 对拍 1 个、需真实账号/真实网络的 live 探针 15 个。验收口径是**逐个列出 SKIP 并说明原因**，而不是拿旧数字比对；同时打印 `--- PASS: TestAppJS` 的条数证明 JS 真跑了。
-- **Debian 官方源会 502，node 从 npmmirror 下 tarball 更可靠**（2026-12-09 实测）：`apt-get install nodejs` 连续失败（`Connection failed` / `502 Bad Gateway`，换阿里云镜像又 404）。可用做法：`curl -fsSL -o /tmp/node.tar.gz https://npmmirror.com/mirrors/node/v20.19.2/node-v20.19.2-linux-x64.tar.gz && tar -xzf /tmp/node.tar.gz -C /usr/local && ln -sf /usr/local/node-v20.19.2-linux-x64/bin/node /usr/local/bin/node`。**别用 `.tar.xz`**——`golang:1.26` 镜像里没有 `xz`，`tar` 会直接失败。
-- **依赖下载失败要换 GOPROXY，别当成代码问题**：`proxy.golang.org` 在本机网络下会 `EOF`，导致整批包报 `[setup failed]`（不是编译错误，很容易误判）。加 `-e GOPROXY=https://goproxy.cn,direct` 重跑即可。
-- **`set -e` + 只读挂载会让测试"静默不跑"**：`go mod download all` 在 `:ro` 挂载下写 `go.sum` 失败，`set -e` 会把整个脚本中断，`go test` 压根没执行，输出却是 `EXIT=0`、FAIL/SKIP 全空——和"全绿"长得一模一样（同族踩坑 9 的假绿）。验证脚本里别对 `go mod download` 用 `set -e`，并且**跑完必须打印 `ok` 包数与 SKIP 数**，两者都对才算真跑过。
-
-- **本机检出的 Go 文件是 CRLF，`gofmt -l` 会全量误报**（2026-12-09）：`core.autocrlf=true` 下 `gofmt -l ./cmd ./internal` 报出 721 个文件"未格式化"，那不是真的格式问题。要判格式就把工作区拷进容器后先 `dos2unix`/`sed -i 's/\r$//'` 再跑；或者只对本次改动的文件用 `git diff --check` + 人工看。**别为了消这个警告去全仓 `gofmt -w`**，那会把整个仓库刷成一次巨大 diff。
-- **用 Python 脚本批量改文件后要把行尾改回去**：`io.open(..., "w")` 写出的是 LF，而 Windows 检出的工作区是 CRLF，混用后 `gofmt` 与 `git diff` 都会出噪音。要么统一走 `Edit` 工具，要么写完把该文件转回 CRLF（`b.replace(b"\n", b"\r\n")`）。
-- **验证要在 Docker 里做、不要把测试脚本落到本机**：脚本走 stdin 传给容器（`docker run -i ... node - <<'EOF'`），源码目录用 `:ro` 只读挂载，产物留在容器 `/tmp`。Windows 下 Git Bash 会把容器内路径 `/src` 改写成 `C:/Program Files/Git/src`，**必须加 `MSYS_NO_PATHCONV=1`**。
-- **面板前端渲染不能靠 grep HTML 判断**：`app.js` 里的列表/表格是 JS 动态渲染，静态 HTML 里根本没有那些文本。要看渲染结果就真实执行 `app.js`（在容器里用 node + `vm` 切出目标函数跑），或起服务真正打开页面。
-
-### Docker 里起真实二进制做端到端冒烟
-
-- **Docker 里能做的验证不止 build/test，还包括起真实二进制做端到端冒烟**（2026-12-02 补）：`golang:1.26` 容器里 `go build -o /tmp/wb ./cmd/server` 后直接跑，配 `-p <宿主机端口>:7863` 暴露给宿主机，就能用 curl / Playwright 打真实 HTTP。要点：
-  - 服务默认只绑 `127.0.0.1`，容器内要改 `WB2A_LISTEN=0.0.0.0:7863`（**不是** `LISTEN`——环境变量名以 `cmd/server/config.go` 的 `os.Getenv` 为准，猜错会静默回落配置文件值）。
-  - 配置不存在时会**自动生成并写入随机 `api_key`**；脚本里要读回该值再带 `Authorization: Bearer`，否则全是 `invalid_api_key`。
-  - 关容器用 `docker rm -f <name>`，冒烟容器命名固定（如 `wb-smoke`）便于清理。
-  - **冒烟端口先查占用，别默认 7863 空闲**（2026-12-11 实测）：宿主机 7863 当时已被一个**本任务之外的现有进程**占用（`netstat -ano | grep 7863` 能看到 PID），而容器映射到已占用端口时 `docker run` 仍会成功、`docker port` 却打不出映射。此时 curl 打到的是**那个旧实例**：`/panel/` 404、带新 key 的 overview 401，很容易被误判成「本次改动把鉴权改坏了」。正确做法：`netstat -ano | grep <端口>` 先看，被占就换一个（本轮用 17863）；**绝不按进程名去杀那个占用者**，它不是本任务派生的（同 OMC 进程安全线）。判别信号：同一 key 在**容器内** `wget` 自测能通、宿主机不通，就说明打错地方了。
-  - **Windows 上 `docker exec <容器> ls /tmp/...` 也要加 `MSYS_NO_PATHCONV=1`**：否则容器内路径会被 Git Bash 改写成本机临时目录，报 `cannot access 'C:/Users/.../AppData/Local/Temp/wbhome'`——这是路径转换问题，不是文件真不存在。同样地，`curl -o /tmp/x.json` 写到的是 Git Bash 的 `/tmp`（不是 Windows Python 看到的那个），**JSON 结果直接管道进 `python -I` 读 stdin**，别跨程序传 `/tmp` 路径。
-
-### 浏览器冒烟（真 Chrome / Playwright / agent-browser）
-
-- **全细节浏览器 E2E（2026-12-21 落地）**：隔离容器（固定名 `wb-smoke3`，镜像 `wb-gonode:1.26` = golang:1.26 + node v20.19.2 + python3）+ 容器内 mock 上游（HTTP 18900–18904 / TLS :443 / CONNECT 隧道代理，`/etc/hosts` 把上游域名指到 127.0.0.1 + 自签 CA 进系统信任库）+ **宿主机 Playwright 真 Chrome**（`NODE_PATH="$(npm root -g)" node e2e.js`，脚本与 mock 都只放 `%TEMP%`/容器 `/tmp`，不入库）。改 `app.js` 后要 `docker cp` 进容器并重编 `/tmp/wb`（资源是 `go:embed`）。每轮先跑 reset 脚本回到种子态，断言详情要截全；跑完按 PID 停 mock/server → `docker rm -f wb-smoke3` → 删临时目录。覆盖口径与实操坑见踩坑 43。
-- **真实浏览器验证用 Playwright，但产物要立刻清掉**：MCP 会把快照/console 日志写到 `.playwright-mcp/`，**快照含页面表单明文**（踩坑 13）。验证完 `rm -rf .playwright-mcp`，该目录已在 `.gitignore`。面板 key 存 `localStorage['wb2api.key']`，注入后重载页面即可免登录。
-- 面板行为改动要实际起服务、开页面做真实渲染冒烟；改判定函数必须对应改 UI 展示，两侧口径一致（见「面板与引擎判据同源」）。
-- **浏览器真实渲染冒烟属于「合并前必做」，且必须在分支上完成**（2026-12-09 实测教训）：合并上游或较大面板改动时，先把服务真实起起来、用 Playwright 打开页面逐个点过**再**合 main。顺序不能反——「先合 main、再说稍后补冒烟」会把未验证的 UI 直接推到线上分支。起服务的做法：`golang:1.26` 容器里 `go build -o /tmp/wb ./cmd/server`，`WB2A_LISTEN=0.0.0.0:7863` 起进程，宿主机 `-p <端口>:7863` 暴露；配置不存在时服务会自动生成并写入随机 `api_key`，读回它再注入 `localStorage['wb2api.key']` 并重载页面免登录。
-- **冒烟要覆盖「有数据」的渲染路径，不能只看空态**：空账号池下很多卡片/表格本来就隐藏（如「派发暂停」`holdsBox` 无暂停时 `hidden`），只看空页会漏掉渲染缺陷。做法是真实点击每个页签/视图，再对纯前端渲染函数（如 `renderHolds`）直接喂构造数据，确认表格行数、按钮文案、格式化后的时间/计数都对。
-- **切视图要用真实点击，不要在 evaluate 里直接改 `location.hash`**：hash 赋值不触发 `hashchange` 监听时，视图 `hidden` 仍为 true，会误判成"导航坏了"。用 `browser_click` / agent-browser 的 `document.querySelectorAll('[data-view]')[i].click()` 点导航项，点完等一帧再读 `section.view` 的 `hidden`。
-- **agent-browser 是 Playwright 的可用替代，本机已装**（2026-12-11 首次实测跑通）：`agent-browser skills get core` 先看用法，然后 `open` / `snapshot -i` / `eval` / `close` 即可驱动真实 Chrome。两个实测坑：Chrome 自动拉起失败（`exit code 3 ... DevToolsActivePort`）时 **`--args "--no-sandbox"`** 就能开；`eval` 传 JS 时**别用单行 `if (x) a=1; else a=2;`**（CLI 会报 `Invalid left-hand side in assignment`），改成 `x ? (a=1) : (a=2)` 或完整 if/else 块。面板 key 同样注入 `localStorage['wb2api.key']` 后重载。
-- **验证「值真的生效」要读计算样式，不能只读属性字符串**：余额趋势色板那类 bug 的现场就是「DOM 里 6 条 `<path>` 都在、`stroke` 属性写着 `var(--bh-1)`，但变量没定义」。正确断言是 `getComputedStyle(path).stroke` 去重后有 6 个不同颜色（本轮实测 `rgb(240,224,112)` / `rgb(167,250,112)` …），而不是 `path.getAttribute('stroke')` 非空。**深/浅两套主题要分别测**：先把 `data-theme` 原值存下来，测完还原；`document.documentElement` 初始没有 `data-theme` 属性时代表深色（`:root`），设成 `light` 才走浅色块——只测当前主题等于另一半没验。同理，配色/曲线类改动要**喂构造数据**调用渲染函数（`renderBalanceChart(series)` / `renderAccounts(list)` / `renderHolds(rows)`），空态看不到任何曲线。
-- **页面控件「没找到」先查它是不是在折叠的 `<details>` 里**：代理池的租约 / 国家偏好 / 单节点账号上限都在默认收起的「高级」区块，`innerText` 查不到关键词不代表控件丢了。用 `el.closest('details').open = true` 展开后再断言；`index.html` 里 grep 到、浏览器里"没有"，多半是这个原因，而不是合并时被删了。
-
-### 协议与响应形态验收
-
-- **改动协议形态 / 收尾帧时，测试必须带「变异判据」**（2026-12-11 实测）：本仓自己的测试全绿也漏掉了「假 choice 帧让 new-api 收不了尾」（踩坑 24），因为旧断言本身就是按旧行为写的。有效做法两步：① 把对端的收尾契约写成断言（这里复刻 new-api 只认「空 choices 的 usage 帧」或「finish+usage 同帧」两条）；② **把实现临时回退成旧版（测试保留）跑一遍，新用例必须红**，并留下旧形态确实收不了尾的对照组，然后恢复修复版。只写「新行为应该长这样」的正向断言，抓不住「对端根本不认这个形态」这类缺陷。回退/恢复用 `git checkout HEAD -- <文件>` 前先备份修复版到临时目录，恢复后 `git diff --stat` 确认与预期一致。
-- **协议改动要在真机上用「对端断言」验一遍，不要只验 HTTP 200**（2026-12-14 补充）：本地单测只能证明「本仓输出符合本仓预期」。12-14 合入有状态 responses 后，真机验证的判据是**语义**而不是状态码——`previous_response_id` 续链必须让模型答出上一轮内容（本轮答出「42」），`cancel` 对已完成响应必须 409 而非 200，`DELETE` 后 `GET` 必须 404。流式则数三类帧：`data:` 帧数、**空 choices 帧必须为 0**、`[DONE]` **恰好 1 条**，以及 usage 是否落在带 `finish_reason` 的终态帧上（踩坑 24 的回归点）。**「HTTP 200」在协议层几乎不携带信息。**
-- **有状态 `/v1/responses` 的验收清单**（2026-12-14）：`store:true` 落库 → 用返回的 `resp_*` 作 `previous_response_id` 续链 → `GET /v1/responses/{id}` 200 且 `status=completed` → `input_items` 分页字段齐全 → 对已完成 id `cancel` 得 409 `response_not_cancellable` → `DELETE` 后再 `GET` 得 404。注意 `max_output_tokens` 太小（如 64）时上游可能把预算全烧在思考上、正文为空，**这时续链仍然成功但看起来"没答"**，验历史回放要用 512 量级的预算。
-
-### 其他验收口径
-
-- 定时任务/签到类改动：核对「企业版 / API Key 账号不签到」之类账号类型分支。
-- 网络/代理层改动（`internal/upstream` / `internal/proxypool`）优先用真实连接写钉行为的测试（参考 `internal/upstream/testdata` 的做法：用真实 TLS 连接钉死 Connection 头不破坏连接复用）。
-- CI 与发布改动先在分支上验证工作流语法，再合 main。
-- **验收口径要落到「代码判定 + 面板展示 + 文档」三处，只改一处必然失配**（同族踩坑 1/2/3：引擎说能签、面板说不能签、README 说第三种口径的分裂）。
-- **「零命中」日志先怀疑「定位假设错了」或「前一步刚补过」，再下「本来就没有」的结论**：零命中是最需要追的证据信号，不是安全信号。
-- **「补充/扩展/规范化」类后处理，先问「目标字段有没有硬性长度或格式约束」，有就排除**：避免把合规字段改坏（同族：模型别名通配、配置项补全）。
-- **「以模板为准」的判据必须用相对比，不能用绝对常量**：先去模板真实值里数一遍，别把「我以为应该是 X」写成硬编码常量。
-- 每轮实测发现的缺陷要回写为「踩过的坑」新条目（最大编号 +1），并在下轮改动时按编号复核，不让同一缺陷换皮复发。
-
-### 远端部署与 QwenPaw 通道
-
-**远端服务器（Docker 部署）的升级流程**（2026-12-05 实证，服务器 `100.114.203.61`）：
-
-```bash
-# 1) 备份（镜像 tar + 配置 + 账号 + 状态 + 容器 inspect）
-TS=$(date +%Y%m%d%H%M); mkdir -p /root/wb2api-backup-$TS
-cp -a /opt/wb2api-panel/{config.json,auths,data} /root/wb2api-backup-$TS/
-docker inspect wb2api-panel > /root/wb2api-backup-$TS/container-inspect.json
-docker save wb2api-panel:<旧标签> -o /root/wb2api-backup-$TS/image.tar
-
-# 2) 构建（服务器 git/docker/goproxy 都通，直接在上面构建）
-git clone --depth 1 --branch <分支> <repo> /root/wb2api-src && cd /root/wb2api-src
-docker build --build-arg GOPROXY=https://goproxy.cn,direct -t wb2api-panel:new-$TS .
-
-# 3) 切换：旧的改名保留（秒级回滚），新的用**完全相同**的参数起
-docker stop wb2api-panel && docker rename wb2api-panel wb2api-panel-old
-docker run -d --name wb2api-panel --restart unless-stopped --user 10001:10001 \
-  -e TZ=Asia/Shanghai -e WB2A_LISTEN=0.0.0.0:7863 \
-  -p 127.0.0.1:7863:7863 -p <tailscale-ip>:7863:7863 -p 172.17.0.1:7863:7863 \
-  -v /opt/wb2api-panel/auths:/app/auths -v /opt/wb2api-panel/data:/app/data \
-  -v /opt/wb2api-panel/config.json:/app/config.json wb2api-panel:new-$TS
-```
-
-升级后必查：`docker ps` 状态 healthy、启动日志**没有** `Fatal` / `拒绝启动` / `proxy pool: proxy not found`（见踩坑 20）、`GET /panel/api/overview` 的 `version` 变了而 `accounts` 数量与升级前一致、发一个真实 chat 请求确认 200。**升级前必须先把 `docker inspect` 的 Mounts/Env/Ports 抄下来**，`docker run` 的参数要逐字一致（端口有三份绑定、`--user` 与 `WB2A_LISTEN` 都不能漏）。
-
-**远端没有 SSH 时用 QwenPaw**（见踩坑 21）：它在这台服务器上有 `execute_shell_command` 工具，能跑上面全部命令。**优先走 REST API 而不是它的 Web 控制台**（控制台对话区会启动失败，见踩坑 21 更正）：`POST /api/console/chat/task` 提交任务 → `GET /api/console/chat/task/{task_id}` 轮询到 `finished`，返回里能看到每次 `execute_shell_command` 的真实命令与输出。**发 JSON body 时必须纯 ASCII 或显式 UTF-8**，本机 Python 默认把中文编成 GBK，会一律报「解析 body 错误」（踩坑 25）。
-
-**QwenPaw 通道的四个实操要点**（2026-12-14 实测补充）：
-- 用户名是 **`hwb`**（不是 `admin`/`root`；服务端 `GET /api/auth/status` 返回 `{"enabled":true,"has_users":true}`，版本 `2.3.0.post1`）。
-- 同一 `session_id` **串行**：正在跑时再提交返回 `409 A task is already running for this chat`，换一个 `session_id` 即可并行。轮询到 `status:"finished"` 才算完；`plugin_call_output` 里 `data.arguments` 是命令、`data.output` 是输出。
-- **agent 会把密钥类输出脱敏**（`sk-***`），`base64` 也会被识别。需要测试实例的密钥时**本地生成一个已知值写进测试配置**，别想办法绕过脱敏（踩坑 29）。
-- 一次任务里可以跑多行 shell（`set -e` + heredoc 都行），但**长命令（>2 分钟）要放后台**：`nohup ... > log 2>&1 &` 后轮询日志，否则任务会等到超时。
-
-**在服务器上构建测试镜像**（2026-12-14 实测，比在本机 Docker 里跑更有说服力）：
-```bash
-git clone --depth 1 --branch <分支> <repo> /root/wbtest-src
-cd /root/wbtest-src && sed -i 's#dl-cdn.alpinelinux.org#mirrors.aliyun.com#g' Dockerfile   # 或复制成 Dockerfile.test
-docker build -f Dockerfile.test --build-arg GOPROXY=https://goproxy.cn,direct -t wb2api-panel:test-<日期> .
-```
-**`alpine:3.20` 的 `apk add` 在国内网络下极慢**（几分钟只下几个包），不换源会误以为卡死（踩坑 29）。构建前先 `ps -ef | grep "docker build"` 确认没有**并行构建**（QwenPaw 的 agent 可能自己补起一条）。
-
-**真机旁路测试容器的标准参数**（12-14 实测可用，逐项都是安全边界）：
-```bash
-docker run -d --name wb2api-test-merge --restart no --user 10001:10001 \
-  -e TZ=Asia/Shanghai -e WB2A_LISTEN=0.0.0.0:7863 \
-  -p 127.0.0.1:7865:7863 -p <tailscale-ip>:7865:7863 \
-  -v /opt/wb2api-panel/auths:/app/auths:ro \
-  -v /root/wbtest-run/data:/app/data \
-  -v /root/wbtest-run/config.json:/app/config.json \
-  wb2api-panel:test-<日期>
-```
-配置从生产 `config.json` 复制后**改这几项**：`schedule.{checkin,travel,activity,keepalive,growth,balance_refresh,task_sweep,window_probe,web_activity,blackcat}_enabled=false`、`pool.quota_scan_enabled=false`、`accounts.reload_interval="0s"`、`update.auto_enabled=false`、`state_file=/app/data/state.json`、**`api_key` 换成本地生成的已知值**。启动日志应逐个打印「已禁用」——那是隔离生效的证据。
-
 ## 版本发布
 
 不跟上游 `1.x`。发版是打时间标签并推送，工作流看到 `v*` 才创建 Release。
@@ -425,151 +248,6 @@ git push origin "v$VERSION"
 ```
 
 本地构建不注入，面板显示 `dev`。同一分钟再发才会撞号。
-
-## 踩过的坑（Bug 教训，勿重蹈）
-
-> 编号是历史交叉引用的稳定标识，不因整理而重排。新增教训从当前最大编号 +1 开始（当前下一条为 48）。按函数名、提交号或错误文本全文检索。
->
-> **分段索引**（按编号查主题）：
->
-> | 编号 | 主题 |
-> |---|---|
-> | 1～3 | 判据同源 / 账号分支 |
-> | 4～6 | 鉴权 / 兜底 / 幂等 |
-> | 7 | 网络与代理 |
-> | 8 | AutoBot |
-> | 9～10 | 验收假绿（依赖缺失 / ok 不等于做成） |
-> | 11～15 | 并发 / 作用域 / 批量操作与测试有效性 |
-> | 16～17 | 随机粒度与判据时效 |
-> | 18～19 | 指针字段与文案一致性 |
-> | 20～22 | 配置校验 / 远程部署 / 代理出口真实性 |
-> | 23 | 验证流程（合并前必做项） |
-> | 24 | 协议字段兼容性（对端收尾契约） |
-> | 25 | 本机中文编码（GBK vs UTF-8） |
-> | 26 | 本机代理与浏览器（Tailscale 段绕过） |
-> | 27 | 合并上游的「提前 return」语义回退 |
-> | 28 | 真机旁路测试的隔离判据 |
-> | 29 | 远端构建与密钥外显（apk 源 / agent 脱敏） |
-> | 30 | 客户端版本跟版（4 处常量 / CN-GL CLI 不同步 / 安装包静态取证） |
-> | 31 | 浏览器冒烟（agent-browser 登录与清理） |
-> | 32 | 选择性吸收上游提交（cherry-pick 冲突与 reset --merge 陷阱） |
-> | 33 | 积分包单位过滤（CapacityUnit=point 资源点包不算积分） |
-> | 34 | 代理池自愈边界（0 值 omitempty / 退役解耦额度 / 熔断 / 手动修复 / 同出口 IP / 多探针 / 按需探测 / 告警桥接） |
-> | 35 | 出站脱敏（请求级会话 / 128 位占位符 / 精确模板豁免 / 变异判据） |
-> | 36 | 出站工具整理（无名占位工具 / 顶层 name 扁平工具 / 裸服务端工具） |
-> | 37 | 本轮验证与浏览器实操（容器装 PyYAML / config API 裸对象 / agent-browser 登录与截图） |
-> | 38 | 真 merge 上游消 behind 横幅（-race 抓上游测试 race / 合并冲掉本地测试 / 语义回退再查） |
-> | 39 | 共享底层副作用式落盘的 FilePath 归属 |
-> | 40 | 不补签哨兵被当瞬时失败 |
-> | 41 | DOM insertBefore 参照节点必须是直接子节点 |
-> | 42 | 前端未保存预览不能拿后端按已保存配置算的派生值 |
-> | 43 | 隔离容器真 Chrome E2E 实操清单 |
-> | 44 | merge 上游前确认上游 main 是否只推了测试（生产实现被误留后推） |
-> | 45 | 发 Release 的命名与历史照上游规则（每次 Release 必须有 history 正文） |
-> | 46 | 积分闸门只看当前余额被并发/大请求穿透（预估扣费 + 在途占用 + 同锁原子选号占住） |
-> | 47 | 改了需重启的配置键必须进 restartRequiredFields + 分叉分支融合后在同一棵树重验 + E2E 夹具不写死绝对日期 |
-
-1. **签到判据两处漂移**（`f6c4a45`）：面板登录入口的签到判据没对齐 `SupportsPersonalGrowth`，同一账号「能不能签到」在 UI 显示和实际执行不一致。**凡「某账号该不该做某事」的判据，只许一份实现，UI 与引擎必须同源。**
-
-2. **默认网关档位降级到 off 的静默破坏**（PR #148 / `b954462`）：档位配置面板可配后，非法/缺省值被静默降级成 off，网关能力悄悄关闭且无任何告警。**配置项的非法值应回落默认或显式报错，不能静默钳到最弱档；新增「全局约束」类配置要沿「面板控件 → 配置 → 引擎消费」逐段确认。**
-
-3. **企业版 / API Key 账号误跑个人版动作**（PR #151 / `27217e4`、`6ddbaf8`）：自动签到与成长任务没按账号类型分支，企业版 / API Key 账号也跑 → 报错或产生垃圾请求。**凡按账号类型分叉的行为，三种账号各自核一遍；判据同源（踩坑 1）。**
-
-4. **面板鉴权默认放行**（`6020a64`）：原鉴权是「默认允许 + 逐个列保护」，新增路由漏包即静默公开。已改「默认拒绝」。**凡白名单式豁免，先问默认状态是否为真/放行——默认项做豁免键等于没有豁免；新增路由先确认被鉴权覆盖。**
-
-5. **代理全停用后不走直连**（`8d48ee5`）：proxypool 在全部代理被停用时随机绑定逻辑出错，请求没回落直连。**「兜底回落」路径要写测试钉住，别只测正常路径。**
-
-6. **成长任务重复执行与无节流**（`5866d6f`）：成长任务未按「阶段 0 快照」跳过已完成项，且项间无统一节流。**幂等/增量任务必须记录已完成态并跳过；对外部接口的批量调用统一节流。**
-
-7. **经代理的 HTTPS 丢指纹 / SOCKS 绕过代理直连**（PR #135~#137 / `673a446`、`f909de7`、`bbf2bb9`）：HTTP 代理下 TLS 指纹握手丢在隧道之前、SOCKS 场景绕过代理直连。已修为先建隧道再走指纹握手，并按域命中降级标注。**网络层修复用真实连接测试钉死行为（见「验证与验收」）。**
-
-8. **AutoBot 的假绿与误触发**（`41a2d39`、`d8cb1db`、`9a122b6`、`ac22925`、`edcfdf8`）：日志出现 429 就重放整轮、implement 零报告也报绿、靠 PR 标题正则认仓库失效、禁区扫描误扫对比表、patch 失败静默吞。**自动化流水线的成功判定要按「产物是否存在」而非日志关键词；识别信号用稳定字段；失败要显式，不静默。**
-
-9. **无 node 环境下前端测试静默跳过，验收报「全绿」其实是假的**（2026-11-18 合上游 177 个提交时踩到）：用 `golang:1.26` 镜像裸跑 `go test ./...`，输出 30 个包全 `ok`、退出码 0，但 `internal/panel` 里有 **60 个测试被 `t.Skip` 跳过**（其中 48 个是 `TestAppJS*` 系列，靠 `exec.LookPath("node")` 兜底）。装 node 后 SKIP 从 60 降到 1，`internal/panel` 耗时从 32.7s 涨到 38.7s——多出来的 6 秒才是真实执行 JS 的时间。**「测试全绿」必须同时看 SKIP 数，不能只看 ok/退出码；验收环境缺依赖时的 t.Skip 兜底会把「没跑」伪装成「通过」，与踩坑 8 的假绿同族。**
-
-10. **账号文件名不匹配 `workbuddy*.json` 时热重载静默不生效**（同上轮实测）：验证账号目录热重载（`accounts.reload_*`，issue #199）时用 `a.json` / `b.json` 造号，`POST /panel/api/accounts/reload` 每次都返回 `ok:true` 且 `skipped:false`，但 `files:0`、池子一个号都没加载——`auth.LoadDirReport` 里是 `filepath.Match("workbuddy*.json", ...)`，别的名字连候选都进不去。**「接口返回 ok」不等于「事情做成了」：判成功要看结果字段（`files` / `added` / `pool`），不看 `ok` 和 HTTP 200（同族踩坑 8 的假绿）。**
-
-11. **`break` 只跳出 `switch`，不终止轮转循环**（2026-12-02 加 401 失效潮暂停时踩到）：在 `applyErrorPolicy` 的 `case upstream.ErrSessionDead` 里写 `break` 想「本请求不再换号」，实际只跳出 `switch kind`，调用方 `chatCompletions` 的 `for i < MaxRotate` 照常 `continue`，下一个号立刻被选中。**「在错误处置函数里终止轮转」这个念头本身是错的——处置函数拿不到循环控制权。** 正确做法是把「该域已暂停」变成选号侧的事实：`pool.SetRealmHold` 注入判断，`pick` / `PickByUIDForModel` 返回 nil，轮转自然拿不到号而结束（顺带覆盖 images / search / fetch / videos / 3D / embeddings 全部端点）。同族：WAF IP 级拦截用的是 `break` 但它在轮转循环体内，所以有效——**先确认自己写在哪个函数里**。
-
-12. **修改 `if` 块内的代码时缩进漂移会把语句挪出/挪进作用域，编译器不报错**（同一轮）：给网关 401 分支加代码时，`h.cfg.Pool.Disable(uid, "上游 12153 session dead...")` 被多缩进了一层，从 `case ErrSessionDead` 的作用域掉进了 `if IsGatewayUnauthorized(...)` 块内——12153 带 JSON 信封，永远进不了那个 `if`，于是「一次即禁」静默失效，`TestChatSessionDeadDisables` 变红。**大段 `Edit` 后必须看 `git diff` 的缩进变化，不能只看「编译过了」；失败测试先怀疑「语句被挪了位置」而不是「逻辑写错了」。** 定位手法：`git clone` 一份干净 HEAD 跑同一个测试，确认是不是自己引入的（本轮就是这样排除掉 `internal/auth` 那个既有的时间夹具失败的）。
-
-13. **Playwright 快照会把页面表单值原样写进 yml，含明文密钥**（2026-12-02 安全审查命中）：用 Playwright MCP 打开面板做真实渲染验证后，`.playwright-mcp/page-*.yml` 里出现了配置页「API 密钥」输入框的完整 `sk-...` 值。**浏览器自动化产物、agent 运行态（`.omc/`）一律不入库**，已在 `.gitignore` 里显式忽略并写明原因；做过浏览器验证后要检查有没有生成这类目录。同族纪律见「报告与脱敏」：对外产物只记状态与哈希，不复制原值。
-
-14. **「重跑一次配置」把稳定状态打乱，本身就是风险信号**（2026-12-04 加批量分配出口时踩到）：批量分配的 `overwrite` 最初语义是「覆盖已有固定绑定」，回归测试立刻抓到重跑会把已经摊平的绑定全部换一遍。多账号网关里**账号的出口 IP 是风控看的历史属性**，不是每次都能重算的无状态选择——「重跑一次全池换 IP」比「分布不均」更危险。**批量/幂等操作要问一句「重跑会不会改动已经正确的状态」**，会就改成只修复坏的那部分（现在是：绑在可用节点上的号重跑不动，`overwrite` 只修复绑在已删/停用节点上的号）。同族：`ReloadAccounts` 的七道护栏、池子「只增不删」原则。
-
-15. **「随机挑」在批量场景会静默失效**（同一轮）：加号出口原本从健康节点里随机挑，10 个新号有相当概率全落在同一条出口上，而它们从此被钉在那里（绑定持久、批量分配又不重排可用节点上的号）——「不同账号不同 IP」这个目标悄悄落空，且没有任何报错。**凡「挑一个」的逻辑都要问「挑到重复的会怎样」**：在还能自动摊开的时机（登录那一刻，还没有 uid）按负载挑，之后就没有「自动」可言了。验证这类概率性缺陷时，判据必须是**确定性**的（构造「a 背 5 个、b/c 空载，30 次里一次都不该挑 a」），「6 次分 3 条恰好每条 2 个」这种判据随机实现也有约 12% 概率通过，抓不住回归。
-
-16. **「随机」在每请求粒度的语义错误，会静默制造风险信号**（2026-12-04 加出口租约时修）：代理池的 `random` 绑定原来是**每个 HTTP 请求**重新抽节点，于是同一个账号的连续请求从不同 IP 出去。运维说的「随机」是「从池里挑一条给我」，不是「每次换一条」——在多账号场景里，出口漂移比固定更显眼（风控看的是账号维度的历史）。已改成**出口租约**（`lease.go`，`lease_minutes` 缺键 = 30 分钟）：期内同一 uid 固定同一条节点，到期按「被租账号数最少」重挑并尽量避开原节点。**凡「随机/轮换」类选择都要先问「粒度是什么」**——请求级、连接级、账号级、天级是完全不同的风险画像；本项目要的是账号级粘性（同族：`internal/session` 的会话粘性）。配套：节点停用/删除/探测失败/分区默认改动都要**立刻失效指向它的租约**，否则「停用」对已租出去的号静默不生效。
-
-17. **「探测健康」不能当「节点坏了」的判据做持久决定**（同一轮）：批量分配原先把候选集定为「启用且探测健康」，一次探测抖动就会让整批号换出口——正是要避免的漂移。健康是**瞬时**结论，只该影响「这个请求走不走它」；「这个号绑不绑它」要看**运维的持久决定**（启用/删除）。现在分配只看启用集；停用/删除才触发重排。代价是可能绑到当下不通的节点，但 `fixed` 不可用会**报错**而不是静默直连，运维看得见。**判据要分清「瞬时状态」与「配置意图」**，拿瞬时的去改持久的，就是在制造不可见的抖动。
-
-18. **给结构体加指针字段后，原来的 `==` 比较会静默变成「永远不相等」**（2026-12-04 自查命中）：`Settings` 为了区分「缺键」与「显式 0」把 `LeaseMinutes` 改成 `*int`，而 `Configure` 里的 `if d.Settings == s { return nil }` 原本是**值比较**，改完变成比指针——面板每次保存都传新对象，于是永远判成「变了」，清空全部出口租约、所有账号重挑出口。恰好是这次改动要修的毛病，而且面板显示「保存成功」。**加指针字段后必须 grep 该类型的所有 `==` / `map` 键用法**，改成显式逐字段比较（并在函数上钉一句「新增字段必须同步」）。同族：踩坑 2 的静默半生效。
-
-19. **面板文案是「判据」的一部分，不是装饰**（同一轮，代码审查两条 MEDIUM 都是它）：确认框写「已绑定的固定出口会被改写」，而实现是「绑在启用节点上的号一律不动」；文案写「摊到启用且可用」，而实现刻意只看「启用」不看探测健康（该 UI 里「可用」一贯 = 健康）。两处都会让运维做出错误决定——要么怕「全池换 IP」不敢跑本该跑的修复，要么以为会跳过红节点、结果账号被绑到不通的节点上。**改行为时必须回头改所有向用户描述该行为的文字（确认框、note、下拉项、README），逐条对上**，这是踩坑 1/3「界面显示与实际执行不一致」在文案层的同一件事。
-
-20. **「配置校验」把运营常态当损坏，会让进程起不来**（2026-12-05 端到端实测命中）：`proxypool.New()` 原先对每条落盘绑定调 `validateBindingLocked`，而它对 `fixed` 要求 `proxy_id` 指向**现存的**节点。订阅更新会把节点整条换掉（URL 变了就是新 ID），旧绑定必然悬空——这在运营里是常态，不是损坏。结果：换过订阅的服务器**重启直接退出**，报 `proxy pool: proxy not found`，而本可以自动修复它的 `AutoRepair` 根本没机会跑。**校验要分清「配置写坏了」与「配置指向的东西暂时不在了」**：前者拒绝启动，后者留给修复逻辑。现在只拒 `fixed` 缺 `proxy_id`、`random` 带 `proxy_id`、`mode` 拼错三种真损坏。同族：踩坑 17（瞬时状态 vs 配置意图）。
-
-21. **远程部署前先确认「这台机器能不能被自己连上」，别默认 SSH 可用**（2026-12-05；2026-12-11 更新通道用法）：远端服务器 `100.114.203.61` 的 22 端口从本机连不上（electerm 走的是别的通道），但同一台机器上有 **QwenPaw**（`http://100.114.203.61:8088`，Web 控制台 + `execute_shell_command` 工具）可以执行任意 shell。**排查「连不上」时先看有没有别的执行通道**（Web 控制台 / agent 工具 / 云厂商 VNC），不要卡在 SSH 上。
-    **2026-12-11 更正：优先走 REST API，别死磕它的 Web 控制台。** 实测控制台的对话区会「控制台启动失败」（后端 API 响应 4~7s，前端并发启动超时；直连/走代理都复现，与代理无关），此时 UI 完全不可用，而 REST API 一直正常：
-    - 登录：`POST /api/auth/login`，body `{"username":..,"password":..}` → 把返回的 `token` 放进 `localStorage.qwenpaw_auth_token`；之后所有请求带 `Authorization: Bearer <token>`。
-    - 下指令：`POST /api/console/chat/task`，body 形如
-      `{"channel":"console","user_id":"default","agent_id":"default","session_id":"<已有会话id>","input":[{"role":"user","type":"message","content":[{"type":"text","text":"<指令>"}]}]}`
-      → 返回 `{"task_id":"task-<hex12>"}`；**同一个 session_id 复用**，agent 会带着上文。
-    - 取结果：`GET /api/console/chat/task/{task_id}` 轮询到 `status:"finished"`，`result.output[]` 里能看到每次 `execute_shell_command` 的真实 command 与输出。
-    - `input` 是**消息对象数组**（`content:[{type:text,text:...}]`），不是字符串；字段名或结构错都会得到 `400 There was an error parsing the body`（这个错误信息不区分「字段错」和「编码错」，见踩坑 25）。
-    - token 在 `localStorage.qwenpaw_auth_token`；登录/对话的 API 前缀是 `/api/`。**「走 UI 更省事」是过时结论**——逆向 API 花的时间远超收益，但 UI 挂掉时 API 是唯一出路，两者都要会。
-
-22. **「配了代理池」不等于「IP 隔离了」——先确认出口是不是真的多个**（2026-12-05）：v2rayA 的 20170/20171/20172 三个端口看起来像三条节点，实测出口 IP **全是 `43.255.191.6`**——它们只是同一个 `v2raya_core` 的三个 inbound，共用一条出站。把 26 个号分配到 3 个「节点」上，风控看到的仍是同一个 IP，而且因为集中反而更显眼。**配代理池前必须验证每个节点的实际出口 IP**（`curl -x <proxy> https://api.ipify.org` 逐个比），不同端口 ≠ 不同出口。另外容器连宿主机代理还有两层坑：`v2raya_core` 只绑 `127.0.0.1`，以及 `-A INPUT ! -i lo -p tcp --dports 20170:20172 -j DROP` 的显式防火墙——后者是**刻意的安全设计**，别为了连通去拆它，改容器 `--network host` 更合适。
-
-23. **「测试大体都绿了」不是跳过浏览器冒烟的理由，更不是提前合 main 的理由**（2026-12-09）：合上游 65 个提交时，`go build` / `go test ./...`（32 包全绿、0 SKIP、68 个 `TestAppJS*` 真实执行）/ `-race` / 端到端 curl 冒烟全过，就在**没做浏览器真实渲染冒烟**的情况下合了 main 并推送，验证报告里自己写着"未验证项：未做浏览器真实渲染冒烟"——用户当场指出。**"写了未验证项"不等于"已经告知风险"**：把未验证项写进报告却照常合并，只是把风险记录下来了，不是处置了。正确顺序是**先在分支上把冒烟跑完再合**；跑不完就停下来问用户，而不是合完再补。补做冒烟本身没查出缺陷（本地面板控件、上游新页、三页签、状态筛选都正常），但**"没查出问题"不能反证"当时可以跳过"**——如果那次真有问题，线上已经带着它了。同族：踩坑 8/9 的假绿，区别在于那两条是"测试没真跑"，这条是"该跑的验证压根没排进流程"。
-
-24. **「为兼容某类客户端而伪造协议字段」之前，先核对另一类客户端的收尾判据**（2026-12-11 修；缺陷由 31d1e21 引入）：空 choices 帧补假 choice 的严格客户端（Antigravity）兼容改动，把末段 usage 帧变成 `choices:[{index:0,delta:{}}] + usage`。而 OpenAI 兼容网关（new-api）的 OpenAI→Claude 流转换只认两种收尾信号——(a) usage 帧 choices 为空数组；(b) finish_reason 与 usage 同帧——假 choice 帧**两条都不满足**，于是不补 `message_delta` / `message_stop`，Claude Code 报 "Connection lost mid-response"、usage 与输出 token 全丢。**协议字段不是「多给一个总没坏处」：在对端实现里它可能是控制信号**，「信息量等价」不等于「行为等价」。修法不是二选一，而是让两类判据都成立：续写层把 usage 并进最后一条带 finish_reason 的终态帧（`continue.go` 的 `attachUsageToTerminal`），`normalizeFrame` 只在帧不带 usage 时才补假 choice；没有终态帧的异常路径才退回标准纯 usage 帧 `choices:[]`。改协议形态前把「OpenAI SDK / OpenAI 兼容网关 / 严格客户端」三类对端的收尾契约当检查清单过一遍（同族：踩坑 1/3 的判据同源，只不过这里的判据在**对端实现**里）。这类缺陷本仓测试全绿也照样漏：验收必须用**变异判据**——把两处实现回退成旧版，新增用例必须红（本轮实测全红，且输出正是报告里的坏帧形态）。
-
-25. **本机生成 JSON body 发远端时，中文必须显式 UTF-8——Windows 默认是 GBK**（2026-12-11，本次最耗时的坑）：本机 Git Bash 里 `python -c "print(json.dumps({...中文...}))"` 的输出编码是 **GBK**（Windows locale），重定向进文件再 `curl --data-binary` 发给远端，远端按 UTF-8 解析 → 一律 `400 There was an error parsing the body`。**换成纯 ASCII 立刻 200**。教训是**判别顺序**：先用纯英文发一次，通了就别再查字段名 / API 路径——问题在编码不在接口（我反着做，白花了大量时间逆向端点）。配套：`sys.stdout.reconfigure(encoding='utf-8')` 或 `io.open(path,'w',encoding='utf-8')` 写文件、`json.dumps(...,ensure_ascii=True)` 直接转义；本机控制台打印含特殊字符的响应也会 `UnicodeEncodeError: 'gbk' codec`，那是**本机显示问题**，不代表远端执行失败，别误判。
-
-26. **Tailscale 段不在本机代理绕过列表里，浏览器/Chrome 要单独处理**（2026-12-11）：本机系统代理 `127.0.0.1:7897` 的 `ProxyOverride` 有 `10.*` 但**没有 `100.64.0.0/10`**，于是对 `100.114.203.61` 的请求全被送进代理：curl 000 超时、Chrome 502。curl 一律加 `--noproxy '*'`（仅对这些内网地址）或设 `NO_PROXY=100.64.0.0/10,...`（**不改系统代理设置**）。agent-browser 启动 Chrome：`--args` 是**逗号分隔**（写成空格分隔的两个参数会让 Chrome 起不来，报 `exit code 3 ... DevToolsActivePort`），正确写法 `--args "--no-sandbox"` + `--proxy-bypass "100.114.203.61"`。**别用 `--no-proxy-server`**——那会把外网依赖也直连，QwenPaw 前端要拉的外网资源随之挂掉，页面只剩空白。另外 QwenPaw 前端对话区**依赖的启动 API 慢**（后端 4~7s）会导致「控制台启动失败」，与代理无关，此时改走 REST API（踩坑 21）。
-
-27. **合并上游时，上游新增的「提前 return」会静默回退本地的补偿逻辑**（2026-12-14）：`NoteModelCost` 里上游加了 `if tokens <= 0 { return }`（「没 token 就不记单价账本」），而本地 H-6 的语义是「tokens=0 的 3D 按次计费**仍然扣余额**」。文本合并零冲突、编译通过，只有 `TestNoteModelCostZeroTokensStillDeducts` 变红才暴露。**看到上游新增 early return 时，先问「本地有没有依赖后半段副作用的路径」**；合并后第一时间跑全量测试而不是只跑编译。同族：踩坑 12（缩进漂移把语句挪出作用域），都是「代码还在，但语义被挪走了」。
-
-28. **真机旁路测试的隔离判据要「可证明」，不能靠「我没动」**（2026-12-14）：在 `100.114.203.61` 上做合并验证时，隔离要素逐项钉住——测试容器 **另一个名字**（`wb2api-test-merge`）、**另一个宿主端口**（7865，且额外绑 Tailscale IP 以便本机浏览器访问）、**独立 config/data**（`/root/wbtest-run`）、**生产 auths 只读挂载**（`docker inspect` 里 `RW=false` 可证）、**关闭全部 schedule 主动任务**（启动日志逐个打印「已禁用」可证）。验收时还要反向证明生产没被碰：`docker inspect` 的 `StartedAt`/`RestartCount`、`healthz`、`overview` 账号数、`config.json` 的 mtime、以及生产日志里 `Fatal|panic|拒绝启动` 计数为 0。**「我小心了」不是证据，「容器启动时间还是两天前」才是。** 同族：踩坑 23（写了未验证项不等于处置了风险）。
-
-29. **远端构建卡住与密钥外显，两个都会伪装成别的问题**（2026-12-14）：① 在服务器上 `docker build` 时，`alpine:3.20` 的 `apk add` 在国内网络下极慢（几分钟才下几个包），表现为「构建没报错但一整天不动」。改用 `sed -i s#dl-cdn.alpinelinux.org#mirrors.aliyun.com#g /etc/apk/repositories` 的 `Dockerfile.test` 后数分钟完成；同时要确认没有**两个构建并行跑**（QwenPaw 的 agent 会自己补启动一条，`ps -ef | grep "docker build"` 能看到）。② 经 QwenPaw 的 `execute_shell_command` 读 `config.json` 的 `api_key` 会被 agent **脱敏**（`sk-***`），拿不到原值；`base64` 也会被识别。**正确做法是本地生成一个已知测试密钥写进测试实例的配置**（只影响测试容器），而不是想办法绕过脱敏。同族：踩坑 25（GBK 编码伪装成接口错误）——都是「先怀疑自己的取值/连接方式，别急着逆向对方」。另记：QwenPaw 的 `session_id` 串行，同一 session 有任务在跑时再提交返回 **409 `A task is already running for this chat`**，换一个 `session_id` 即可并行。
-
-30. **客户端版本跟版要改四处常量，且 CN/GL 的 CLI 已不同步**（2026-12-15，`7d454f1`）：官方分发包 CN `5.13.1` 内置 CLI `2.185.0`、GL `5.12.5` 内置 CLI 仍是 `2.181.0`——**不能全局替换 `2.181.0 → 2.185.0`**，必须按 realm 分别改：`internal/loginsite/loginsite.go`（`ClientVersionWorkBuddyCN/GL`、`ClientVersionBuiltinCLICN/GL`）、`internal/upstream/headers.go`（`defaultClientVersionCN/Global`、`defaultCliVersionCN/Global`——出站 UA / X-Client-Version / X-IDE-Version 从这里取，漏了它测试会红）、`internal/upstream/desktop.go`（CN/GL 桌面三元组 version/commit/releaseDate）、以及 9 个测试文件（`loginsite` 的 `version_pin_test.go` / `loginsite_test.go`，`upstream` 的 `cn_contract_test.go` / `gl_contract_test.go` / `fingerprint_test.go` / `ua_family_test.go` / `useragent_test.go` / `client_identity_test.go` / `official_fixture_test.go`）。`loginsite.ClientVersion = "2.176.0"` 是 CodeBuddy CLI 登录兜底版本，不是桌面 CLI，别动。**取证方法**：官方更新接口 `https://www.workbuddy.cn/v2/update?platform=workbuddy-win32-x64-user` 与 `.ai` 返回 version/url/sha256；下载 exe 后用 7zr 可解出 `versions/<ver>/resources/install-manifest.json`（appVersion）、`cli/product.json`（genieVersion/commit/date→毫秒）、`cli/package.json`（version 即内置 CLI）。**本轮只做了静态取证与契约测试，未在真机账号上复测出站指纹**；版本号对齐不等于协议层变更（协议/逻辑零改动）。
-
-31. **agent-browser 冒烟的三个实测坑**（2026-12-15）：① `agent-browser open` 首次启动可能超过 120s 才返回（后台继续，`get url` / `snapshot` 已可用），别急着判失败；启动参数用 `--args "--no-sandbox"`。② 面板未登录时前端每 5s 轮询会刷一批 `401 密钥无效或未填写` console 日志——这是预期行为；**登录后先 `console --clear` + `errors --clear` 再 `reload` 复检**，才能证明 0 JS 错误。登录方式：打开页面后在密钥输入框 `fill` 测试 key 并点击「进入」（key 会存 `localStorage['wb2api.key']`），不需要手动注入。③ 隔离冒烟用合成账号（`auth_dir` 指向容器内 `/tmp/smoke/auths`，文件名必须 `workbuddy*.json`）、关闭全部 `schedule.*_enabled`、`pool.quota_scan_enabled=false`、`accounts.reload_interval=0s`、`update.auto_enabled=false`，端口先 `netstat -ano | grep <端口>` 确认空闲（本轮 7863 被 electerm 占用，用 17865/17866）。
-
-32. **选择性吸收上游提交时，cherry-pick 的冲突不能靠 `git reset --merge` 处理**（2026-12-16）：上游 `a00743c` 有 23 个提交，本地用 `git cherry-pick -n <sha>` 逐项吸收（无冲突的直接进 index；`3cd9f52` 在 `handler.go` 有 1 处文本冲突，手工保留 `abnormalFinishReason` 版本后 `git add`）。`4065421`（CN 指纹）与本地 12-15 的 `7d454f1` 冲突面很大（11 个文件 UU），此时 `git cherry-pick --abort` 报 "no cherry-pick in progress"（因为 `-n` 不写 CHERRY_PICK_HEAD），而 `git reset --merge` 会把**之前已 cherry-pick 进 index 的全部改动一起清掉**——本轮因此丢过一次工作并重做。**正确做法**：① `-n` cherry-pick 中途想放弃冲突文件，用 `git checkout HEAD -- <冲突文件>` + `git reset HEAD -- <冲突文件>` 逐个还原（或把已成功的提交先 `git commit` 落盘再试下一个）；② 冲突面大的「跟版类」提交（指纹/版本/面板大改）**别硬 cherry-pick**，直接 `git show upstream/main:<file>` 取上游文件、再手工合并本地差异（本轮 CN/GL 指纹就是手工改 `headers.go`/`client.go` + 取上游 4 个测试文件 + 改 `headorder.go`/fixture）。**同一个功能上游可能后续又修了口径**（#384 合入后又出 `25d2f84` 口径修正：`accStateOf` 保留服务端非 ok 的 auth_state、只把 paused 单列），cherry-pick 前先看该功能之后还有没有 follow-up 提交，别只挑第一个。
-
-33. **余额聚合必须按 `CapacityUnit` 过滤，`point` 资源点包不是积分**（2026-12-16，#394/#395）：上游 12-16 起 `get-user-resource` 的 `Accounts[]` 与 global summary/明细里会混入 `CapacityUnit: "point"` 的「15000 体验版资源点包」，它不能用于对话计费。判据 `isCreditUnit(unit)`：空 / `credit` / `credits`（大小写不敏感）才算积分，其余（`point`）跳过；`CreditPackages`、`UserResourceSnapshot`、`globalUserResource` 的 summary 与 paid/free 明细、`cmd/credit` 五处都要过滤——只过滤 summary 不够，明细按同码带回的 point 包仍会进到期桶（上游变异测试实测桶变 15124）。测试见 `internal/upstream/billing_unit_filter_test.go` 与 `sse_test.go` 的 `TestResourcePointPacksAreNotCredits`。
-
-34. **代理池自愈的边界与 0 值语义**（2026-12-17，`feat/proxy-pool-improvement-2026-12-17`）：① `Snapshot.MaxSwitchPerDay` 不能用 `omitempty`——0 是合法值（关闭自动换线），漏序列化时前端会回退成 1，出现「界面说每天换 1 次、实际关闭」（踩坑 19 同族）。改完必须由测试钉住 JSON 里含 `"max_switch_per_day":0` 且 `auto_switch_enabled=false`。② 退役修复与每日额度解耦（`subscriptions.repair_retired`，默认 `true`）：节点已从订阅消失时绑定必然失效，`MaxSwitchPerDay=0` 不应把退役修复也关掉；显式 `false` 才退回旧语义——旧测试 `TestSwitchDailyCap` / `TestSwitchMaxZeroDisables` 因此显式设 `repair_retired=false` 才验证旧语义。③ 大面积故障熔断：不健康换线在 `switch_max_accounts_per_tick`（单轮上限）或 `switch_min_healthy_nodes`（健康候选下限）触发时**整批不执行**，不修改绑定、不扣额度；退役修复不受限。④ 手动修复 `POST /panel/api/proxies/repair` 的 `dry_run` 默认 `true`（防误操作），手工停用节点永远跳过，未知 UID 记 `not_found` 而不是 404 整个请求。⑤ 同出口 IP 防护（`max_accounts_per_exit_ip` / `prefer_distinct_exit_ip`）只在出口画像新鲜（`proxy_exit_lookup` 有数据）时生效，画像未知不排除；`Configure` 在 `proxy_exit_lookup` 关闭时拒绝这两项（与 `preferred_countries` 同口径）。⑥ 多探针 `probe_urls` / `probe_mode`（`any` 默认 / `all`）：`any` 模式任一成功即健康，`all` 模式任一失败即失败；`ProbeURLs` 为空时行为与单 URL 完全一致。⑦ 按需探测 `requestCheckLocked` 只在请求路径持锁时设标记并唤醒 Run 循环（10 秒去抖），绝不在锁内做网络 I/O；错误语义仍是 `no healthy proxy available`。⑧ 换线阻塞告警经 `mon.Notify` 推送（`SwitchBlockedAlert()` 聚合计数 + 最多 5 个短 UID 样本，5 分钟节流），`mon` 在 ticker goroutine 之后创建，用闭包变量 `switchAlert` 桥接，不改变 `internal/alert` 依赖方向。
-
-35. **出站脱敏的占位符表不能做进程级全局，豁免判据不能用宽字符集**（2026-12-17，U7 安全复查命中，同批修复）：① 初版把「占位符 → 原值」存在包级全局 map 里（且只取 sha256 前 4 字节 = 32 位），同进程的 A 请求登记过的值，B 请求的回复里只要出现同一占位符（模型复述 / 提示注入 / 日志回放）就会被还原成 A 的原值——**跨请求泄露**。改为请求级 `RedactSession`（`ChatMeta.Redact` 贯穿 `prepareBodySess` → `ChatStreamContext` → `StreamHint(WithRedactSession)` / `AggregateWithSession` / 续写 `continueReader` 共享同一会话，换号/重试/续写不丢还原），占位符升级为 sha256 前 16 字节（128 位）；只还原本会话登记过的占位符，别的请求的占位符原样保留。② `redactWorthy` 的 `strings.ContainsAny(val, "()<>$")` 宽判据会把中间带这些字符的真实密码（`Sup3r$ecret`）原样发给上游——**脱敏绕过**。改为整值精确判定：`$NAME`/`${NAME}`（合法变量名）、`<placeholder>`（整值尖括号 + 标识符字符）、`fn(`（点分标识符 + 左括号）；SECRET 规则另跳过点分标识符或全大写常量名，裸小写字面量不再豁免。③ 测试必须带变异判据：把全局 map 加回去 → `TestRedactSessionIsolationAcrossRequests` 与 `internal/server/redact_e2e_test.go` 的 `TestChatRedactDoesNotLeakAcrossRequests` 必红；把 `ContainsAny` 加回去 → `TestRedactTemplateRefPrecision` 必红。
-
-36. **工具名过滤要兼容「顶层 name 扁平工具」，且既有占位用例会被新规则改掉**（2026-12-18，H-3 `normalizeToolList`）：① 第一版只认 Chat 形态 `tools[].function.name`，把 Responses 风格/裸 `{"type":"function","name":...}` 与本地既有 `TestToolsSurviveForClientShapes` 里的扁平声明一起丢光——`tools_survive_test.go` 当场变红。正确做法：名字先看 `function.name`，没有就看顶层 `name`（两者都无才视为裸服务端工具丢弃）；只做丢弃、不做改名（改名会让模型发出的 `tool_calls` 名与客户端已知的对不上）。② 过滤规则会改变既有测试夹具的预期：`TestPrepareBodyToolChoiceFunctionObject` 原先的 `tools:[{"type":"function"}]` 是故意不带 `name` 的占位，新规则会丢它，必须把夹具换成真实形状（带合法 `function.name`），而不是放宽过滤。③ 全丢时连 `tool_choice` 一起删——留着指向不存在工具的 `tool_choice` 上游同样拒收。
-
-37. **本轮的容器 / 配置 API / 浏览器实操坑**（2026-12-18）：① 容器里跑 `scripts/autobot_test.py` 不能靠 stub：`autobot.py` 顶层 `import yaml`，`golang:1.26` 镜像无 pip；`apt-get update -qq && apt-get install -y -qq python3 python3-yaml` 在 Debian 官方源下可用（Python 3.13.5 + PyYAML 6.0.2），装完 4 条自检全过。② `POST /panel/api/config` 的 body 是**裸配置对象**（不是 `{"config":{...}}` 包一层）；包一层时后端 `json.Unmarshal(raw, &incoming)` 解出空 `incoming`，`mergeConfigMaps(cur, incoming)` 保留旧值 → 保存返回 200 但回读不变——很容易被当成「保存没生效」的 bug。③ agent-browser 操作面板：`open` 首次启动可能超过 180s 才返回（`get url` / `snapshot` 已可用），命令会被转到后台，别重复开；登录用 `fill` + `click 进入`，然后 `console --clear` + `errors --clear` + `reload` 复检 0 错误；`eval` 里连续点击 `document.querySelectorAll('.nav a')` 后立刻读 `hidden` 可能只看到最后一个 view，要**逐项 click 后立即读该 view 的 hidden**（或逐项 eval）才准；`screenshot` 目标目录不存在会报 `os error 3`，先 `mkdir -p`。④ `wb2api-panel-proxy-pool-improvement-plan.md` 这类计划稿被 `.gitignore` 的 `*.md` 覆盖，不要留在根目录——归到 `.omc/plans/`（整个 `.omc/` 也被忽略，不入库）。⑤ `gofmt` 校验要先把文件 `sed 's/\r$//'` 到容器 `/tmp` 再跑；新增的 map 条目若让 gofmt 报列对齐（如 `effort_catalog.go` 加 `glm-5.4` 后 key 宽度变化），要按 gofmt 结果调注释位置而不是忽略。
-
-38. **「选择性吸收」永远消不掉 GitHub 的 behind 横幅，只有真 merge 才行**（2026-12-19，`9e1638a`）：本仓长期 cherry-pick / 手写等价吸收上游，但 `git rev-list --left-right --count main...upstream/main` 始终是 `65 59`——git 只看祖先关系，内容等价不算。用户要求消横幅后，在 `check/upstream-2026-12-19` 上 `git merge --no-ff --no-commit upstream/main`（`117210a`，59 个提交），35 个冲突文件逐个解，ff-only 合 main 并 push，compare 变为 ahead 76 / behind 0。**同类教训**：① 冲突解完跑 `-race`——上游 `internal/server/models_stale_test.go` 的 `var calls int` 在两个并发 goroutine 里 `calls++`，普通测试全绿、`-race` 才报 DATA RACE，改 `atomic.Int32`；② 冲突解完看 `go vet`/编译——合并把 `frontend_test.go` 的 `encoding/json` 导入与本地 `TestAppJSThemeCycle` 弄丢/换成上游 `ThemeThreeState`（本地 app.js 的 title 文案不同会挂），恢复本地测试与导入；③ 上游新增的 early return 又一次回退本地 H-6（见踩坑 27，`NoteModelCost` 的 `if tokens <= 0 { return }` 被合并带进来，`TestNoteModelCostZeroTokensStillDeducts` 变红，删掉恢复）；④ 上游 11153 分支 `acct.Nickname` 直读改 `NicknameValue()`。**合并流程补充**：解完冲突先 `go build ./...` + `go vet ./...` + `go test -count=1 ./...` + `go test -race` 关键包，再 ff-only 合 main；合并提交信息写清「保留哪些本地实现 / 取哪些上游 / 语义冲突修了哪几处 / 验证数字」。
-
-39. **让底层自动落盘后，所有「用临时凭据做求证」的调用方都要检查 FilePath 归属**（2026-12-20，B-2）：refresh 拿到新令牌后立即 `SaveAtomicRetry` 到 `a.FilePath` 是 yreidev 10dc388 的一次性 RT 重放防护，但 `panel/import.go` 的「覆盖前求证」拿**候选**凭据（带正式账号的 FilePath）调 `VerifySessionByRefresh`——求证成功/失败都会把候选的新 RT 写进正式账号文件，直接打红 `TestImportCockpitKeepsCredentialWhenVerifyFails`（refreshCalls=2、原文件 old-at 被覆盖）。修法：求证期间临时清空候选 `FilePath`（只留内存），通过后再 `commit` 落盘。**教训**：给共享底层函数加「副作用式落盘」时，grep 所有 `FilePath:` 构造点（panel/import.go、login.go、apikey.go、cmd/signin|credit|trial）确认每个调用方的 `*auth.Auth` 是否真是该文件的所有者；同类测试（import_verify_test）就是哨兵。
-
-40. **「不补签哨兵」是普通 error，会被 `IsTransientBilling` 当成网络错误放行**（2026-12-20，签到 1002/1003）：`checkinOne` 对活动已结束 / 1002 / 1003 返回 `errCheckinActivityClosed`（非 `*upstream.Error`），而 `upstream.IsTransientBilling` 对「非 `*Error` 的传输失败」恒返回 true——`runCheckin` 里 `if !done && cerr != nil && upstream.IsTransientBilling(cerr)` 会把已结束活动的账号排进补签队列，每轮补签再撞一次、永远出不来（`TestCheckinRunDoesNotQueueClosedActivityForRetry` 抓到的就是它）。修法：入队条件显式 `&& !errors.Is(cerr, errCheckinActivityClosed)`。**教训**：给「不重试」类结果复用哨兵 error 时，先 grep 所有 `IsTransientBilling`/`errors.As(&ue)` 判断点——它们把「不是 `*Error`」等价于「网络层瞬时失败」，任何自定义哨兵都会被误判；要么哨兵改成 `*upstream.Error{Kind: ErrClient}`，要么每个判断点显式排除。
-
-41. **DOM `insertBefore` 的参照节点必须是父节点的直接子节点**（2026-12-21，浏览器 E2E 抓到，issue #334 回归）：`mdRowHtml` 把「测」按钮包在 `<div style="margin-top:4px">` 里，点击处理却写 `cell.insertBefore(box, btn)`（`cell` 是 `td`）——`btn.parentNode` 是内层 `div` 而不是 `td`，真实浏览器直接抛 `NotFoundError: Failed to execute 'insertBefore' on 'Node'`，表现为点「测」毫无反应；纯 node 级 `TestAppJS*` 没跑这段 handler 所以全绿。修法 `btn.parentNode.insertBefore(box, btn)`；`modeltest_picker_frontend_test.go` 用最小 DOM 桩复现「btn 不是 td 直接子节点」的结构（桩的 `insertBefore` 校验 `ref.parentNode === this`），旧写法必红。**教训**：动态插 DOM 前先确认参照节点与容器是直接父子关系（`btn.closest('td')` ≠ `btn.parentNode`）；凡是只有真浏览器才暴露的 DOM 异常，必须靠真实 Chrome 点击路径覆盖，不能只靠 `vm` 切函数。
-
-42. **前端拿后端「按已保存配置算出的派生值」做未保存预览，永远对不上**（2026-12-21）：配置页「默认网关档位」降级提示原先用 `/panel/api/models` 的 `gateway_effort_wanted`（后端按**已保存**的 `thinking.default_effort` 算）与新选档位对比：默认 high 时显示「2 个模型不支持 high → medium」（其实这 2 个 global 模型确实会降级，属真实提示），但下拉改成 max/low 还没保存时 `wanted` 仍是 high，提示变空白（操作员看不到影响面），保存后才恢复。修法：前端用模型条目的 `supported_efforts` + 已保存的 `thinking.model_defaults`（逐模型覆盖优先）按 Go 侧 `ResolveGatewayEffort` 同规则本地重算（`resolveGatewayEffortJS` 镜像）；被 `model_defaults` 覆盖成别档的模型不参与「默认档」提示（与后端 `DefaultEffortFor` 口径一致）。测试 `effort_note_frontend_test.go` 钉住 JS 镜像与 Go 同口径。**教训**：派生自「已保存状态」的后端字段只能用于回显，不能用于「编辑中」的实时预览；预览逻辑要么前端按同源规则重算，要么后端提供带预览参数的接口——并写测试钉住两侧同口径。
-
-43. **隔离容器真 Chrome E2E 的实操清单（mock 上游 + 断言写法）**（2026-12-21）：① mock 上游要按 uid 返回昵称（`/console/account` 读昵称表），否则面板 `balance_all`→`syncNicknames` 会把全部昵称改成 `MockNick-<uid4>` 并写回 auths；② mock 控制面 `null` 值重置为默认空容器（不是删键）；③ 401 失效潮第一次只累计 `session_dead_fails=1`（阈值 3 才禁用），断言应看 `auth_state=session_dead`/`session_dead_fails>=1`；④ 派发暂停卡片等 overview 刷新（5s 轮询或点刷新）后才渲染，11140/401 触发后立即断言会读到旧 DOM；⑤ `#cfgForm [data-realm]` 会先命中 tab 按钮（用 `label.fld[data-realm]`）；⑥ 日志频道单独筛选时无频道标签（`logNote` 才有 `N 行`）；种子行 7 位 uid 前缀不满足 `remarkSysLog` 的 8 位匹配（真实行 `CN主号(u-cn-ok-)` 才替换）；角色块 `innerText` 被 CSS 大写，用 `textContent`；⑦ 批量互斥 409 会作为 `console error` 出现（预期噪声），负向输入校验用例的 400/422 同理——测试里分类计数而非一律当失败；⑧ 每次改完 `app.js` 要 `docker cp` 进容器并重编 `/tmp/wb` 再跑浏览器（面板资源是 `go:embed`）；⑨ 冒烟容器固定名（`wb-smoke3`），跑完按 PID 停 mock/server、`docker rm -f`、删临时目录；⑩ 断言详情要截全（如整行 `innerText` 而非前 120 字符），否则失败时看不到后半段。
-
-44. **merge 上游前要确认「上游 main 刚推的是不是只有测试」**（2026-12-21/22，`032612f`）：上游 `419e182`（跨站写闸标题）只提交了 `csrf_test.go`，`ff1f2c9`/`9234433`/`db4f7e5` 同样只提交了测试，生产实现（`172c639`/`9c6a652`/`8bbd685`/`c6506b7`/`7376163` 等，提交信息写明「上一批只提交了回归测试，生产改动被误留在 stash/随后才推」）在之后才推上 main。第一次 merge 到 `419e182` 后 `go test ./...` 12 项红（实测 `upstream/main@419e182` 自身也红：TestCrossSiteWriteBlocked / TestLoadCorruptFallsBackToBak / TestConcurrentUpsertKeepsAllOverrides / TestFlushStaleSnapshotCannotOverwriteNewer / TestSmallEndpointOverLimitIs413 / TestLateToolNameNotStripped / TestMessagesToolArgsBeforeNameNotLost / TestWatermarkMultipartBodyCappedBeforeSpool），核对 `git log upstream/main` 发现有新提交后 `git merge --abort` 重来。**教训**：① merge 前后各 `git fetch upstream` 一次并看 `git log --oneline <旧>..upstream/main`；② 合并产物测试红时先判断「是本地冲突解错」还是「上游自己就没实现」，可另解一份 `git archive upstream/main` 到容器跑同测试对照；③ 看到只有 `*_test.go` 的 commit 要警惕，它可能是「测试先行、实现待补」的半成品。
-
-45. **发 Release 的命名与历史要照上游规则来**（2026-12-22，用户要求）：本仓发版标签/标题/正文对齐直接上游 `misakano7545/workbuddy2api-panel` 的 releases——标签 `v<上海日期不补零>.<HHMM>`（如 `v2026.12.19.1002`）、Release 标题 = 标签、`gh release create ... --generate-notes` 生成 `## What's Changed` + `**Full Changelog**: compare/<prev>...<cur>`；**每次 Release 必须有 history 正文**写清做了什么（自动 notes 或手写中文 `## 本次发版包含` / `### 新增` / `### 修复` / `### 验证`，`gh release edit --notes-file` 可补写），不许空 body。详规见「版本发布」。
-
-46. **积分闸门只看「当前余额」会被并发与大请求穿透**（2026-12-22，`fix/credit-guard-projected-cost`）：用户设保留积分/积分保底 50/100 余额仍到 0。根因是 `reserveBlocked` / `floorBlockedForRealmModel` 只比 `e.credits`（请求结束才由 `NoteModelCost` 扣），① 余额 120、保留线 50 的号一笔 100+ 积分的请求照样放行；② 并发请求都看到同一份旧余额同时通过检查。修法：`upstream.EstimateCostTokens`（输入+输出预算，图片每张 1600 token）+ `pool.requestCostEstimateLocked`（实测 `CostPer1k` 优先、目录倍率 × 1/7300 兜底）预估本次扣费，`entry.creditsHeld` 记录在途占用，所有闸门按「余额 − 在途占用 − 本次预估」判；**选号与占住必须同一把锁内原子完成**（`PickExcludingForRealmTokensHold` / `PickExcludingForRealmCostHold` / `PickByUIDForModelTokensHold` 返回 `(acct, held)`，先选后占会被并发插队）；视频占用转交台账 `videoTaskOwner.releaseCredit` 并在终态/淘汰/TTL 定时器退回，否则残留占用会把账号永久算成余额不足。测试 `credit_projection_test.go`（pool/server）与 `cost_estimate_test.go` 钉住单笔大请求拦截、并发占用拦截、退回恢复、视频终态释放。
-
-47. **「改了需重启」的配置键必须同时进 `restartRequiredFields`，且分叉分支融合后要在同一棵树上重验**（2026-12-23/24，`6670786`/`5078fba`）：① 上游 22afd9d 给 `panel.path` 的注释写明「改了需重启」，但只做了 normalize 与启动装配，没列进 `restartRequiredFields`——面板保存会报「已保存并立即生效」而实际访问路径没变（静默半生效，同族踩坑 2/18/19）。合并上游新增配置键时，凡「只在装配期读、没有热改入口」的字段逐项对照 `restartRequiredFields` 补齐并加断言（本轮补 `changed("panel.path", ...)` + `TestRestartRequiredIncludesAllAssemblyFields`）。② 两条各自验证过的分支（上游融合分支 + credit-guard 修复分支）真正 merge 后，`handler.go` 的选号路径同时被两边改过——文本自动合并零冲突不代表语义正确，融合后必须在新树上重跑 build/vet/全量测试/-race/真 Chrome E2E（本轮融合后 33 包 ok/3031 PASS/-race 6 包/526 断言全绿才确认）。③ E2E 夹具不要写死绝对日期：种子行固定 2026-12-23，跨天后「今天」预设只剩当日实时行，断言 `>=12` 失败——按「>0 且 <= 全量」或按相对日期写，否则测试会在第二天无故变红（同族踩坑 16 判据时效）。
 
 ## 用户偏好
 
