@@ -3862,6 +3862,18 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		hint = fmt.Sprintf("model_rate_limit: %d account(s) cooling down this model", modelBlock.Count)
 		if !modelBlock.Until.IsZero() {
 			hint += "; earliest unblock at " + modelBlock.Until.Format(time.RFC3339)
+			// 标准 Retry-After（借鉴 TraeWorkAssistant#289）：没有这个头，Agent CLI 等标准
+			// 客户端只按 429 状态码 1s 级重试，把本地冷却放大成重试风暴。封顶
+			// maxRetryAfterSec——头是「睡多久」的指令，不能把整段冷却原样报给不设上限的
+			// 客户端。与上方 6004 配额分支刻意不发 Retry-After 的分流不冲突：那个是
+			// 等窗口重置（重试必然失败），这个是短冷却（等有意义）。
+			if d := time.Until(modelBlock.Until); d > 0 {
+				secs := int(math.Ceil(d.Seconds()))
+				if secs > maxRetryAfterSec {
+					secs = maxRetryAfterSec
+				}
+				retryAfterSec = secs
+			}
 		}
 	} else if modelBlock.Blocked && modelBlockIsTransient(modelBlock.Reason) {
 		// 全池该模型只是「忙」（14003：模型繁忙，等一等就好）；6004/6000 的用量配额

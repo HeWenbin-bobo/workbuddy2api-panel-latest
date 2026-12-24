@@ -1027,6 +1027,14 @@ func Classify(status int, body string) ErrKind {
 	if status == http.StatusBadRequest && hasBusinessCode(body, "11151") {
 		return ErrEmptyContent
 	}
+	// 4001「param is invalid」：上游参数校验拒绝（生态同型缺陷 TraeWorkAssistant#299
+	// / #38-2 T5 实测：空 messages、content 形态不符等）。同一 body 换任何账号都是同一处
+	// 拒绝，属**请求级**错误——落 ErrClient 会全池轮转一遍（每个健康号白记一笔连败）
+	// 并末端 503 no_healthy_account，把必然失败的请求伪装成「账号不可用、稍后重试」。
+	// 用 hasBusinessCode 精确匹配 JSON code（避免 "code":40012 这类前缀误伤）。
+	if status == http.StatusBadRequest && hasBusinessCode(body, "4001") {
+		return ErrBadParams
+	}
 	// 内容策略拦截（HTTP 400 + 审核文案）：判在通用 ErrClient 之前。
 	// 这是误报信号，不罚账号，由网关降级重试处理（见 handler.applyErrorPolicy）。
 	if status >= 400 {

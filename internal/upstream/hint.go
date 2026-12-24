@@ -201,6 +201,9 @@ var frameRequestCodes = []struct {
 	{"11135", ErrImageInvalid},
 	{"11148", ErrToolMismatch},
 	{"11151", ErrEmptyContent},
+	// 4001 param is invalid：请求级参数拒绝（TraeWorkAssistant#299 / #38-2 T5），与 HTTP
+	// 路径 Classify 的 4001 分支同口径——不登记就会首帧否决后照样换号。
+	{"4001", ErrBadParams},
 }
 
 // FrameKind 从 SSE error 帧 payload 判定 ErrKind：6004 模型级限流的流式形态

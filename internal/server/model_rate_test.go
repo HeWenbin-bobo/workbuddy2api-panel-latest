@@ -93,3 +93,37 @@ func TestChatKimiRateLimitStillAllowsDeepSeekSameAccount(t *testing.T) {
 	}
 	assertModelCooling(t, p, "u1", "kimi-k3.1-pro", time.Minute)
 }
+
+// TestSoftRateModelBlock429CarriesRetryAfter 普通模型限流（非 6004 配额）全池冷却时，
+// 429 必须带标准 Retry-After（借鉴 TraeWorkAssistant#289）：没有这个头，Agent CLI 等
+// 标准客户端只按 429 状态码 1s 级重试，把本地冷却放大成重试风暴。头上限 maxRetryAfterSec
+// （600s），不把整段冷却原样报给不设上限的客户端。
+func TestSoftRateModelBlock429CarriesRetryAfter(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		cooldown time.Duration
+		want     string
+	}{
+		{"short cooldown 报剩余秒数", 2 * time.Minute, "120"},
+		{"long cooldown 封顶 600", 30 * time.Minute, "600"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at-u1", ExpiresAt: 9999999999})
+			p.CooldownSoftForModel("u1", tc.cooldown, time.Time{}, "glm-5.2", "429 model rate limit: rate limit")
+			up := newFakeUpstream(t, func(string) (int, string, bool) {
+				t.Errorf("全池模型限流冷却时不应打上游")
+				return 500, "", false
+			})
+			h := NewHandler(Config{Pool: p, Upstream: up})
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions",
+				strings.NewReader(`{"model":"glm-5.2","messages":[{"role":"user","content":"hi"}]}`)))
+			if rec.Code != http.StatusTooManyRequests {
+				t.Fatalf("code=%d body=%s (want 429)", rec.Code, rec.Body)
+			}
+			if got := rec.Header().Get("Retry-After"); got != tc.want {
+				t.Errorf("Retry-After=%q want %q", got, tc.want)
+			}
+		})
+	}
+}
