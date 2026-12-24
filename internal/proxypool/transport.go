@@ -472,12 +472,16 @@ func (m *Manager) Probe(ctx context.Context, id string) error {
 		h.failures = 0
 		h.successes++
 		h.unhealthySince = time.Time{} // 恢复了：持续不可用的计时清零
+		h.downSince = time.Time{}
 		if h.status != "unhealthy" || h.successes >= settings.SuccessThreshold {
 			h.status = "healthy"
 		}
 	} else {
 		h.successes = 0
 		h.failures++
+		if h.downSince.IsZero() {
+			h.downSince = time.Now()
+		}
 		if h.failures >= settings.FailureThreshold {
 			if h.unhealthySince.IsZero() {
 				// 第一次被判不健康：开始计「持续不可用」的时长。换线要等它超过
@@ -490,6 +494,7 @@ func (m *Manager) Probe(ctx context.Context, id string) error {
 		}
 	}
 	m.health[id] = h
+	m.rebindLocked(time.Now())
 	return nil
 }
 

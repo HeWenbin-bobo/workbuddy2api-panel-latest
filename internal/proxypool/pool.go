@@ -72,6 +72,12 @@ type Settings struct {
 	ProbeURLs []string `json:"probe_urls,omitempty"`
 	// ProbeMode 多探针成功语义："any"（默认，任一成功即健康）/ "all"（全部成功才健康）。
 	ProbeMode string `json:"probe_mode,omitempty"`
+	// MaxBindingsPerProxy 每个代理最多绑定几个账号（0 = 不限）。只约束按地区自动分配；
+	// 显式指定节点不设上限，调低上限也不会挪走已经绑着的号。
+	MaxBindingsPerProxy int `json:"max_bindings_per_proxy"`
+	// RebindMinutes 代理连续不可用超过多少分钟后，把自动分配的账号改绑到同地区
+	// 绑号最少的可用代理（0 = 关闭，默认关）。手工指定的固定绑定不参与改绑。
+	RebindMinutes int `json:"rebind_minutes"`
 }
 
 // probeURLs 实际参与健康检查的 URL 列表：ProbeURLs 为空时回落 [URL]。
@@ -143,6 +149,12 @@ func (s Settings) validate() error {
 			return errors.New("preferred_countries entries must be ISO 3166-1 alpha-2 codes (e.g. JP, SG)")
 		}
 	}
+	if s.MaxBindingsPerProxy < 0 || s.MaxBindingsPerProxy > 1000 {
+		return errors.New("max_bindings_per_proxy must be 0-1000 (0 = unlimited)")
+	}
+	if s.RebindMinutes < 0 || s.RebindMinutes > 10080 {
+		return errors.New("rebind_minutes must be 0-10080 (0 = disabled)")
+	}
 	return nil
 }
 
@@ -158,7 +170,8 @@ func sameSettings(a, b Settings) bool {
 		a.FailureThreshold == b.FailureThreshold && a.SuccessThreshold == b.SuccessThreshold &&
 		a.leaseMinutes() == b.leaseMinutes() &&
 		a.MaxAccountsPerNode == b.MaxAccountsPerNode && sameStrings(a.PreferredCountries, b.PreferredCountries) &&
-		a.MaxAccountsPerExitIP == b.MaxAccountsPerExitIP && a.PreferDistinctExitIP == b.PreferDistinctExitIP
+		a.MaxAccountsPerExitIP == b.MaxAccountsPerExitIP && a.PreferDistinctExitIP == b.PreferDistinctExitIP &&
+		a.MaxBindingsPerProxy == b.MaxBindingsPerProxy && a.RebindMinutes == b.RebindMinutes
 }
 
 // intp 取 *int 的便捷构造（Settings 默认值用）。
@@ -175,6 +188,12 @@ func (s Settings) leaseMinutes() int {
 type Binding struct {
 	Mode    string `json:"mode"`
 	ProxyID string `json:"proxy_id,omitempty"`
+	// Auto 是自动挑选/按地区自动分配出来的绑定：旧式 fixed+auto 会在开启
+	// settings.rebind_minutes 时被改绑；region 模式始终带 Auto。
+	Auto bool `json:"auto,omitempty"`
+	// Region 是「固定地区」绑定的地区键（如 HK、CN|广东）。region 模式下持久化，
+	// ProxyID 记录当前节点；节点不健康时只在本地区内换节点，不跨地区。
+	Region string `json:"region,omitempty"`
 }
 
 // realmKey 把 realm 归一化成配置键；只有 cn / global 合法，其余返回空（= 不匹配）。
@@ -304,6 +323,9 @@ type health struct {
 	// 换线判定要「持续不可用」而不是「刚失败一次」——一次探测抖动不该烧掉
 	// 当天唯一一次换线额度（见 switchUnhealthyGrace）。
 	unhealthySince time.Time
+	// downSince 连续不可用的起点（首次失败时记下，成功清零）。只在开启
+	// settings.rebind_minutes 时用于自动改绑的时间判据。
+	downSince time.Time
 }
 
 type View struct {
@@ -329,6 +351,9 @@ type View struct {
 	Priority int `json:"priority"`
 	// Exit 出口画像（国家 / 住宅或机房 / ISP / ASN）。空字段 = 不知道，不是「没问题」。
 	Exit ExitInfo `json:"exit"`
+	// RegionKey / RegionLabel 由 Exit 推导的自动分组键与显示名；空键归「未知地区」。
+	RegionKey   string `json:"region_key"`
+	RegionLabel string `json:"region_label"`
 }
 
 // SubscriptionView 面板可见的订阅视图。**只有脱敏后的 URL**：原始 URL 带 token，
@@ -490,13 +515,19 @@ func New(path string, base *http.Transport, dialer *net.Dialer) (*Manager, error
 			return nil, errors.New("stored binding is fixed but has no proxy_id")
 		}
 		if b.Mode == "random" || b.Mode == "direct" {
-			if b.ProxyID != "" {
+			if b.ProxyID != "" || b.Region != "" || b.Auto {
 				return nil, errors.New("stored binding: proxy_id is only valid in fixed mode")
 			}
 			continue
 		}
+		if b.Mode == "region" {
+			if strings.TrimSpace(b.Region) == "" || b.ProxyID == "" {
+				return nil, errors.New("stored region binding requires region and proxy_id")
+			}
+			continue
+		}
 		if b.Mode != "fixed" {
-			return nil, errors.New("stored binding mode must be random, direct or fixed")
+			return nil, errors.New("stored binding mode must be random, direct, fixed or region")
 		}
 	}
 	return m, nil
@@ -602,7 +633,7 @@ func (m *Manager) Snapshot() Snapshot {
 		SwitchGraceMinutes: int(m.subCfg.SwitchUnhealthyGrace / time.Minute)}
 	counts := map[string]int{}
 	for _, b := range d.Bindings {
-		if b.Mode == "fixed" {
+		if b.Mode == "fixed" || b.Mode == "region" {
 			counts[b.ProxyID]++
 		}
 	}
@@ -635,7 +666,7 @@ func (m *Manager) Snapshot() Snapshot {
 			Enabled: n.Enabled, Status: status, Checking: m.checking[n.ID], LatencyMS: h.latencyMS,
 			CheckedAt: h.checkedAt, LastError: h.lastError, Failures: h.failures, Successes: h.successes, BoundCount: counts[n.ID],
 			Source: n.Source, Retired: n.Retired, Priority: n.Priority,
-			Exit: m.exit[n.ID],
+			Exit: m.exit[n.ID], RegionKey: m.exit[n.ID].RegionKey(), RegionLabel: m.exit[n.ID].RegionLabel(),
 		})
 	}
 	for _, sub := range d.Subscriptions {
@@ -804,7 +835,7 @@ func (m *Manager) Delete(id string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, b := range m.data.Bindings {
-		if b.Mode == "fixed" && b.ProxyID == id {
+		if (b.Mode == "fixed" || b.Mode == "region") && b.ProxyID == id {
 			return ErrBound
 		}
 	}
@@ -830,18 +861,40 @@ func (m *Manager) Delete(id string) error {
 func (m *Manager) validateBindingLocked(b Binding) error {
 	switch b.Mode {
 	case "random", "direct":
-		if b.ProxyID != "" {
+		if b.ProxyID != "" || b.Region != "" || b.Auto {
 			return errors.New("proxy_id is only valid in fixed mode")
 		}
 	case "fixed":
+		if b.Region != "" {
+			return errors.New("region is only valid in region mode")
+		}
 		for _, n := range m.data.Nodes {
 			if n.ID == b.ProxyID {
 				return nil
 			}
 		}
 		return ErrNotFound
+	case "region":
+		if !b.Auto {
+			return errors.New("region mode requires auto")
+		}
+		if strings.TrimSpace(b.Region) == "" {
+			return errors.New("region is required")
+		}
+		if b.ProxyID == "" {
+			return errors.New("proxy_id is required for region mode")
+		}
+		for _, n := range m.data.Nodes {
+			if n.ID == b.ProxyID {
+				if region := m.exit[b.ProxyID].RegionKey(); region != "" && region != b.Region {
+					return errors.New("proxy does not belong to region")
+				}
+				return nil
+			}
+		}
+		return ErrNotFound
 	default:
-		return errors.New("proxy mode must be random, direct or fixed")
+		return errors.New("proxy mode must be random, direct, fixed or region")
 	}
 	return nil
 }
@@ -849,6 +902,7 @@ func (m *Manager) validateBindingLocked(b Binding) error {
 func (m *Manager) Bind(uid string, b Binding) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	b.Auto = false // 手工绑定不参与自动改绑；自动分配走 BindAutoByRegion
 	if err := m.validateBindingLocked(b); err != nil {
 		return err
 	}
@@ -877,8 +931,12 @@ func (m *Manager) BindRealm(realm string, b Binding) error {
 	if realmKey(realm) == "" {
 		return errors.New("realm must be cn or global")
 	}
+	if b.Mode == "region" {
+		return errors.New("realm does not support region mode")
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	b.Auto = false
 	if err := m.validateBindingLocked(b); err != nil {
 		return err
 	}
@@ -987,6 +1045,41 @@ func (m *Manager) selectLocked(uid, realm string) (node, bool, error) {
 	// 只对非 fixed 生效：显式钉住的代理不可用时静默直连，等于把本机 IP 暴露给上游。
 	if b.Mode == "direct" {
 		return node{}, false, nil
+	}
+	if b.Mode == "region" {
+		if strings.TrimSpace(b.Region) == "" {
+			return node{}, false, &Error{ProxyID: b.ProxyID, Reason: "region is required"}
+		}
+		var current *node
+		for _, n := range m.data.Nodes {
+			if n.ID == b.ProxyID {
+				copy := n
+				current = &copy
+				break
+			}
+		}
+		if current != nil && current.Enabled && m.health[current.ID].status != "unhealthy" {
+			return *current, true, nil
+		}
+		d := m.copyLocked()
+		counts := bindingCounts(d)
+		if current != nil && counts[current.ID] > 0 {
+			counts[current.ID]--
+		}
+		repl, err := m.pickRegionNodeLocked(b.Region, counts, d.Nodes)
+		if err != nil {
+			return node{}, false, &Error{ProxyID: b.ProxyID, Reason: err.Error()}
+		}
+		if repl.ID != b.ProxyID {
+			if _, ok := d.Bindings[uid]; ok {
+				b.ProxyID = repl.ID
+				d.Bindings[uid] = b
+				if err := m.commitLocked(d); err != nil {
+					return node{}, false, &Error{ProxyID: repl.ID, Reason: "save region binding: " + err.Error()}
+				}
+			}
+		}
+		return repl, true, nil
 	}
 	if b.Mode != "fixed" {
 		anyEnabled := false
