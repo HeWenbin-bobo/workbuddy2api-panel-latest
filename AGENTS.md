@@ -18,7 +18,7 @@
 | 参考了哪些外部实现、各自贡献了什么 | 「参考上游与借鉴来源」（`misakano7545/workbuddy2api-panel` 与 `niyouqianma/workbuddy2api-hub`） |
 | 验证 / 起服务 / 跑测试 | 「验证与验收」（Docker、node、GOPROXY、浏览器冒烟的具体命令与坑） |
 
-> **当前基线**：Go 1.26.10，全部包跑 `go build ./...` + `go test ./...`（2026-12-24 计数：605 个 `*_test.go`、33 个测试包、898 个跟踪文件、85 个 `TestAppJS*`；以后写新文件后按 `git ls-files '*_test.go' | wc -l` 与 `git ls-files '*_test.go' | xargs -n1 dirname | sort -u | wc -l` 更新，别沿用过时数字）。执行事实以当前代码为准；历史记录用于追溯，不用旧结果替代本轮验收。
+> **当前基线**：Go 1.26.10，全部包跑 `go build ./...` + `go test ./...`（2026-12-24 融合后计数：614 个 `*_test.go`、34 个测试包、914 个跟踪文件、85 个 `TestAppJS*`；以后写新文件后按 `git ls-files '*_test.go' | wc -l` 与 `git ls-files '*_test.go' | xargs -n1 dirname | sort -u | wc -l` 更新，别沿用过时数字）。执行事实以当前代码为准；历史记录用于追溯，不用旧结果替代本轮验收。
 
 ## 上游边界（红线）
 
@@ -126,7 +126,7 @@ git ls-files --others --exclude-standard   # 未跟踪文件：空才算干净
 
 发现临时产物时**先看清是什么再处理**：「整理」不等于必须挪动东西，也不允许把历史备份回搬进工作区（见「通用协作与交付纪律」）；`.omc/` 下的计划稿/截图/OMC state 属被忽略的运行态素材，保留不入库。移动源码只会制造巨大 diff 并打断上游合并——真正要管的是**新产生的文件落在哪**。
 
-**最近复查（2026-12-24）**：`git status` 干净、无未跟踪文件、无子目录残留 `.omc/`；根目录 16 个受跟踪文件 + 被忽略的 `.omc/`/`.idea/`/`.remember/`；`scripts/` 11 个 Python 文件前缀合规（`autobot_`/`acp_`/`cache_`/`probe_`/`task_`）；`scripts/__pycache__`、`.playwright-mcp/`、`auths/`、`data/` 均不存在；全仓 **898 跟踪文件**（`internal/` 819 文件 / 30 个非 testdata 包、`cmd/` 45、`scripts/` 11、`.github/` 7、根 16）、**605 个 `*_test.go`、33 个测试包、85 个 `TestAppJS*`**（`git ls-files` 实测，与顶部「当前基线」同源）。每轮收尾的复查写进该轮 commit body。
+**最近复查（2026-12-24）**：`git status` 干净、无未跟踪文件、无子目录残留 `.omc/`；根目录 16 个受跟踪文件 + 被忽略的 `.omc/`/`.idea/`/`.remember/`；`scripts/` 11 个 Python 文件前缀合规（`autobot_`/`acp_`/`cache_`/`probe_`/`task_`）；`scripts/__pycache__`、`.playwright-mcp/`、`auths/`、`data/` 均不存在；全仓 **914 跟踪文件**（含融合后新增 `internal/cachestat`、`cmd/cachestat-analyze`）、**614 个 `*_test.go`、34 个测试包、85 个 `TestAppJS*`**（`git ls-files` 实测，与顶部「当前基线」同源）。每轮收尾的复查写进该轮 commit body。
 
 历史复查要点：2026-12-18 把根目录忽略计划稿移进 `.omc/plans/`、删 `scripts/__pycache__/`；2026-12-19 `.omc/artifacts/workbuddy-5.13.2`（1.8G 解包产物）按「先看清再处理」保留（客户端指纹跟版的静态取证素材）；2026-12-22 删宿主机临时目录 `wb-smoke5`/`wb-smoke5-src`/`wb-ref` 与容器 `wb-smoke5`；`.omc/plans/` 计划稿均被 `.gitignore` 覆盖、不入库。
 
