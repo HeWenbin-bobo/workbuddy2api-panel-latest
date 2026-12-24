@@ -77,7 +77,7 @@ git ls-files --others --exclude-standard   # 未跟踪文件：空才算干净
 
 发现临时产物时**先看清是什么再处理**：「整理」不等于必须挪动东西，也不允许把历史备份回搬进工作区（见「通用协作与交付纪律」）；`.omc/` 下的计划稿/截图/OMC state 属被忽略的运行态素材，保留不入库。移动源码只会制造巨大 diff 并打断上游合并——真正要管的是**新产生的文件落在哪**。
 
-**最近复查（2026-12-24）**：`git status` 干净、无未跟踪文件、无子目录残留 `.omc/`；根目录 16 个受跟踪文件 + `references/`（AGENTS 参考资料）+ 被忽略的 `.omc/`/`.idea/`/`.remember/`；`scripts/` 11 个 Python 文件前缀合规（`autobot_`/`acp_`/`cache_`/`probe_`/`task_`）；`scripts/__pycache__`、`.playwright-mcp/`、`auths/`、`data/` 均不存在；全仓 **914 跟踪文件**（含融合后新增 `internal/cachestat`、`cmd/cachestat-analyze`）、**614 个 `*_test.go`、34 个测试包、85 个 `TestAppJS*`**（`git ls-files` 实测，与顶部「当前基线」同源）。每轮收尾的复查写进该轮 commit body。
+**最近复查（2026-12-24）**：`git status` 干净、无未跟踪文件、无子目录残留 `.omc/`；根目录 16 个受跟踪文件 + `references/`（AGENTS 参考资料）+ 被忽略的 `.omc/`/`.idea/`/`.remember/`；`scripts/` 11 个 Python 文件前缀合规（`autobot_`/`acp_`/`cache_`/`probe_`/`task_`）；`scripts/__pycache__`、`.playwright-mcp/`、`auths/`、`data/` 均不存在；全仓 **922 跟踪文件**（含融合后新增 `internal/cachestat`、`cmd/cachestat-analyze`）、**618 个 `*_test.go`、34 个测试包、85 个 `TestAppJS*`**（`git ls-files` 实测，与顶部「当前基线」同源）。每轮收尾的复查写进该轮 commit body。
 
 历史复查要点：2026-12-18 把根目录忽略计划稿移进 `.omc/plans/`、删 `scripts/__pycache__/`；2026-12-19 `.omc/artifacts/workbuddy-5.13.2`（1.8G 解包产物）按「先看清再处理」保留（客户端指纹跟版的静态取证素材）；2026-12-22 删宿主机临时目录 `wb-smoke5`/`wb-smoke5-src`/`wb-ref` 与容器 `wb-smoke5`；`.omc/plans/` 计划稿均被 `.gitignore` 覆盖、不入库。
 
