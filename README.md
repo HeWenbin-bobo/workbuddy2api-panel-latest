@@ -726,6 +726,7 @@ DMG 未公证，首次打开需要右键 →「打开」。
 | **媒体派发保留线** | 出图/出视频派发前按「余额 − 本次预估 ≥ 保留线」选号（`PickExcludingForRealmCost` / `mediaReserveBlocked`）：出图预估上界 7.3（实测最贵 7.26/张）、视频 26/s（实测 kling 4s 实扣 102.86）；免费档、余额未知、保留线 0 一律放行；兜底选号同样受此闸约束 |
 | **媒体模型自动下线** | 出图/视频实测 14401/11102（本域无此路由）后 `MarkModelGone`，TTL 30 分钟内从 `/v1/models` 与媒体单列隐藏（按 realm 隔离，过期自动恢复）；global 企业端点窄表没有 tags 时用 `knownMediaModel` 兜底剔除媒体模型，避免已下架模型混进对话名单 |
 | **出站请求体清理与诊断** | chat 出站体剔除客户端侧字段 `store` / `prompt_cache_retention`；流式异常 `finish_reason` 名单补 `error` / `network_error`（日志记 `stream_error`/`interrupted`，不再落 success）；无业务码的裸 HTTP 500 只换号不 `NoteError`；`doJSONRaw` 4xx/5xx 错误信息附带 `WWW-Authenticate` 头；`upstream.model_idle_timeout_seconds` 支持按 `model` 或 `model\|effort` 覆盖流中空闲超时 |
+| **出站 chat 体 gzip 兜底** | 出站 chat body ≥1 KiB 默认 `Content-Encoding: gzip`（对齐 5.9.3 真机，省上传带宽）；若上游返回 415/406、或 400/422 且文案提到 gzip/Content-Encoding、或 400 的 11-128 渠道校验拦截，**同路径同账号立即用未压缩明文重发一次**（最多一次，不消耗换号预算、不触发 11-128 等待退避、不罚号、不解绑粘性）。去压缩重发成功才记忆该 endpoint 30 分钟内直接发明文（避免白撞）；去压缩也失败则不写记忆，返回第二次结果走原有错误分类（对照 workbuddy-manager #303，测试 `gzip_fallback_test.go` / `gzip_fallback_e2e_test.go`） |
 | **积分构成查询提速** | `/panel/api/packages` 并发 3→8、加 90s 服务端短缓存（缓存键含账号列表与凭据快照，增删号/重登换 token 即失效；`?refresh=1` 绕过；`packagesFetchMu` 串行化取数）；前端 `packages` 单独放宽到 120s 超时，首次进入可命中服务端缓存 |
 | **主题三态与状态筛选口径** | 主题按钮三态循环（跟随系统 → 浅色 → 深色 → 自动删键回跟随系统），监听 `MediaQueryList` 在 auto 档实时跟随系统；账号池状态下拉由 `accStateOf` 归类：服务端非 ok 的 `auth_state` 原样保留（待重登/上游封禁/其它禁用/续期失效/疑似登录失效），仅 `ok` 且暂停选号单列「已暂停选号」；分组筛选加空池守卫（上游 #389/#381/#384 + `25d2f84` 修正） |
 

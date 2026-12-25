@@ -1100,6 +1100,11 @@ type Client struct {
 	modelGoneMu sync.Mutex
 	modelGone   map[string]time.Time
 
+	// gzipSkip 记录「该 chat endpoint 曾因 gzip 被拒、去压缩重发成功」的短期窗口
+	// （值 = 到期时刻）。只在确认重发成功时写入；键为 endpoint URL（全进程至多几个），
+	// 读取时顺手清过期项。内存态，重启清零。详见 ChatStreamContext 的 gzip 兜底。
+	gzipSkip sync.Map
+
 	// ChatHTTP 聊天 SSE 专用 client：无总时长上限（Timeout=0），首字节由
 	// Transport.ResponseHeaderTimeout 约束，流中空闲由 IdleTimeout 约束。
 	// 与 HTTP 共享同一个基座 *http.Transport；按凭据派生的池见 connPools。
@@ -2239,19 +2244,46 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 	// reqCtx 的 cancel 在每个出口显式调用（Do 失败 / ≥400 / 成功分支移交 monitorBody），
 	// 循环本身各分支必 return——无循环尾兜底代码（此前外层 var cancel 从未赋值 +
 	// 尾部不可达 cancel() 是潜伏 nil-panic，已删；chatPaths 恒非空由构造保证）。
-	for _, path := range c.chatPaths(a) {
-		endpoint := c.chatBase(a) + path
-		// 请求体编码：5.9.3 真机 chat body 是 **gzip 压缩**的（头 `Content-Encoding: gzip`
-		// + body 以 1f 8b 开头，Accept-Encoding 同时声明 gzip, compress, deflate, br）。
-		// 旧实现发明文 JSON，body 字节与编码头两处都与客户端不同。小 body 不压
-		// （压缩收益为负且客户端亦非一律压），阈值取 gzipMinChatBody。
-		outBody := prepared
-		gzipped := false
-		if len(outBody) >= gzipMinChatBody {
-			if z, zerr := gzipBody(outBody); zerr == nil {
-				outBody, gzipped = z, true
+	//
+	// 请求体编码：5.9.3 真机 chat body 是 **gzip 压缩**的（头 `Content-Encoding: gzip`
+	// + body 以 1f 8b 开头）。小 body 不压（< gzipMinChatBody），默认压。
+	// gzip 兜底（对照 workbuddy-manager #303）：个别路径/前置网关会拒绝压缩请求体
+	// （典型是 400 + 11-128 渠道校验或 415 Unsupported Media Type）。若本次发了 gzip
+	// 且响应命中 shouldRetryPlainForGzip，就在**同路径同账号**用明文 prepared 原地重发
+	// 一次（最多一次）：不罚号、不解绑粘性、不额外扣 MaxRotate；重发也失败则返回重发
+	// 的错误交给 handler 原有分支。只有「gzip 失败 → 明文成功」才记 gzipSkip 30 分钟
+	// （避免提示词指纹引起的 11-128 把整条链路的 gzip 永久关掉）。
+	const gzipSkipWindow = 30 * time.Minute
+	gzipSkipped := func(endpoint string) bool {
+		v, ok := c.gzipSkip.Load(endpoint)
+		if !ok {
+			return false
+		}
+		until, ok := v.(time.Time)
+		if !ok || time.Now().After(until) {
+			c.gzipSkip.Delete(endpoint)
+			return false
+		}
+		return true
+	}
+	shouldRetryPlainForGzip := func(status int, raw string) bool {
+		if status == http.StatusUnsupportedMediaType || status == http.StatusNotAcceptable {
+			return true
+		}
+		// 400 / 422：响应明确提到 gzip / content-encoding（如反代不支持压缩请求体），
+		// 或归 ErrContentBlocked（11-128 渠道校验——workbuddy-manager #303 实测的形态）。
+		// 其余 4xx（账号风控 401/403、参数错误 11133/11101/11115/11148、配额 14018 等）
+		// 与传输压缩无关，一律不重发，避免跟 handler 自己的重试/降级链叠加。
+		if status == http.StatusBadRequest || status == http.StatusUnprocessableEntity {
+			lower := strings.ToLower(raw)
+			if strings.Contains(lower, "gzip") || strings.Contains(lower, "content-encoding") || strings.Contains(lower, "content encoding") {
+				return true
 			}
 		}
+		return status == http.StatusBadRequest && (Classify(status, raw) == ErrContentBlocked || IsAdvisoryBlock(raw))
+	}
+	sendOnce := func(path string, outBody []byte, gzipped bool) (io.ReadCloser, int, []byte, error) {
+		endpoint := c.chatBase(a) + path
 		req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(outBody))
 		if err != nil {
 			return nil, 0, nil, err
@@ -2259,6 +2291,8 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 		c.ChatHeaders(req, a, clientIP, meta)
 		if gzipped {
 			req.Header.Set("Content-Encoding", "gzip")
+		} else {
+			req.Header.Del("Content-Encoding")
 		}
 		// 从调用方 ctx 派生：保留取消传播（父 ctx 取消 → 本 ctx 取消），
 		// 同时 monitorBody.Close 仍能独立 cancel 本分支（空闲掐流）。
@@ -2345,6 +2379,30 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 		// 取消传播由 http.Transport 在 body Close / 父 ctx 取消时处理，连接正常清理。
 		body := c.dumpUpstream(monitorBody(resp.Body, c.IdleTimeoutFor(meta.Model, effort), cancel), prepared, a)
 		return body, resp.StatusCode, nil, nil
+	}
+
+	for _, path := range c.chatPaths(a) {
+		endpoint := c.chatBase(a) + path
+		gzipped := false
+		var bodyToSend = prepared
+		if len(prepared) >= gzipMinChatBody && !gzipSkipped(endpoint) {
+			if z, zerr := gzipBody(prepared); zerr == nil {
+				bodyToSend, gzipped = z, true
+			}
+		}
+		rc, status, rawErr, err := sendOnce(path, bodyToSend, gzipped)
+		if gzipped && err != nil && rawErr != nil && shouldRetryPlainForGzip(status, string(rawErr)) {
+			// 去压缩同路径同账号原地重发一次：不消耗 handler 的换号预算、不触发 11-128
+			// 多秒退避。日志不带 WARN:/ERR: 前缀——若去压缩救回请求，面板错误汇总不应误记。
+			log.Printf("chat_stream acct=%s: gzip body rejected (status=%d), retry once without gzip",
+				logfmt.Label(a.UID, a.NicknameValue()), status)
+			rc2, status2, rawErr2, err2 := sendOnce(path, prepared, false)
+			if err2 == nil {
+				c.gzipSkip.Store(endpoint, time.Now().Add(gzipSkipWindow))
+			}
+			return rc2, status2, rawErr2, err2
+		}
+		return rc, status, rawErr, err
 	}
 	panic("unreachable: chatPaths is never empty") // for range 空集时编译器仍要求兜底 return；chatPaths 恒非空（构造保证），永不触达
 }
