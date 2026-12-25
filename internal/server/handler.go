@@ -2382,6 +2382,40 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				acct, pickHold = nil, 0
 			}
 		}
+		if acct == nil && !accountBudgetSpent && stickAllowed && h.cfg.Session != nil && bindKey != "" &&
+			!h.cfg.Pool.HasExpiringFirstCandidate(curModel, realm) {
+			// 请求内换号重试先回暖号（与 yreidev「回到用过的号」同思路）：
+			// 当前 stickyUID 失败被 demote 后仍是本会话的 MRU 成员（只是排到了后面），
+			// 依次试它后面还没试过的暖号；由 PickByUIDForModelTokensHold 以 continuation=true
+			// 口径按请求模型校验可用性/保留线/积分保底，quotaExcluded 拦本地配额到线的号。
+			// 一个都选不中才回落下面的池普通轮换。因本地配额被排除的暖号不走 Unbind：
+			// 它仍留在 MRU 里，但下轮循环首跳不会选它（quotaExcluded 过滤），其余暖号照常先轮。
+			skip := triedFor(curModel)
+			if len(quotaExcluded) > 0 {
+				skip = make(map[string]bool, len(skip)+len(quotaExcluded))
+				for uid := range triedFor(curModel) {
+					skip[uid] = true
+				}
+				for uid := range quotaExcluded {
+					skip[uid] = true
+				}
+			}
+			warm := h.cfg.Session.CandidatesForModel(bindKey, stickyModelFor(curModel), skip)
+			for _, uid := range warm {
+				cand, hold := h.cfg.Pool.PickByUIDForModelTokensHold(uid, curModel, costTokens)
+				if cand != nil && realm != "" && cand.Realm() != realm {
+					h.cfg.Pool.ReleaseCreditHold(cand.UID, hold)
+					cand, hold = nil, 0
+				}
+				if cand != nil {
+					acct, pickHold = cand, hold
+					log.Printf("sticky failover to warm candidate: conv=%s uid=%s model=%s (from MRU history)",
+						sessTag(bindKey), acct.UID, curModel)
+					break
+				}
+				// Pool 判它此刻不可选（在途满/保留线/积分保底等）时不记入 tried：下一轮再扫 MRU 可复评。
+			}
+		}
 		if acct == nil && !accountBudgetSpent {
 			// 模型感知 + realm 感知选号：模型非空时启用 6004 模型级冷却豁免
 			// （healthyForModel），realm 谓词过滤跨域账号。

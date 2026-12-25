@@ -478,6 +478,38 @@ func (r *Router) Demote(key, uid string) bool {
 	return true
 }
 
+// CandidatesForModel 返回会话当前未过期 MRU 列表里的暖号 uid（最近使用的在前），
+// 跳过 exclude 中为 true 的 uid。纯读：不滚动 lastActive、不重排 MRU、不写 Store 镜像。
+// 返回的是拷贝，调用方可安全修改。
+//
+// 供 handler 的请求内换号重试使用：当前 lead 失败降级后，MRU 里其余暖号可能仍握着
+// 这段会话的上游前缀缓存（只是本次请求还没试到它们），优先按 MRU 顺序试这些号，
+// 比落到池子普通轮换里从未服务过本会话的冷号更能保住前缀缓存。
+// 可用性不在此判：由调用方把过滤后的候选交给 pool 按请求模型精确校验（续会话口径）。
+func (r *Router) CandidatesForModel(key, model string, exclude map[string]bool) []string {
+	if key == "" {
+		return nil
+	}
+	now := time.Now()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	e, found := r.entries[key]
+	if !found || expired(e, now, r.ttlForModel(model)) {
+		return nil
+	}
+	out := make([]string, 0, len(e.uids))
+	for _, uid := range e.uids {
+		if uid == "" || exclude[uid] {
+			continue
+		}
+		out = append(out, uid)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // Unbind 解除会话绑定（请求失败时调用，让该会话下次重新分配）。返回是否存在。
 func (r *Router) Unbind(key string) bool {
 	r.mu.Lock()
