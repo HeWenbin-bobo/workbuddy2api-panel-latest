@@ -6,6 +6,11 @@
 
 > 每轮改动/合并/验收的完整记录，**最新轮在最前**。新增一轮写在最上面；只记追溯需要的证据（提交号、取舍、验证数字、未覆盖项），长期规则写进上方各节与「踩过的坑」。
 
+> **12-25 收尾轮（合并前保存进度 / 整理 / 文档回写；分支 `feat/upstream-fusion-2026-12-24`，本轮结束时 ff-only 合回 main 并 push origin）**：
+> - **文件整理**：清理 `.omc/tmp/` 里 12-24 遗留的合并草稿（`agents_patch.diff` / `new_merge_msg.txt`）与 `%TEMP%` 下 `e2e_*.out` / `fin_e2e_*.out` 一次性输出；`git status --ignored` 只剩 `.idea/`/`.omc/`/`.remember/` 三个被忽略目录；根目录仍为 16 个受跟踪文件 + `references/`；无 `scripts/__pycache__`、无 `.playwright-mcp/`、无子目录残留 `.omc/`；`go mod tidy -diff` 无输出（go.mod/go.sum 干净）。
+> - **文档回写**：`AGENTS.md` 参考来源节补「12-25 批次」条目（TraeWorkAssistant #289/#299 吸收两项 + 上游 11b661c WARP 随 merge 合入）与 TraeWorkAssistant 只读参考说明；`references/AGENTS-pitfalls.md` 新增踩坑 48（WARP E2E 口径 / 4001 双入口登记 / 429 Retry-After 封顶 / 收尾清理）并更新「当前下一条为 49」；`references/AGENTS-structure.md` 的 proxypool 段补 `warp.go` 说明。**commit body 规则确认仍在 `AGENTS.md`「提交与分支」**（每次 commit 必须有详细 body：做了什么 / 为什么 / 涉及文件 / 验证 / 未验证项 / 风险与回滚，结尾 `Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>`）。
+> - **验证**：纯文档 + 清理改动；`go test -count=1 ./...` 于合并前分支已跑（34 包 ok / 3098 PASS / 24 SKIP / 85 TestAppJS）；本轮未改 Go 代码，不重复跑；`git diff --stat` 仅 4 个 md 文件 13 行增 3 行改。
+
 > **12-25 融合轮②（同一分支 `feat/upstream-fusion-2026-12-24`，未合 main）**：
 > - **真 merge 上游**：`git fetch upstream` 后 upstream/main 从 `b5ca65c` 推进到 `11b661c`（1 个提交）：代理池支持 Cloudflare WARP 节点（`warp://`，进程内 wireguard-go + netstack 隧道；Cloudflare 匿名注册 `/reg` 生成 X25519 密钥；面板 `POST /panel/api/proxies/warp` +「添加 WARP」按钮；`warp.go` / `warp_test.go`；go.mod 新增 `golang.zx2c4.com/wireguard` 等依赖，二进制约 +4MB）。1 个冲突 `internal/proxypool/pool.go` 的 `New()` 字面量：本地 `leases/subCfg/subWake/lastCheckReq` 与 upstream `warps` 并存。语义核查：无新增 `.Nickname` 直读；撤销的号池分区关键词 0 命中；本地独占（SetRealmHold/hold401/AutoRepair/Distribute/lease/dropLease）仍在；transportLocked 的 warp 分支走本地 `handshake`（SetTLSOver）；Snapshot 把私钥从 URL 剥成 `password_set`。
 > - **参考仓巡查**：hub `ffbc29f`、yreidev `1fc0c6d`、3304711297 `87368e6`、TraeWorkAssistant `4a02b11`、yuechuya `91f12ab`、AgentHub `e1256b5`、cli2api `7c19a08` 均无新提交。

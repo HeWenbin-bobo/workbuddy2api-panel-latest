@@ -1,10 +1,10 @@
 # AGENTS 参考资料：踩过的坑（Bug 教训，勿重蹈）
 
-> 本文件从 `AGENTS.md` 拆出（2026-12-24）。**排查 / 回写历史缺陷教训时读这里**；编号是历史交叉引用的稳定标识，不因整理而重排，新增从最大编号 +1 开始（当前下一条为 48）。
+> 本文件从 `AGENTS.md` 拆出（2026-12-24）。**排查 / 回写历史缺陷教训时读这里**；编号是历史交叉引用的稳定标识，不因整理而重排，新增从最大编号 +1 开始（当前下一条为 49）。
 
 ## 踩过的坑（Bug 教训，勿重蹈）
 
-> 编号是历史交叉引用的稳定标识，不因整理而重排。新增教训从当前最大编号 +1 开始（当前下一条为 48）。按函数名、提交号或错误文本全文检索。
+> 编号是历史交叉引用的稳定标识，不因整理而重排。新增教训从当前最大编号 +1 开始（当前下一条为 49）。按函数名、提交号或错误文本全文检索。
 >
 > **分段索引**（按编号查主题）：
 >
@@ -44,6 +44,7 @@
 > | 45 | 发 Release 的命名与历史照上游规则（每次 Release 必须有 history 正文） |
 > | 46 | 积分闸门只看当前余额被并发/大请求穿透（预估扣费 + 在途占用 + 同锁原子选号占住） |
 > | 47 | 改了需重启的配置键必须进 restartRequiredFields + 分叉分支融合后在同一棵树重验 + E2E 夹具不写死绝对日期 |
+> | 48 | WARP 节点 E2E（mock 注册 + 私钥打码 + 失败路径）/ 上游 4001 与 429 Retry-After 借鉴 / 收尾清理 .omc/tmp |
 
 1. **签到判据两处漂移**（`f6c4a45`）：面板登录入口的签到判据没对齐 `SupportsPersonalGrowth`，同一账号「能不能签到」在 UI 显示和实际执行不一致。**凡「某账号该不该做某事」的判据，只许一份实现，UI 与引擎必须同源。**
 
@@ -146,3 +147,5 @@
 46. **积分闸门只看「当前余额」会被并发与大请求穿透**（2026-12-22，`fix/credit-guard-projected-cost`）：用户设保留积分/积分保底 50/100 余额仍到 0。根因是 `reserveBlocked` / `floorBlockedForRealmModel` 只比 `e.credits`（请求结束才由 `NoteModelCost` 扣），① 余额 120、保留线 50 的号一笔 100+ 积分的请求照样放行；② 并发请求都看到同一份旧余额同时通过检查。修法：`upstream.EstimateCostTokens`（输入+输出预算，图片每张 1600 token）+ `pool.requestCostEstimateLocked`（实测 `CostPer1k` 优先、目录倍率 × 1/7300 兜底）预估本次扣费，`entry.creditsHeld` 记录在途占用，所有闸门按「余额 − 在途占用 − 本次预估」判；**选号与占住必须同一把锁内原子完成**（`PickExcludingForRealmTokensHold` / `PickExcludingForRealmCostHold` / `PickByUIDForModelTokensHold` 返回 `(acct, held)`，先选后占会被并发插队）；视频占用转交台账 `videoTaskOwner.releaseCredit` 并在终态/淘汰/TTL 定时器退回，否则残留占用会把账号永久算成余额不足。测试 `credit_projection_test.go`（pool/server）与 `cost_estimate_test.go` 钉住单笔大请求拦截、并发占用拦截、退回恢复、视频终态释放。
 
 47. **「改了需重启」的配置键必须同时进 `restartRequiredFields`，且分叉分支融合后要在同一棵树上重验**（2026-12-23/24，`6670786`/`5078fba`）：① 上游 22afd9d 给 `panel.path` 的注释写明「改了需重启」，但只做了 normalize 与启动装配，没列进 `restartRequiredFields`——面板保存会报「已保存并立即生效」而实际访问路径没变（静默半生效，同族踩坑 2/18/19）。合并上游新增配置键时，凡「只在装配期读、没有热改入口」的字段逐项对照 `restartRequiredFields` 补齐并加断言（本轮补 `changed("panel.path", ...)` + `TestRestartRequiredIncludesAllAssemblyFields`）。② 两条各自验证过的分支（上游融合分支 + credit-guard 修复分支）真正 merge 后，`handler.go` 的选号路径同时被两边改过——文本自动合并零冲突不代表语义正确，融合后必须在新树上重跑 build/vet/全量测试/-race/真 Chrome E2E（本轮融合后 33 包 ok/3031 PASS/-race 6 包/526 断言全绿才确认）。③ E2E 夹具不要写死绝对日期：种子行固定 2026-12-23，跨天后「今天」预设只剩当日实时行，断言 `>=12` 失败——按「>0 且 <= 全量」或按相对日期写，否则测试会在第二天无故变红（同族踩坑 16 判据时效）。
+
+48. **WARP 节点 E2E 与 12-25 借鉴两处的验证口径**（2026-12-25，`65b6a32` / `9e752bc`）：① 上游 `11b661c` 的 `warp://` 节点在隔离容器里无法完成 WireGuard 握手（测活 `health check timed out` 属预期），E2E 只验「注册→入库→URL 打码（`warp://172.16.0.2@162.159.192.6:2408`，私钥剥成 `password_set=true`）→编辑弹窗 URL 预填打码且密码留空→删除」链路；Cloudflare 注册用 mock 的 `/v0a4005/reg` 响应代替（需把 `api.cloudflareclient.com` 也写进容器 `/etc/hosts` 并加入自签 CA 的 SAN——第一次漏写 hosts 导致真实请求打到 Cloudflare 注册出 `162.159.192.7`，发现后删除该节点重来）。② 上游 400 + code 4001「param is invalid」归 `ErrBadParams` 必须同时登记 HTTP `Classify` 400 分支（`hasBusinessCode(body,"4001")`，避免 `40012` 前缀误伤）与 `hint.go` 的 `frameRequestCodes`（首帧 error 帧路径），只改一处会出现「HTTP 400 一次失败即停、流式首帧仍轮转」的分裂；实测 mock 注入 4001 后网关只打 1 次上游、两号均未罚。③ 全池模型限流 429（`modelBlockAllSoftRate` 分支）补 `Retry-After` 要按 `modelBlock.Until` 剩余秒数算并封顶 `maxRetryAfterSec`（600s），且不能碰 6004 配额分支「刻意不发头」的既有分流（`TestChatModelQuotaLockedReturns429` 会钉住）。④ 收尾清理：`.omc/tmp/` 里的历史合并草稿（`agents_patch.diff`/`new_merge_msg.txt`）与 `%TEMP%` 下 `e2e_*.out`/`fin_e2e_*.out` 属一次性产物，按「先看清再处理」删掉；`scripts/__pycache__`、`.playwright-mcp/` 不存在。

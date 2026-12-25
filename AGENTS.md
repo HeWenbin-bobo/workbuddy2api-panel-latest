@@ -60,10 +60,11 @@
 - 慢上传可见性 / 在途名额释放 `internal/server/bodylimit.go` + `slotlease_test.go`（hub #813/#818）；`responses.go` 续读缩进对齐 hub 同名修复；流式 Clash YAML 订阅解析（hub PR #858 同类缺陷）。
 - 媒体保留线 / 出站字段清理 / 异常收尾 / 裸 500 不 `NoteError` / `WWW-Authenticate` 诊断头等 12-16 批次（提交 `3cd9f52`）。
 - 12-17 融合批次：托管 web_search 开关 `features.hosted_web_search_enabled`（上游 `13f2f63` / #396）、事件页 off 说明与推理筛选（`cc8fb0c` / #393）、到期提醒三档（PR #385）、账号池多选批量暂停/恢复（PR #386 + `b242c71` 列序）、出站 prompt 双向脱敏（`a3123b8` / #378，`internal/upstream/redact.go`）；对照 hub #163 补 `/v1/responses` 标准历史项兼容（`function` role、`reasoning_text`/`refusal`）；对照 hub #158 给 `NoteModelCost` 加单次 credit 异常值上限（>5000 忽略）。**B1 调研结论（不改代码）**：`3304711297/workbuddy2api` 的 12 项审计缺陷对本仓无新增可移植项（B-02 分域连坐已按 realm 实现、B-03 11140 rate-limiting 已落 softRate、B-04/B-06 对应机制本仓不存在或已用 `time.Time` 统一）；`bluechonk/modelmux` #472 的「连接层失败不计账号连败」本仓已由 `egress.go` 出口级归因覆盖；其「睡眠唤醒跳一轮」只对本地常驻桌面进程有意义，本仓余额刷新 ticker 在服务端/容器部署下不适用（仅 Windows 桌面场景可后续考虑）。
+- 12-25 批次：对照 `smart-open/TraeWorkAssistant`（3.9.14/3.9.15，issue #289 / #299）吸收两项——全池模型限流 429 补标准 `Retry-After`（`internal/server/handler.go` 的 `modelBlockAllSoftRate` 分支，封顶 `maxRetryAfterSec`，测试 `TestSoftRateModelBlock429CarriesRetryAfter`）；上游 400 + code 4001 `param is invalid` 归请求级参数错误（`internal/upstream/client.go` Classify 400 分支 `hasBusinessCode(body,"4001") → ErrBadParams` + `hint.go` `frameRequestCodes` 加 `4001`，测试 `bad_params_4001_test.go`）。未搬 TraeWorkAssistant #299 的「空/缺 messages 本地 400」（本仓 87 处测试用 `"messages":[]` 夹具，且上游 4001/11133 已有 fail-fast 兜底）。上游 12-25 的 `11b661c` 代理池 WARP 节点（`warp://`，wireguard-go 隧道，`internal/proxypool/warp.go`）已随 merge 合入。
 
 > 每轮「参考仓巡查」的逐项对照结论（吸收了什么 / 为什么不搬）见各轮 commit message（`git log --grep=参考仓巡查`）；本节只列**已吸收/已对照**的能力入口。
 
-**吸收纪律**：hub 的实现是 Python/另一套架构，吸收时**按本仓 Go 架构重写并补回归测试**，不直接搬运；引用处写明 hub 的 issue/PR 号或文件名便于追溯。新增「参考上游」只在 `AutoBot.yml` 的 `repos` 清单里登记，**不**新增 git remote（`upstream` 只指向 `misakano7545/workbuddy2api-panel`，避免 `git fetch upstream` 拉错仓）。
+**吸收纪律**：hub 的实现是 Python/另一套架构，吸收时**按本仓 Go 架构重写并补回归测试**，不直接搬运；引用处写明 hub 的 issue/PR 号或文件名便于追溯。新增「参考上游」只在 `AutoBot.yml` 的 `repos` 清单里登记，**不**新增 git remote（`upstream` 只指向 `misakano7545/workbuddy2api-panel`，避免 `git fetch upstream` 拉错仓）。 `smart-open/TraeWorkAssistant` 等其它参考仓同样只读对照、只登记在 `AutoBot.yml` 的 `repos` 清单。
 
 ## Git / GitHub 协作规则
 
