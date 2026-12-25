@@ -19,7 +19,7 @@
 | 验证 / 起服务 / 跑测试 / 浏览器冒烟 / 远端部署 | `references/AGENTS-verification.md`（Docker、node、GOPROXY、Playwright/agent-browser 的具体命令与坑） |
 | 查某轮改了什么 / 验收数字 / 参考仓巡查结论 | `references/AGENTS-progress.md`（进度记录，最新轮在最前） |
 
-> **当前基线**：Go 1.26.10，全部包跑 `go build ./...` + `go test ./...`（2026-12-25 融合后计数：618 个 `*_test.go`、34 个测试包、922 个跟踪文件、85 个 `TestAppJS*`；以后写新文件后按 `git ls-files '*_test.go' | wc -l` 与 `git ls-files '*_test.go' | xargs -n1 dirname | sort -u | wc -l` 更新，别沿用过时数字）。执行事实以当前代码为准；历史记录用于追溯，不用旧结果替代本轮验收。
+> **当前基线**：Go 1.26.10，全部包跑 `go build ./...` + `go test ./...`（2026-12-25 融合后计数：621 个 `*_test.go`、34 个测试包、926 个跟踪文件、85 个 `TestAppJS*`；以后写新文件后按 `git ls-files '*_test.go' | wc -l` 与 `git ls-files '*_test.go' | xargs -n1 dirname | sort -u | wc -l` 更新，别沿用过时数字）。执行事实以当前代码为准；历史记录用于追溯，不用旧结果替代本轮验收。
 
 ## 参考资料（references/）
 

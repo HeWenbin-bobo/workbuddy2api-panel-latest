@@ -6,6 +6,12 @@
 
 > 每轮改动/合并/验收的完整记录，**最新轮在最前**。新增一轮写在最上面；只记追溯需要的证据（提交号、取舍、验证数字、未覆盖项），长期规则写进上方各节与「踩过的坑」。
 
+> **12-25 融合轮②（同一分支 `feat/upstream-fusion-2026-12-24`，未合 main）**：
+> - **真 merge 上游**：`git fetch upstream` 后 upstream/main 从 `b5ca65c` 推进到 `11b661c`（1 个提交）：代理池支持 Cloudflare WARP 节点（`warp://`，进程内 wireguard-go + netstack 隧道；Cloudflare 匿名注册 `/reg` 生成 X25519 密钥；面板 `POST /panel/api/proxies/warp` +「添加 WARP」按钮；`warp.go` / `warp_test.go`；go.mod 新增 `golang.zx2c4.com/wireguard` 等依赖，二进制约 +4MB）。1 个冲突 `internal/proxypool/pool.go` 的 `New()` 字面量：本地 `leases/subCfg/subWake/lastCheckReq` 与 upstream `warps` 并存。语义核查：无新增 `.Nickname` 直读；撤销的号池分区关键词 0 命中；本地独占（SetRealmHold/hold401/AutoRepair/Distribute/lease/dropLease）仍在；transportLocked 的 warp 分支走本地 `handshake`（SetTLSOver）；Snapshot 把私钥从 URL 剥成 `password_set`。
+> - **参考仓巡查**：hub `ffbc29f`、yreidev `1fc0c6d`、3304711297 `87368e6`、TraeWorkAssistant `4a02b11`、yuechuya `91f12ab`、AgentHub `e1256b5`、cli2api `7c19a08` 均无新提交。
+> - **验收**：`wb-gonode:1.26` 下 `go build ./...`、`go vet ./...` 通过；`go test -count=1 -v ./...` **34 包 ok / 0 FAIL / 3098 PASS / 24 SKIP / 85 个 `TestAppJS*`**；`go test -race` 9 包 ok；隔离容器 `wb-smoke12`（mock 上游新增 `/v0a4005/reg` 响应 + `api.cloudflareclient.com` 指到 mock + 自签 CA + 真 Chrome Playwright）：原有 7 份脚本 136 条断言 + 新增 3 份 WARP 脚本 22 条断言（`e2e_warp` 9：按钮/注册/入库/URL 打码/password_set/无 64-hex 私钥泄漏；`e2e_warp_ui` 3：mock 403 时 toast 报错/不新增节点/按钮恢复；`e2e_warp_lifecycle` 10：按钮新增/行渲染/已设置密码/编辑弹窗 URL 预填打码且密码留空/删除后消失）**共 158 条断言全过、0 page JS 错误**；视觉截图确认「添加 WARP」按钮与 WARP 行无错位。**未验证**：WARP 隧道真实出网（容器内无法完成 WireGuard 握手，节点测活 health check timed out 属预期；upstream 提交有实跑记录 2401ms/出口 104.28.198.174）与 Cloudflare 真实注册（mock 代替）。
+> - **文档**：基线计数更新 926 跟踪文件 / 621 测试 / 34 测试包；`references/AGENTS-structure.md` 同步。
+
 > **12-25 补强轮（同一分支 `feat/upstream-fusion-2026-12-24`，未合 main；上游/参考仓无新提交）**：
 > - **巡查结论**：`git fetch upstream` 后 upstream/main 仍为 `b5ca65c`（已合，ahead 105 / behind 0）；参考仓 hub `ffbc29f`（v2.8.7）、yreidev `1fc0c6d`、3304711297 `87368e6`、TraeWorkAssistant `4a02b11`、yuechuya `91f12ab`、AgentHub `e1256b5`、cli2api `7c19a08` 均无新提交。从 TraeWorkAssistant 3.9.14/3.9.15（#289 / #299）借两项本仓确实缺的行为：
 > - **1) 全池模型限流 429 补标准 Retry-After**（借鉴 TraeWorkAssistant#289）：`internal/server/handler.go` 的 `modelBlockAllSoftRate` 分支（普通 429 模型限流、非 6004 配额）此前回 429 但不带 Retry-After，Agent CLI 等标准客户端按 429 状态码 1s 级重试；现按 `modelBlock.Until` 剩余秒数写头、封顶 `maxRetryAfterSec`（600s）。与 6004 配额分支刻意不发 Retry-After 的分流不冲突。测试 `internal/server/model_rate_test.go::TestSoftRateModelBlock429CarriesRetryAfter`（短冷却 120s / 长冷却封顶 600）。
