@@ -107,7 +107,7 @@ func normalizeModelName(obj map[string]any) {
 // 导出入口不注入 prompt_cache_key（保持既有公开语义）；生产路径由
 // client.prepareBody 调用 prepareBodyOpt 并传入 cache 参数。
 func PrepareBodyOptWithEffortsDefaultAndCaps(src []byte, sanitize bool, efforts map[string][]string, defaultEfforts map[string]string, maxOut map[string]int64) ([]byte, string) {
-	body, _, eff := prepareBodyOpt(src, sanitize, true, efforts, defaultEfforts, maxOut, "", nil, "", "", false, 0, "", "")
+	body, _, eff := prepareBodyOpt(src, sanitize, true, efforts, defaultEfforts, maxOut, "", nil, "", "", false, 0, "", "", "")
 	return body, eff
 }
 
@@ -117,7 +117,7 @@ func PrepareBodyOptWithEffortsDefaultAndCaps(src []byte, sanitize bool, efforts 
 // realm 用于 thinking.model_defaults 的 "realm:model" 精确匹配；policy 为 nil
 // 或未启用时与 …Caps 完全一致。
 func PrepareBodyOptWithEffortPolicy(src []byte, sanitize bool, efforts map[string][]string, defaultEfforts map[string]string, maxOut map[string]int64, realm string, policy *EffortPolicy) ([]byte, string) {
-	body, _, eff := prepareBodyOpt(src, sanitize, true, efforts, defaultEfforts, maxOut, realm, policy, "", "", false, 0, "", "")
+	body, _, eff := prepareBodyOpt(src, sanitize, true, efforts, defaultEfforts, maxOut, realm, policy, "", "", false, 0, "", "", "")
 	return body, eff
 }
 
@@ -128,8 +128,8 @@ func PrepareBodyOptWithEffortPolicy(src []byte, sanitize bool, efforts map[strin
 //   - requested 在 injectThinking 之前抓取，因此不含网关补的默认档——它回答
 //     「客户端到底发没发、发的哪一档」（issue #43/#18 的判别依据）；
 //   - effective 是降级后的出站档位，未携带/未知模型/未知档位 → ""。
-func prepareBodyOpt(src []byte, sanitize, brandGlobal bool, efforts map[string][]string, defaultEfforts map[string]string, maxOut map[string]int64, realm string, policy *EffortPolicy, cacheUID, cacheConversation string, injectCache bool, keepRounds int, convReqID, traceID string) ([]byte, string, string) {
-	return prepareBodyOptSess(src, sanitize, brandGlobal, efforts, defaultEfforts, maxOut, realm, policy, cacheUID, cacheConversation, injectCache, keepRounds, convReqID, traceID, nil)
+func prepareBodyOpt(src []byte, sanitize, brandGlobal bool, efforts map[string][]string, defaultEfforts map[string]string, maxOut map[string]int64, realm string, policy *EffortPolicy, cacheUID, cacheConversation string, injectCache bool, keepRounds int, convReqID, traceID, cliVersion string) ([]byte, string, string) {
+	return prepareBodyOptSessBudget(src, sanitize, brandGlobal, efforts, defaultEfforts, maxOut, realm, policy, cacheUID, cacheConversation, injectCache, keepRounds, 0, convReqID, traceID, nil, cliVersion)
 }
 
 // prepareBodyOptSess 同 prepareBodyOpt，另外带上请求级脱敏会话（issue #378 安全修复：
@@ -137,15 +137,16 @@ func prepareBodyOpt(src []byte, sanitize, brandGlobal bool, efforts map[string][
 // sess 为 nil 时仅做「出站替换」（用一次性临时会话登记，无人能还原）——导出辅助入口
 // 与不关心回复还原的内部探针走这条；生产 chat 路径由 ChatStreamContext 传入会话。
 func prepareBodyOptSess(src []byte, sanitize, brandGlobal bool, efforts map[string][]string, defaultEfforts map[string]string, maxOut map[string]int64, realm string, policy *EffortPolicy, cacheUID, cacheConversation string, injectCache bool, keepRounds int, convReqID, traceID string, sess *RedactSession) ([]byte, string, string) {
-	return prepareBodyOptSessBudget(src, sanitize, brandGlobal, efforts, defaultEfforts, maxOut, realm, policy, cacheUID, cacheConversation, injectCache, keepRounds, 0, convReqID, traceID, sess)
+	return prepareBodyOptSessBudget(src, sanitize, brandGlobal, efforts, defaultEfforts, maxOut, realm, policy, cacheUID, cacheConversation, injectCache, keepRounds, 0, convReqID, traceID, sess, "")
 }
 
-// prepareBodyOptSessBudget 在 prepareBodyOptSess 之上接入 prompt.token_budget：
+// prepareBodyOptSessBudget 在 prepareBodyOptSess 之上接入 prompt.token_budget 与 cliVersion：
 // tokenBudget>0 时在拍平后的 obj 上按估算 token 再裁一次历史（trimHistory 之后、
 // tool 配对之前：先按轮数裁，再按预算兜底；两者都只落在整轮边界上，tool 配对不被切开）。
 // 预算换算要读已补过 catalog 默认值的 max_tokens（injectCatalogMaxTokens 在上方已执行），
 // 所以这一步必须放在 trimHistory 之后。tokenBudget<=0 = 关闭（与没有这个功能完全一致）。
-func prepareBodyOptSessBudget(src []byte, sanitize, brandGlobal bool, efforts map[string][]string, defaultEfforts map[string]string, maxOut map[string]int64, realm string, policy *EffortPolicy, cacheUID, cacheConversation string, injectCache bool, keepRounds, tokenBudget int, convReqID, traceID string, sess *RedactSession) ([]byte, string, string) {
+// cliVersion 供 extra_vars.harnessMetadata.harnessVersion 用（上游 5.13.x 真机形态，空 = 不注入该字段）。
+func prepareBodyOptSessBudget(src []byte, sanitize, brandGlobal bool, efforts map[string][]string, defaultEfforts map[string]string, maxOut map[string]int64, realm string, policy *EffortPolicy, cacheUID, cacheConversation string, injectCache bool, keepRounds, tokenBudget int, convReqID, traceID string, sess *RedactSession, cliVersion string) ([]byte, string, string) {
 	if len(src) == 0 {
 		return src, "", ""
 	}
@@ -273,6 +274,10 @@ func prepareBodyOptSessBudget(src []byte, sanitize, brandGlobal bool, efforts ma
 			obj["prompt_cache_key"] = key
 		}
 	}
+	// 客户端形态字段（cache_retention / reasoning_summary / extra_vars）：
+	// 放在 effort 归一与 thinking 注入之后（reasoning_summary 的判据要看最终档位），
+	// 与序列化共用同一次 map（见 payload_extras.go）。
+	injectClientExtras(obj, cliVersion, cacheConversation, convReqID)
 	// 出站双向脱敏（issue #378）：messages 里的敏感值换成占位符（回复侧再由
 	// StreamHint / Aggregate 用**同一会话**换回原值）；未开启时零改写。
 	maskOutboundMessages(obj, sess)

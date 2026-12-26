@@ -108,6 +108,7 @@
     "client_name": "",
     "device_token": "",
     "device_token_file": "",
+    "_comment_device_token_file": "device_token_file：外部供给器（桌面端 SDK 等）持续写入的 device token 文件路径，1 分钟缓存，上限 1KB，文件优先（留空则走账号/全局配置）。留空（默认）= 不读文件；配置了文件路径且读到非空值时优先于每号 auth 文件的 device_token 与全局 upstream.device_token，读失败或为空才回落账号/全局静态值。",
     "passthrough_ip": false,
     "dump_dir": "",
     "dump_max_bytes": 0,

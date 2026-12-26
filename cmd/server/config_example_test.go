@@ -184,6 +184,12 @@ func TestConfigExampleIsValid(t *testing.T) {
 	if c.Prompt.TokenBudget != 0 || !strings.Contains(string(raw), `"token_budget"`) {
 		t.Error("prompt.token_budget 示例应存在且默认 0（关闭）")
 	}
+	// device_token_file 新语义（上游 364e667：文件优先 + 1 分钟缓存）必须在示例注释写明，
+	// 避免用户仍按旧的「5 分钟缓存兜底」理解。
+	if c.Upstream.DeviceTokenFile != "" || !strings.Contains(string(raw), `"device_token_file"`) ||
+		!strings.Contains(string(raw), `"_comment_device_token_file"`) || !strings.Contains(string(raw), "文件优先") {
+		t.Error("upstream.device_token_file 示例应存在且注释说明文件优先语义")
+	}
 }
 
 // TestConfigExampleCoversAllConfigKeys 示例必须把 Config 默认序列化出的每个键都写出来
