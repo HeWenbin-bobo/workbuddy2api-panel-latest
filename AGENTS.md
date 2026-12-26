@@ -19,7 +19,7 @@
 | 验证 / 起服务 / 跑测试 / 浏览器冒烟 / 远端部署 | `references/AGENTS-verification.md`（Docker、node、GOPROXY、Playwright/agent-browser 的具体命令与坑） |
 | 查某轮改了什么 / 验收数字 / 参考仓巡查结论 | `references/AGENTS-progress.md`（进度记录，最新轮在最前） |
 
-> **当前基线**：Go 1.26.10，全部包跑 `go build ./...` + `go test ./...`（2026-12-25 融合后计数：621 个 `*_test.go`、34 个测试包、926 个跟踪文件、85 个 `TestAppJS*`；以后写新文件后按 `git ls-files '*_test.go' | wc -l` 与 `git ls-files '*_test.go' | xargs -n1 dirname | sort -u | wc -l` 更新，别沿用过时数字）。执行事实以当前代码为准；历史记录用于追溯，不用旧结果替代本轮验收。
+> **当前基线**：Go 1.26.10，全部包跑 `go build ./...` + `go test ./...`（2026-12-27 融合后计数：634 个 `*_test.go`、34 个测试包、943 个跟踪文件、85 个 `TestAppJS*`；以后写新文件后按 `git ls-files '*_test.go' | wc -l` 与 `git ls-files '*_test.go' | xargs -n1 dirname | sort -u | wc -l` 更新，别沿用过时数字）。执行事实以当前代码为准；历史记录用于追溯，不用旧结果替代本轮验收。
 
 ## 参考资料（references/）
 
@@ -29,7 +29,7 @@
 |---|---|---|
 | `references/AGENTS-structure.md` | 项目结构速查（命令入口 / 核心包 / 脚本与 CI）、文件分类与仓库整洁、账号文件命名约定 | 找目录、判断文件该放哪、改账号文件命名 |
 | `references/AGENTS-verification.md` | 验证与验收（Docker 测试、起真实二进制冒烟、浏览器 E2E、协议验收、远端部署与 QwenPaw 通道） | 跑测试、起服务、做浏览器冒烟、远端部署 |
-| `references/AGENTS-pitfalls.md` | 踩过的坑 1–47（编号稳定，不重排，新增从 48 起） | 排查 / 回写历史缺陷教训 |
+| `references/AGENTS-pitfalls.md` | 踩过的坑 1–50（编号稳定，不重排，新增从 51 起） | 排查 / 回写历史缺陷教训 |
 | `references/AGENTS-progress.md` | 进度记录（各轮改动 / 合并 / 验收记录，最新轮在最前） | 追溯某轮改了什么、验收数字、参考仓巡查结论 |
 
 > 这些文件都是 `AGENTS.md` 的从属材料：与 `AGENTS.md` 冲突时以 `AGENTS.md` 为准；改 `AGENTS.md` 的规则时记得同步检查对应 references 文件。
@@ -61,10 +61,17 @@
 - 媒体保留线 / 出站字段清理 / 异常收尾 / 裸 500 不 `NoteError` / `WWW-Authenticate` 诊断头等 12-16 批次（提交 `3cd9f52`）。
 - 12-17 融合批次：托管 web_search 开关 `features.hosted_web_search_enabled`（上游 `13f2f63` / #396）、事件页 off 说明与推理筛选（`cc8fb0c` / #393）、到期提醒三档（PR #385）、账号池多选批量暂停/恢复（PR #386 + `b242c71` 列序）、出站 prompt 双向脱敏（`a3123b8` / #378，`internal/upstream/redact.go`）；对照 hub #163 补 `/v1/responses` 标准历史项兼容（`function` role、`reasoning_text`/`refusal`）；对照 hub #158 给 `NoteModelCost` 加单次 credit 异常值上限（>5000 忽略）。**B1 调研结论（不改代码）**：`3304711297/workbuddy2api` 的 12 项审计缺陷对本仓无新增可移植项（B-02 分域连坐已按 realm 实现、B-03 11140 rate-limiting 已落 softRate、B-04/B-06 对应机制本仓不存在或已用 `time.Time` 统一）；`bluechonk/modelmux` #472 的「连接层失败不计账号连败」本仓已由 `egress.go` 出口级归因覆盖；其「睡眠唤醒跳一轮」只对本地常驻桌面进程有意义，本仓余额刷新 ticker 在服务端/容器部署下不适用（仅 Windows 桌面场景可后续考虑）。
 - 12-25 批次：对照 `smart-open/TraeWorkAssistant`（3.9.14/3.9.15，issue #289 / #299）吸收两项——全池模型限流 429 补标准 `Retry-After`（`internal/server/handler.go` 的 `modelBlockAllSoftRate` 分支，封顶 `maxRetryAfterSec`，测试 `TestSoftRateModelBlock429CarriesRetryAfter`）；上游 400 + code 4001 `param is invalid` 归请求级参数错误（`internal/upstream/client.go` Classify 400 分支 `hasBusinessCode(body,"4001") → ErrBadParams` + `hint.go` `frameRequestCodes` 加 `4001`，测试 `bad_params_4001_test.go`）。未搬 TraeWorkAssistant #299 的「空/缺 messages 本地 400」（本仓 87 处测试用 `"messages":[]` 夹具，且上游 4001/11133 已有 fail-fast 兜底）。上游 12-25 的 `11b661c` 代理池 WARP 节点（`warp://`，wireguard-go 隧道，`internal/proxypool/warp.go`）已随 merge 合入。
+- 12-27 批次（在 `fix/sticky-mru-failover` 分支，随上游 `364e667` 合入一并吸收）：
+  - yreidev `068ee51` 残余点：响应头前客户端断连 / 伪流式聚合客户端取消不再 `Demote` 粘性绑定（改 `failKeepBinding`），测试 `cancel_keep_sticky_test.go`。
+  - hub `9ac1ad8` 补充上游 `payload_extras.go`：显式 `thinking.type=disabled` 或 `off`/`disabled`/`disable` 时不注入 `reasoning_summary`（保留上游官方抓包 `reasoning_effort:"none"` 仍带 summary 的口径），测试 `borrowed_fixes_test.go`。
+  - CLIProxyAPI `f0e334a` 子集：`normalizeToolParameters` / `normalizeSchemaTree` 的 `type` 支持 `"OBJECT"`/`"STRING"` 等大小写归一为小写，防 Protobuf/Gemini 风格工具 schema 撞 11129。
+  - yreidev `fd352dc`：出站 chat body 统一 `marshalJSONNoEscape`（`SetEscapeHTML(false)`），不再把 `<`/`>`/`&` 撑成 6 字节 `\uXXXX`，对齐官方 `JSON.stringify`。
+  - 对照后明确不吸收：hub `9ac1ad8` 跳过 `task_type=auto` 的 accept（本仓 `tasksweep` 本来就不跑行为链任务，在 autotask 跳过 accept 会卡死 `first_buddy` 前置解锁）；yreidev `9821e4a` 换号按账号重派生显式 `conversationId`/轮级/trace ID（反转本仓 issue #35 刻意保留的「换号同一轮级聚合 ID」契约，且对方未做真机在线回归）；`stripToolCallNames` `lastKey` 改造（会动既有签名与契约测试，收益不明确）。
 
 > 每轮「参考仓巡查」的逐项对照结论（吸收了什么 / 为什么不搬）见各轮 commit message（`git log --grep=参考仓巡查`）；本节只列**已吸收/已对照**的能力入口。
 
 **吸收纪律**：hub 的实现是 Python/另一套架构，吸收时**按本仓 Go 架构重写并补回归测试**，不直接搬运；引用处写明 hub 的 issue/PR 号或文件名便于追溯。新增「参考上游」只在 `AutoBot.yml` 的 `repos` 清单里登记，**不**新增 git remote（`upstream` 只指向 `misakano7545/workbuddy2api-panel`，避免 `git fetch upstream` 拉错仓）。 `smart-open/TraeWorkAssistant` 等其它参考仓同样只读对照、只登记在 `AutoBot.yml` 的 `repos` 清单。
+
 
 ## Git / GitHub 协作规则
 
@@ -224,18 +231,29 @@ AutoBot（`scripts/autobot.py` + `AutoBot.yml` + `.github/workflows/autobot.yml`
 
 ### 发布历史（Release body 必须写清每次做了什么）
 
-**每次 Release 都必须有 history 正文**，写清楚这次发版包含什么——不能留空 body。上游两种形态都可以参考：
+**每次 Release 都必须有 history 正文**，写清楚这次发版包含什么——不能留空 body，也不能只有一行链接。
 
-1. **自动生成（默认，上游多数版本用）**：工作流 `gh release create "v${VERSION}" dist/*.zip --title "v${VERSION}" --generate-notes` 生成
+> **反面教材（上游实测踩坑，2026-12-27 核查）**：上游最近发布的 `v2026.12.25.2259` 和 `v2026.12.6.812`，body **只有一行 `**Full Changelog**: ...` 链接，没有任何改动条目**。原因是 `--generate-notes` 按「上一标签以来合入的 PR」生成条目——若区间内全是直接 push 的提交（没有 PR），GitHub 就只吐一行 Full Changelog。本仓工作流 `binaries.yml` 已在 `gh release create --generate-notes` 后加了兜底：**正文没有项目符号改动条目时，自动用 `<上一标签>..<当前标签>` 的 `git log` 补写中文 `## 本次发版包含` 正文并回读核对**，所以这条规则在本仓有 CI 执行端，不是靠口头约定。
+
+上游两种参考形态都可以接受（本仓发版统一走工作流兜底 + 视需要人工润色）：
+
+1. **自动生成（有 PR 条目时默认即合格）**：工作流 `gh release create "v${VERSION}" dist/*.zip --title "v${VERSION}" --generate-notes` 生成
    - `## What's Changed` + 逐条 `* <提交/PR 标题> by @<作者> in <PR 链接>`
    - 可选 `## New Contributors`
    - 结尾 `**Full Changelog**: https://github.com/<owner>/<repo>/compare/<上一标签>...<当前标签>`
    - 发布前确认上一标签以来确实有提交（`git log --oneline <上一标签>..HEAD`），否则说明这是误发/重发
-2. **手写中文（上游部分版本用，如 `v2026.11.29.1052`）**：`## 本次发版包含`，按 `### 新增` / `### 修复` / `### 验证` 分节，逐条写清改动点、涉及模块与验证方式。补写/改写用：
+2. **手写中文（推荐在本仓 PR/直推混杂时补充，上游部分版本也用，如 `v2026.11.29.1052`）**：`## 本次发版包含`，按 `### 新增` / `### 修复` / `### 验证` 分节，逐条写清改动点、涉及模块与验证方式（若本次含上游合并，写明合到上游哪个提交、吸收了哪些参考仓能力、跑过哪些测试）。补写/改写用：
    ```bash
-   gh release edit "v$VERSION" --notes-file release-notes.md
+   gh release edit "v$VERSION" --title "v$VERSION" --notes-file release-notes.md
+   # 回读核对非空且有改动条目（不许只改不验）：
+   gh release view "v$VERSION" --json tagName,name,body
    ```
-   新建时也可以 `--notes-file` 替代 `--generate-notes`（两者都行，但正文不能空）。
+   新建时也可以 `--notes-file` 替代 `--generate-notes`（两者都行，但正文必须含具体改动条目）。
+
+**每次发版后必做的核对清单**（缺一项都不算发完）：
+- 标签与 Release 标题严格相同，格式为 `v<上海日期>.<上海时分>`（不补零），未打 `v1.x`；
+- `gh release view "v$VERSION" --json body` 回读 body **非空且至少含一条改动说明**，不能只有 `**Full Changelog**` 链接；
+- 若用中文 history，正文写清本次合入了哪些上游提交 / 本仓自有功能与修复、关键验证结论。
 
 ### 打标签
 

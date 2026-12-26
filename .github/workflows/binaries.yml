@@ -21,6 +21,9 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # 发版兜底 history 需要 <上一标签>..HEAD 的提交列表；浅克隆只有 1 个提交。
+          fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
@@ -109,4 +112,50 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "v${VERSION}" dist/*.zip --title "v${VERSION}" --generate-notes
+        run: |
+          set -euo pipefail
+          # 命名沿用上游 releases 规则：标签与标题同名（v<上海日期>.<上海时分>，不补零）。
+          # body 必须有 history 写清这次做了什么：--generate-notes 依赖上一 release 以来的
+          # PR；若区间内全是直推提交（无 PR），GitHub 只会生成一行 **Full Changelog** 链接
+          #（上游 v2026.12.25.2259 / v2026.12.6.812 即此形态），等于没有 history。
+          gh release create "v${VERSION}" dist/*.zip --title "v${VERSION}" --generate-notes
+          python3 - <<'PYEOF'
+          import json, os, subprocess, sys
+
+          tag = f"v{os.environ['VERSION']}"
+          repo = os.environ["GITHUB_REPOSITORY"]
+
+          def run(*args):
+              return subprocess.check_output(args, text=True).strip()
+
+          body = json.loads(run("gh", "api", f"repos/{repo}/releases/tags/{tag}")).get("body") or ""
+          # 有效改动条目：带 `- ` 或 `* ` 的项目符号行（Full Changelog 那行不算）。
+          bullets = [l for l in body.splitlines() if l.strip().startswith(("- ", "* "))]
+          if bullets:
+              print(f"release notes 已有 {len(bullets)} 条改动条目，无需兜底")
+              sys.exit(0)
+
+          # 兜底：取上一 v* 标签到当前标签之间的提交写中文 history，仍写不全则判红不发空壳。
+          tags = [t for t in run("git", "tag", "--list", "v*", "--sort=-version:refname").splitlines() if t != tag]
+          prev = tags[0] if tags else ""
+          rng = f"{prev}..{tag}" if prev else tag
+          subjects = [l for l in run("git", "log", "--pretty=format:- %s (%h)", rng).splitlines() if l.strip()]
+          if not subjects:
+              raise SystemExit(f"{rng} 区间内没有提交，拒绝发布空 history 的 Release")
+          lines = ["## 本次发版包含", ""]
+          if prev:
+              lines.append(f"区间：`{prev}..{tag}`（共 {len(subjects)} 个提交）")
+          else:
+              lines.append(f"首个标签，包含当前分支全部 {len(subjects)} 个提交")
+          lines += ["", "### 提交记录（自动兜底生成）", ""] + subjects + [""]
+          lines.append(f"**Full Changelog**: https://github.com/{repo}/compare/{prev + '...' if prev else ''}{tag}")
+          with open("release-notes.md", "w", encoding="utf-8") as f:
+              f.write("\n".join(lines) + "\n")
+          run("gh", "release", "edit", tag, "--title", tag, "--notes-file", "release-notes.md")
+
+          # 回读核对：body 非空且确实含改动条目。
+          after = json.loads(run("gh", "api", f"repos/{repo}/releases/tags/{tag}")).get("body") or ""
+          if not any(l.strip().startswith(("- ", "* ")) for l in after.splitlines()):
+              raise SystemExit("回读 Release body 仍无改动条目")
+          print(f"已补写 history（{len(subjects)} 个提交）并回读核对通过")
+          PYEOF

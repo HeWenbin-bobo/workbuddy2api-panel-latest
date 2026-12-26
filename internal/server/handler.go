@@ -2716,7 +2716,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// 白打上游。真传输抖动（ctx 未取消）照旧计罚。
 			if r.Context().Err() != nil {
 				st.outcome = reqlog.OutcomeInterrupted
-				fail(acct.UID)
+				failKeepBinding(acct.UID) // 客户端取消不是账号过错：只释放租约，不解绑粘性暖号（对照 yreidev 068ee51）
 				break
 			}
 			// 出口级归因（egress.go）：走到这里的传输层失败**只可能**是直连路径
@@ -3482,8 +3482,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 				st.status = http.StatusServiceUnavailable
 				st.outcome = reqlog.OutcomeStreamError
 				lastErr = aerr
-				fail(acct.UID)
 				if r.Context().Err() != nil {
+					failKeepBinding(acct.UID) // 客户端取消：保留粘性绑定与前缀缓存槽
 					st.status = 499
 					st.outcome = reqlog.OutcomeInterrupted
 					break

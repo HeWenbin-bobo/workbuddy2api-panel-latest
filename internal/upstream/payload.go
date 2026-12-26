@@ -5,6 +5,7 @@
 package upstream
 
 import (
+	"bytes"
 	"encoding/json"
 	"log"
 	"math"
@@ -14,6 +15,20 @@ import (
 	"sync/atomic"
 	"unicode"
 )
+
+// marshalJSONNoEscape 序列化 JSON 但不把 < > & 转义成 \u003c 等（对齐官方客户端的
+// JSON.stringify 形态；借鉴 yreidev fd352dc：含代码/比较符的长上下文开启 HTML 转义
+// 会被撑大约 30% 字节，纯增上传体积与延迟，JSON 语义完全不变）。末尾 Encoder 自带
+// 换行须 trim 掉，保证字节紧凑。
+func marshalJSONNoEscape(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimRight(buf.Bytes(), "\n"), nil
+}
 
 // reuEscape JS 的 \uXXXX / \u{XXXX} 转义（RE2 没有 \u，只有 \x{...}）。
 var reuEscape = regexp.MustCompile(`\\u\{([0-9a-fA-F]{1,6})\}|\\u([0-9a-fA-F]{4})`)
@@ -281,7 +296,7 @@ func prepareBodyOptSessBudget(src []byte, sanitize, brandGlobal bool, efforts ma
 	// 出站双向脱敏（issue #378）：messages 里的敏感值换成占位符（回复侧再由
 	// StreamHint / Aggregate 用**同一会话**换回原值）；未开启时零改写。
 	maskOutboundMessages(obj, sess)
-	out, err := json.Marshal(obj)
+	out, err := marshalJSONNoEscape(obj)
 	if err != nil {
 		return src, requested, effort
 	}
@@ -507,7 +522,7 @@ func TrimToTokenBudget(body []byte, limit int) ([]byte, bool) {
 	if !trimToTokenBudget(obj, limit) {
 		return body, false
 	}
-	out, err := json.Marshal(obj)
+	out, err := marshalJSONNoEscape(obj)
 	if err != nil {
 		return body, false
 	}
@@ -919,7 +934,7 @@ func ensureConsoleSystem(body []byte) []byte {
 		}
 	}
 	obj["messages"] = append([]any{map[string]any{"role": "system", "content": consoleSystemFallback}}, msgs...)
-	out, err := json.Marshal(obj)
+	out, err := marshalJSONNoEscape(obj)
 	if err != nil {
 		return body
 	}
@@ -1104,17 +1119,17 @@ func normalizeToolParameters(node any) any {
 		params["type"] = "object"
 	} else {
 		switch strings.ToLower(strings.TrimSpace(t)) {
-		case "str":
+		case "str", "string":
 			params["type"] = "string"
-		case "int":
+		case "int", "integer":
 			params["type"] = "integer"
-		case "float":
+		case "float", "number":
 			params["type"] = "number"
-		case "bool":
+		case "bool", "boolean":
 			params["type"] = "boolean"
-		case "dict":
+		case "dict", "object":
 			params["type"] = "object"
-		case "list":
+		case "list", "array":
 			params["type"] = "array"
 		}
 	}
@@ -1285,17 +1300,17 @@ func normalizeSchemaTree(node any) {
 		// 2. 类型别名归一化
 		if t, ok := n["type"].(string); ok {
 			switch strings.ToLower(strings.TrimSpace(t)) {
-			case "str":
+			case "str", "string":
 				n["type"] = "string"
-			case "int":
+			case "int", "integer":
 				n["type"] = "integer"
-			case "float":
+			case "float", "number":
 				n["type"] = "number"
-			case "bool":
+			case "bool", "boolean":
 				n["type"] = "boolean"
-			case "dict":
+			case "dict", "object":
 				n["type"] = "object"
-			case "list":
+			case "list", "array":
 				n["type"] = "array"
 			case "":
 				if _, hasProps := n["properties"]; hasProps {

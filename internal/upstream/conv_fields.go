@@ -49,7 +49,7 @@ func injectConversationFields(body []byte, convReqID string) []byte {
 	if !injectConversationFieldsObj(obj, convReqID, "") {
 		return body
 	}
-	out, err := json.Marshal(obj)
+	out, err := marshalJSONNoEscape(obj)
 	if err != nil {
 		return body
 	}

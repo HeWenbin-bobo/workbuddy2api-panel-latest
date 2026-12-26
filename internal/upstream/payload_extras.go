@@ -85,8 +85,22 @@ func injectClientExtras(obj map[string]any, cliVersion, convKey, convReqID strin
 // 所以照样写 summary；本网关对关闭态会把 reasoning_effort 删掉并写 thinking.type=disabled，
 // 此时不补 summary 才自洽（关思考的请求不该再要推理摘要）。
 func reasoningRequested(obj map[string]any) bool {
+	// 显式关闭优先（借鉴 hub 9ac1ad8 补充）：thinking.type=disabled 是明确的关思考指令，
+	// 不能被残留的 reasoning_effort 字符串（或 reasoning.effort）反向开启推理摘要。
+	// 注意与官方抓包「reasoning_effort:"none" 但 thinking 未禁用时带 summary」区分：
+	// 官方客户端发 "none" 且不带 thinking.disabled 时仍走下面的字符串判据（上游
+	// payload_extras_test.go 已钉），只对显式 thinking.disabled 与 off/disabled 关闭词短路。
+	if th, ok := obj["thinking"].(map[string]any); ok {
+		if typ, _ := th["type"].(string); strings.EqualFold(strings.TrimSpace(typ), "disabled") {
+			return false
+		}
+	}
 	for _, k := range []string{"reasoning_effort", "reasoningEffort"} {
-		if _, ok := obj[k].(string); ok {
+		if v, ok := obj[k].(string); ok {
+			switch strings.ToLower(strings.TrimSpace(v)) {
+			case "off", "disabled", "disable":
+				return false
+			}
 			return true
 		}
 	}
