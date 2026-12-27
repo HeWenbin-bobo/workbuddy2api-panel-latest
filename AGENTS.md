@@ -29,7 +29,7 @@
 |---|---|---|
 | `references/AGENTS-structure.md` | 项目结构速查（命令入口 / 核心包 / 脚本与 CI）、文件分类与仓库整洁、账号文件命名约定 | 找目录、判断文件该放哪、改账号文件命名 |
 | `references/AGENTS-verification.md` | 验证与验收（Docker 测试、起真实二进制冒烟、浏览器 E2E、协议验收、远端部署与 QwenPaw 通道） | 跑测试、起服务、做浏览器冒烟、远端部署 |
-| `references/AGENTS-pitfalls.md` | 踩过的坑 1–50（编号稳定，不重排，新增从 51 起） | 排查 / 回写历史缺陷教训 |
+| `references/AGENTS-pitfalls.md` | 踩过的坑 1–51（编号稳定，不重排，新增从 52 起） | 排查 / 回写历史缺陷教训 |
 | `references/AGENTS-progress.md` | 进度记录（各轮改动 / 合并 / 验收记录，最新轮在最前） | 追溯某轮改了什么、验收数字、参考仓巡查结论 |
 
 > 这些文件都是 `AGENTS.md` 的从属材料：与 `AGENTS.md` 冲突时以 `AGENTS.md` 为准；改 `AGENTS.md` 的规则时记得同步检查对应 references 文件。

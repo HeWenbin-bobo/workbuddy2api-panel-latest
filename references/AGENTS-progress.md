@@ -6,6 +6,11 @@
 
 > 每轮改动/合并/验收的完整记录，**最新轮在最前**。新增一轮写在最上面；只记追溯需要的证据（提交号、取舍、验证数字、未覆盖项），长期规则写进上方各节与「踩过的坑」。
 
+> **12-27 收尾轮（保存进度 / 整理文件 / 文档回写 / 合回 main 并 push origin；分支 `fix/sticky-mru-failover`）**：
+> - **修复踩坑文件漏恢复**：上一轮拆 merge 提交时 `git checkout HEAD -- references/AGENTS-pitfalls.md` 把踩坑 49、50 正文一并回滚，而 `AGENTS.md` 已写「1–50」。本轮补回 49（merge 语义冲突 / `sh` 不支持 `$PIPESTATUS` / Python `open(wb)` 截断恢复 / 注释同步）与 50（`--generate-notes` 无 PR 只出链接及 CI 兜底），新增 51（E2E 中文编码、`/v3/config` mock、代理池无健康节点拦截、`GET /panel/api/config` 包壳、选择器与 `git checkout` 临时还原后核对），下一条编号改为 52，`AGENTS.md` 同步为 1–51。
+> - **规则确认与文件整理**：确认 `AGENTS.md`「提交与分支」保留「每次 commit 都要写详细到底做了什么」（详细中文 body + `Co-Authored-By: Claude Opus 5`）及发版命名 / history 规则；根目录仍只有 16 个受跟踪文件 + `references/` + 被忽略的 `.idea/`/`.omc/`/`.remember/`，无子目录 `.omc`、`__pycache__`、`.playwright-mcp`，`.omc` 内无临时备份残留；`go mod tidy -diff` 无差异。
+> - **基线与验证**：跟踪文件 943、`*_test.go` 634、测试包 34、`TestAppJS*` 85（与基线一致，本轮仅改 3 个 md 文件、未改任何 Go/配置/工作流代码）；最终代码树全量验证（build/vet/`-race`/4071 PASS/0 FAIL/85 TestAppJS/Playwright 60 断言）均已在 `99fb176` 通过。经用户明确授权 commit → `git switch main` → `git merge --ff-only fix/sticky-mru-failover` → `git push origin main`（只推 `origin`）。
+
 > **12-27 融合轮（分支 `fix/sticky-mru-failover`；merge 提交 `9adb627` + 紧随的借鉴/发版规则提交）**：
 > - **分支既有 2 笔**：`54e39db` 请求内换号重试优先回会话 MRU 暖号（`CandidatesForModel`）；`536e5f2` chat 出站 gzip 被拒时自动去压缩同号原地重发一次（成功才写 30min `gzipSkip` 记忆）。
 > - **上游真 merge `9adb627`**：合入 `11b661c..364e667`（8 个提交，对应标签后 `v2026.12.25.2259`）：CN 5.13.2 / GL 5.13.4 头族与 chat UA 两版驼峰、RPC 全链路 X-Device-Token、payload 客户端字段 `cache_retention`/`reasoning_summary`/`extra_vars`（`payload_extras.go`）、流尾工具参数半截 JSON 记 interrupted、并发网关 401 合并（`gateway401.go`）、非流式/伪流式异常 finish_reason 与 outcome 记账、覆盖导入保留本地备注、`device_token_file` 文件优先 + 1min 缓存。13 个冲突文件全部解完；保留本地 `RedactSession`（`sess`）与 `prompt.token_budget` 三层包装并串上上游 `cliVersion`；上游日志里 `acct.Nickname` 直读改 `NicknameValue()`；`gw401` 与本地 `hold401` 互补。上游未新增配置键，`config.example.json` 补 `_comment_device_token_file` 与测试断言，并修正 `client.go` 字段注释漂移。

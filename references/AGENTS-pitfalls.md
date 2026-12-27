@@ -1,10 +1,10 @@
 # AGENTS 参考资料：踩过的坑（Bug 教训，勿重蹈）
 
-> 本文件从 `AGENTS.md` 拆出（2026-12-24）。**排查 / 回写历史缺陷教训时读这里**；编号是历史交叉引用的稳定标识，不因整理而重排，新增从最大编号 +1 开始（当前下一条为 49）。
+> 本文件从 `AGENTS.md` 拆出（2026-12-24）。**排查 / 回写历史缺陷教训时读这里**；编号是历史交叉引用的稳定标识，不因整理而重排，新增从最大编号 +1 开始（当前下一条为 52）。
 
 ## 踩过的坑（Bug 教训，勿重蹈）
 
-> 编号是历史交叉引用的稳定标识，不因整理而重排。新增教训从当前最大编号 +1 开始（当前下一条为 49）。按函数名、提交号或错误文本全文检索。
+> 编号是历史交叉引用的稳定标识，不因整理而重排。新增教训从当前最大编号 +1 开始（当前下一条为 52）。按函数名、提交号或错误文本全文检索。
 >
 > **分段索引**（按编号查主题）：
 >
@@ -45,6 +45,9 @@
 > | 46 | 积分闸门只看当前余额被并发/大请求穿透（预估扣费 + 在途占用 + 同锁原子选号占住） |
 > | 47 | 改了需重启的配置键必须进 restartRequiredFields + 分叉分支融合后在同一棵树重验 + E2E 夹具不写死绝对日期 |
 > | 48 | WARP 节点 E2E（mock 注册 + 私钥打码 + 失败路径）/ 上游 4001 与 429 Retry-After 借鉴 / 收尾清理 .omc/tmp |
+> | 49 | 真 merge 5.13.x 语义冲突与执行端脚本验证（sh PIPESTATUS / open(wb) 截断 / cliVersion 透传） |
+> | 50 | Release --generate-notes 无 PR 时只有链接——CI 兜底补写 git log 并回读核对 |
+> | 51 | 浏览器 E2E 选择器与中文编码、git checkout 临时还原后必须核对恢复 |
 
 1. **签到判据两处漂移**（`f6c4a45`）：面板登录入口的签到判据没对齐 `SupportsPersonalGrowth`，同一账号「能不能签到」在 UI 显示和实际执行不一致。**凡「某账号该不该做某事」的判据，只许一份实现，UI 与引擎必须同源。**
 
@@ -149,3 +152,9 @@
 47. **「改了需重启」的配置键必须同时进 `restartRequiredFields`，且分叉分支融合后要在同一棵树上重验**（2026-12-23/24，`6670786`/`5078fba`）：① 上游 22afd9d 给 `panel.path` 的注释写明「改了需重启」，但只做了 normalize 与启动装配，没列进 `restartRequiredFields`——面板保存会报「已保存并立即生效」而实际访问路径没变（静默半生效，同族踩坑 2/18/19）。合并上游新增配置键时，凡「只在装配期读、没有热改入口」的字段逐项对照 `restartRequiredFields` 补齐并加断言（本轮补 `changed("panel.path", ...)` + `TestRestartRequiredIncludesAllAssemblyFields`）。② 两条各自验证过的分支（上游融合分支 + credit-guard 修复分支）真正 merge 后，`handler.go` 的选号路径同时被两边改过——文本自动合并零冲突不代表语义正确，融合后必须在新树上重跑 build/vet/全量测试/-race/真 Chrome E2E（本轮融合后 33 包 ok/3031 PASS/-race 6 包/526 断言全绿才确认）。③ E2E 夹具不要写死绝对日期：种子行固定 2026-12-23，跨天后「今天」预设只剩当日实时行，断言 `>=12` 失败——按「>0 且 <= 全量」或按相对日期写，否则测试会在第二天无故变红（同族踩坑 16 判据时效）。
 
 48. **WARP 节点 E2E 与 12-25 借鉴两处的验证口径**（2026-12-25，`65b6a32` / `9e752bc`）：① 上游 `11b661c` 的 `warp://` 节点在隔离容器里无法完成 WireGuard 握手（测活 `health check timed out` 属预期），E2E 只验「注册→入库→URL 打码（`warp://172.16.0.2@162.159.192.6:2408`，私钥剥成 `password_set=true`）→编辑弹窗 URL 预填打码且密码留空→删除」链路；Cloudflare 注册用 mock 的 `/v0a4005/reg` 响应代替（需把 `api.cloudflareclient.com` 也写进容器 `/etc/hosts` 并加入自签 CA 的 SAN——第一次漏写 hosts 导致真实请求打到 Cloudflare 注册出 `162.159.192.7`，发现后删除该节点重来）。② 上游 400 + code 4001「param is invalid」归 `ErrBadParams` 必须同时登记 HTTP `Classify` 400 分支（`hasBusinessCode(body,"4001")`，避免 `40012` 前缀误伤）与 `hint.go` 的 `frameRequestCodes`（首帧 error 帧路径），只改一处会出现「HTTP 400 一次失败即停、流式首帧仍轮转」的分裂；实测 mock 注入 4001 后网关只打 1 次上游、两号均未罚。③ 全池模型限流 429（`modelBlockAllSoftRate` 分支）补 `Retry-After` 要按 `modelBlock.Until` 剩余秒数算并封顶 `maxRetryAfterSec`（600s），且不能碰 6004 配额分支「刻意不发头」的既有分流（`TestChatModelQuotaLockedReturns429` 会钉住）。④ 收尾清理：`.omc/tmp/` 里的历史合并草稿（`agents_patch.diff`/`new_merge_msg.txt`）与 `%TEMP%` 下 `e2e_*.out`/`fin_e2e_*.out` 属一次性产物，按「先看清再处理」删掉；`scripts/__pycache__`、`.playwright-mcp/` 不存在。
+
+49. **真 merge 上游 5.13.x 头集批次的语义冲突与执行端脚本验证**（2026-12-27，`9adb627` / `99fb176`）：① `payload.go` 上游加 `cliVersion` 参数而本地有 `prepareBodyOptSess` / `prepareBodyOptSessBudget` 包装——保留本地三层包装并把 `cliVersion` 透传到底层 `injectClientExtras`；`handler.go` 上游新代码直读 `acct.Nickname` 改回 `NicknameValue()`；`cn_contract_test.go` 取上游移除 `x-codebuddy-request` 的新头集。② 容器 `sh` 不支持 `$PIPESTATUS`（报 `Bad substitution`），不要用 `cmd | tail` 判成败，直接 `go build ./...` 看退出码。③ **Python `open(p,"wb")` 先截断文件**：后续 `.write` 抛 `TypeError` 会把源码清成 0 字节——必须在内存里全部转换完再一次性写入；误清空且已 `git add` 过的可用 `git show :<path>` 从索引恢复（配合管道传内容，注意 Windows Python 读 `/tmp` 与 Git Bash `/tmp` 不是同一处）。④ 上游改 `device_token_file` 语义为文件优先后，`client.go` 字段注释不会自动更新，要同步修注释，否则 `_comment_device_token_file` 与代码注释口径漂移。
+
+50. **`--generate-notes` 在区间内全是直推提交（无 PR）时只生成一行链接，等于没有 history**（2026-12-27）：上游 `v2026.12.25.2259` 和 `v2026.12.6.812` 的 body 只有一行 `**Full Changelog**: ...`。修法：`.github/workflows/binaries.yml` 的 `actions/checkout` 加 `fetch-depth: 0`，`gh release create --generate-notes` 后用 Python 统计 `- ` / `* ` 项目符号条目；没有则用 `git tag --list "v*" --sort=-version:refname` 找上一标签，取 `<prev>..<tag>` 的 `git log --pretty=format:"- %s (%h)"` 补写 `## 本次发版包含` 正文，`gh release edit` 后**回读 body 再核一次**；区间内零提交直接 `exit 1` 判红（不假绿）。`cmd/server/release_workflow_test.go` 用假 `gh`（`api` 子命令用 python 返回 JSON `{"body":...}`）+ 临时 git 仓实跑「有 PR 不动 / 纯直推补写 / 空区间判红」三条分支。写「规则」时必须同时有 CI/测试执行端。
+
+51. **浏览器 E2E 夹具/选择器口径与临时还原核对**（2026-12-27，Playwright 60/60 断言轮）：① Git Bash `curl -d` 内联中文按 GBK 编码发出导致后端存乱码——改 Python `urllib` 发 UTF-8（同族踩坑 25）。② mock `/v3/config` 的 `data` 必须带 `agents: [{"name":"cli","models":[...]}]`，否则上游拉模型报 `no cli agent models found`；账号文件必须命名 `workbuddy*.json`（`LoadDir` 只匹配这个前缀）。③ 代理池提前导入未监听的节点会让账号出站报 `proxy route: no healthy proxy available`（池中有节点但无可用节点即拦截）——代理池视图放到其余视图之后测并测完删节点。④ `GET /panel/api/config` 返回外层包 `{config:{...}}`，而 POST 收裸配置对象（与踩坑 37② 同源，读写两侧不对称）。⑤ 选择器：分组下拉 `#accGroupFilter` 用 `value`（组名）选，`label` 带 ` (2)` 计数后缀；`#proxyAdd` 打开的是批量导入面板 `#proxyImportPanel`，`#proxyEditor` 由行内 `button[data-proxy-action="edit"]` 打开；`renderBalanceChart` 入参为 `[{uid, nickname, points:[{t:秒, c:余额}]}]`。⑥ **拆提交用 `git checkout HEAD -- <files>` 临时还原文件后，必须回读核对最终内容**：本轮拆 merge 提交时把 `AGENTS-pitfalls.md` 连踩坑 49–50 一起回滚掉，后续只改了「下一条为 51」字符串没生效（原文是 49），直到收尾 grep 才发现 49–50 正文缺失而 `AGENTS.md` 已写 `1–50`。改计数/编号类字符串用断言替换次数（`assert s.count(old)==n`），替换数为 0 立即报错。
