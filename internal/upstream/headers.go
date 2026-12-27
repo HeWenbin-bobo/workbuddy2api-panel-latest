@@ -59,8 +59,8 @@ const (
 	// （app.asar 的 proxy-env2 registerOutboundHeaderProvider），对产品 endpoint
 	// 追加 X-Client-Version / X-Client-Platform / X-Client-Product，以及来自 Turing SDK
 	// 的 X-Device-Token。三个 X-Client-* 两侧都发、只有产品段按 realm 分叉，见
-	// injectClientIdentityHeaders；X-Device-Token 也两侧都发（5.13.2/5.13.4 真机 RPC 族
-	// 全量携带），只在账号/配置有 device_token 时由 injectDeviceToken 注入，取不到就跳过。
+	// X-Device-Token 在 CN 真机 RPC 族全量携带，由 injectDeviceToken 注入；GL（国际版）
+	// 默认不发（upstream.device_token_intl=true 才发，防多号共用令牌关联，见 device_token.go），取不到跳过。
 	// 抓包证据与结论见 docs/issue-257-client-identity.md。
 	defaultClientVersionCN     = "5.13.2"
 	defaultClientVersionGlobal = "5.13.4"
@@ -353,25 +353,6 @@ func (c *Client) checkinUA(a *auth.Auth) string {
 		return head + "WorkBuddyAI/" + ver + " workbuddy-ai/" + ver + suffix
 	}
 	return head + "WorkBuddy/" + ver + suffix
-}
-
-// resolveDeviceToken 解析本次请求的 X-Device-Token 取值。
-// 优先级：配置了 DeviceTokenFile 时文件优先（外部供给器持续刷新，比分号落盘的
-// 静态旧值新鲜；读失败/为空才回落）> auth.Auth.DeviceToken（每号）> Client.DeviceToken（config 全局）。
-// 三者皆空/读失败则返回空串（调用方不注入该头，优雅降级）。
-func (c *Client) resolveDeviceToken(a *auth.Auth) string {
-	if c != nil && c.DeviceTokenFile != "" {
-		if tok := readDeviceTokenFile(c.DeviceTokenFile); tok != "" {
-			return tok
-		}
-	}
-	if a != nil && a.DeviceToken != "" {
-		return a.DeviceToken
-	}
-	if c != nil && c.DeviceToken != "" {
-		return c.DeviceToken
-	}
-	return ""
 }
 
 // injectDeviceToken 在 req 注入 X-Device-Token 头（仅当取到非空 token）。

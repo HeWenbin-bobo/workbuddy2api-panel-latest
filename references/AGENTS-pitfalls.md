@@ -1,10 +1,10 @@
 # AGENTS 参考资料：踩过的坑（Bug 教训，勿重蹈）
 
-> 本文件从 `AGENTS.md` 拆出（2026-12-24）。**排查 / 回写历史缺陷教训时读这里**；编号是历史交叉引用的稳定标识，不因整理而重排，新增从最大编号 +1 开始（当前下一条为 52）。
+> 本文件从 `AGENTS.md` 拆出（2026-12-24）。**排查 / 回写历史缺陷教训时读这里**；编号是历史交叉引用的稳定标识，不因整理而重排，新增从最大编号 +1 开始（当前下一条为 53）。
 
 ## 踩过的坑（Bug 教训，勿重蹈）
 
-> 编号是历史交叉引用的稳定标识，不因整理而重排。新增教训从当前最大编号 +1 开始（当前下一条为 52）。按函数名、提交号或错误文本全文检索。
+> 编号是历史交叉引用的稳定标识，不因整理而重排。新增教训从当前最大编号 +1 开始（当前下一条为 53）。按函数名、提交号或错误文本全文检索。
 >
 > **分段索引**（按编号查主题）：
 >
@@ -48,6 +48,7 @@
 > | 49 | 真 merge 5.13.x 语义冲突与执行端脚本验证（sh PIPESTATUS / open(wb) 截断 / cliVersion 透传） |
 > | 50 | Release --generate-notes 无 PR 时只有链接——CI 兜底补写 git log 并回读核对 |
 > | 51 | 浏览器 E2E 选择器与中文编码、git checkout 临时还原后必须核对恢复 |
+> | 52 | 解冲突切片删共有行、codeMarker 子串误匹配尾号相邻数字码 |
 
 1. **签到判据两处漂移**（`f6c4a45`）：面板登录入口的签到判据没对齐 `SupportsPersonalGrowth`，同一账号「能不能签到」在 UI 显示和实际执行不一致。**凡「某账号该不该做某事」的判据，只许一份实现，UI 与引擎必须同源。**
 
@@ -158,3 +159,5 @@
 50. **`--generate-notes` 在区间内全是直推提交（无 PR）时只生成一行链接，等于没有 history**（2026-12-27）：上游 `v2026.12.25.2259` 和 `v2026.12.6.812` 的 body 只有一行 `**Full Changelog**: ...`。修法：`.github/workflows/binaries.yml` 的 `actions/checkout` 加 `fetch-depth: 0`，`gh release create --generate-notes` 后用 Python 统计 `- ` / `* ` 项目符号条目；没有则用 `git tag --list "v*" --sort=-version:refname` 找上一标签，取 `<prev>..<tag>` 的 `git log --pretty=format:"- %s (%h)"` 补写 `## 本次发版包含` 正文，`gh release edit` 后**回读 body 再核一次**；区间内零提交直接 `exit 1` 判红（不假绿）。`cmd/server/release_workflow_test.go` 用假 `gh`（`api` 子命令用 python 返回 JSON `{"body":...}`）+ 临时 git 仓实跑「有 PR 不动 / 纯直推补写 / 空区间判红」三条分支。写「规则」时必须同时有 CI/测试执行端。
 
 51. **浏览器 E2E 夹具/选择器口径与临时还原核对**（2026-12-27，Playwright 60/60 断言轮）：① Git Bash `curl -d` 内联中文按 GBK 编码发出导致后端存乱码——改 Python `urllib` 发 UTF-8（同族踩坑 25）。② mock `/v3/config` 的 `data` 必须带 `agents: [{"name":"cli","models":[...]}]`，否则上游拉模型报 `no cli agent models found`；账号文件必须命名 `workbuddy*.json`（`LoadDir` 只匹配这个前缀）。③ 代理池提前导入未监听的节点会让账号出站报 `proxy route: no healthy proxy available`（池中有节点但无可用节点即拦截）——代理池视图放到其余视图之后测并测完删节点。④ `GET /panel/api/config` 返回外层包 `{config:{...}}`，而 POST 收裸配置对象（与踩坑 37② 同源，读写两侧不对称）。⑤ 选择器：分组下拉 `#accGroupFilter` 用 `value`（组名）选，`label` 带 ` (2)` 计数后缀；`#proxyAdd` 打开的是批量导入面板 `#proxyImportPanel`，`#proxyEditor` 由行内 `button[data-proxy-action="edit"]` 打开；`renderBalanceChart` 入参为 `[{uid, nickname, points:[{t:秒, c:余额}]}]`。⑥ **拆提交用 `git checkout HEAD -- <files>` 临时还原文件后，必须回读核对最终内容**：本轮拆 merge 提交时把 `AGENTS-pitfalls.md` 连踩坑 49–50 一起回滚掉，后续只改了「下一条为 51」字符串没生效（原文是 49），直到收尾 grep 才发现 49–50 正文缺失而 `AGENTS.md` 已写 `1–50`。改计数/编号类字符串用断言替换次数（`assert s.count(old)==n`），替换数为 0 立即报错。
+
+52. **按冲突标记切片解冲突会删到标记外的共有行；`codeMarker` 子串匹配不防数字尾号相邻**（2026-12-27，上游 `4ea2c16` 合并轮）：① 用 Python 按 `<<<<<<< HEAD` / `=======` / `>>>>>>> upstream/main` 切片取「上游片段」时，冲突结束标记**之后**的双方共有行（如 `DeviceTokenFile string`）不在 `up_block` 里，而拼接位置若跳到共有行之后就把它静默删掉了——编译报 `c.DeviceTokenFile undefined` 才发现。规矩：解冲突片段只取标记内的行，标记外的公共上下文原样保留；解完立即 `go build ./...` 并 `git diff` 核对结构体字段数，别凭「冲突只剩两处」就信任手工切片。② 给 `IsChannelBlockedBody` 补数字码 `11128` 时先用了现成的 `HasCodeMarker`（内部 `codeMarker` 是 `strings.Contains(lower, ""code":" + code)`），结果 `{"code":111280}` 也返回 true（前缀子串命中）！**判 JSON 业务码必须优先用 `hasBusinessCode`（解析 JSON 递归比较 `code` 值，支持嵌套 `error.code`、数字与字符串形态、精确不等同前缀）**；`HasCodeMarker`/`codeMarker` 只适合宽松的文本兜底，不能拿它判「精确码」。③ 测「intl 开关开启后走账号凭证」这类多分支优先级用例时，先清理前面子步骤遗留的内存推送状态（`perUIDOnly` 会因池里残留别的号的按号推送而让本号不回退账号凭证）——多分支共享内存状态的测试每个场景开始先复位相关状态。

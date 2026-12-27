@@ -2723,6 +2723,49 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
 
             <div class="hr"></div>
             <div class="grid2">
+              <label class="fld"><span class="lb">设备令牌文件 / 按号目录（device_token_file）</span>
+                <input name="device_token_file" placeholder="留空 = 不读文件；可填单文件路径或按号目录路径">
+                <span class="hint">5 秒热读缓存，单令牌上限 64 KiB、仅可见 ASCII；目录模式按 <code>&lt;dir&gt;/&lt;uid&gt;.txt</code> 读取且缺号严格不回退全局（防串号）；保存即热生效</span></label>
+              <label class="fld"><span class="lb">内置 SDK 供给器目录（device_token_sdk_dir）</span>
+                <input name="device_token_sdk_dir" placeholder="留空 = 关闭（默认）；填本机 turing-sdk 目录路径">
+                <span class="hint">默认关闭。非空时进程周期调用本机自备的官方 turing-sdk 刷新全局内存令牌（4 分钟刷新 / 失败 1 分钟重试）；网关不下载、不分发 SDK；保存即热生效</span></label>
+              <label class="fld"><span class="lb">SDK 运行程序（device_token_node）</span>
+                <input name="device_token_node" placeholder="留空 = PATH 中的 node；可填 WorkBuddy-app.exe 或 node.exe">
+                <span class="hint">非 Windows 上指向 .exe 时自动经 wine64/wine 执行；保存即热生效</span></label>
+            </div>
+            <div class="switch"><span class="lb">国际版（GL / global）也发送 X-Device-Token（device_token_intl）</span>
+              <input type="checkbox" name="device_token_intl"></div>
+            <div class="hint">默认关闭：只有 CN 发送 X-Device-Token，避免多个国际版号共用同一设备令牌被上游关联。优先级：按号推送 &gt; device_token_file &gt; 全局推送（含内置供给器）&gt; 账号凭证 device_token &gt; 全局静态 device_token。</div>
+
+            <div class="box" style="margin-top:12px">
+              <header><h3 style="font-size:14px;margin:0">外部设备令牌状态与内存推送</h3></header>
+              <div class="pad" style="padding-top:0">
+                <div class="hint" id="dtStatusBox" style="white-space:pre-wrap">加载配置后显示当前设备令牌来源状态。</div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;margin:8px 0">
+                  <button type="button" id="btnDtReload">刷新状态显示</button>
+                  <button type="button" id="btnDtRefreshCache">清缓存重读文件/过期推送</button>
+                </div>
+                <div class="grid2" style="align-items:end">
+                  <label class="fld"><span class="lb">推送全局内存令牌（仅驻留内存、不落盘、不回显完整值）</span>
+                    <input id="dtPushToken" type="password" autocomplete="off" placeholder="粘贴 v3: 令牌（最长 64 KiB 可见 ASCII）"></label>
+                  <label class="fld"><span class="lb">TTL（秒，可空）</span>
+                    <input id="dtPushTTL" type="number" min="0" max="86400" placeholder="留空或 0 = 不设硬过期（最长 86400 秒）"></label>
+                </div>
+                <div style="display:flex;gap:8px;flex-wrap:wrap;margin:6px 0 10px">
+                  <button type="button" class="primary" id="btnDtPush">推送全局令牌</button>
+                  <button type="button" id="btnDtClearPush">清除全局推送</button>
+                </div>
+                <div class="grid2" style="align-items:end">
+                  <label class="fld"><span class="lb">按号来源诊断（查某个号实际会不会发、命中哪一层）</span>
+                    <input id="dtCheckUID" list="dtUIDDatalist" placeholder="输入或选择账号 uid"><datalist id="dtUIDDatalist"></datalist></label>
+                  <div><button type="button" id="btnDtCheckUID">查询该号命中来源</button></div>
+                </div>
+                <div class="hint" id="dtCheckResult" style="margin-top:6px;white-space:pre-wrap"></div>
+              </div>
+            </div>
+
+            <div class="hr"></div>
+            <div class="grid2">
               <label class="fld"><span class="lb">系统提示词模式</span>
                 <select name="prompt_mode">
                   <option value="custom">custom — 网关自有提示词（避免指纹误报）</option>

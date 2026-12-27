@@ -19,7 +19,7 @@
 | 验证 / 起服务 / 跑测试 / 浏览器冒烟 / 远端部署 | `references/AGENTS-verification.md`（Docker、node、GOPROXY、Playwright/agent-browser 的具体命令与坑） |
 | 查某轮改了什么 / 验收数字 / 参考仓巡查结论 | `references/AGENTS-progress.md`（进度记录，最新轮在最前） |
 
-> **当前基线**：Go 1.26.10，全部包跑 `go build ./...` + `go test ./...`（2026-12-27 融合后计数：634 个 `*_test.go`、34 个测试包、943 个跟踪文件、85 个 `TestAppJS*`；以后写新文件后按 `git ls-files '*_test.go' | wc -l` 与 `git ls-files '*_test.go' | xargs -n1 dirname | sort -u | wc -l` 更新，别沿用过时数字）。执行事实以当前代码为准；历史记录用于追溯，不用旧结果替代本轮验收。
+> **当前基线**：Go 1.26.10，全部包跑 `go build ./...` + `go test ./...`（2026-12-27 融合②后计数：642 个 `*_test.go`、34 个测试包、957 个跟踪文件、86 个 `TestAppJS*`。执行事实以当前代码为准；历史记录用于追溯，不用旧结果替代本轮验收。
 
 ## 参考资料（references/）
 
@@ -29,7 +29,7 @@
 |---|---|---|
 | `references/AGENTS-structure.md` | 项目结构速查（命令入口 / 核心包 / 脚本与 CI）、文件分类与仓库整洁、账号文件命名约定 | 找目录、判断文件该放哪、改账号文件命名 |
 | `references/AGENTS-verification.md` | 验证与验收（Docker 测试、起真实二进制冒烟、浏览器 E2E、协议验收、远端部署与 QwenPaw 通道） | 跑测试、起服务、做浏览器冒烟、远端部署 |
-| `references/AGENTS-pitfalls.md` | 踩过的坑 1–51（编号稳定，不重排，新增从 52 起） | 排查 / 回写历史缺陷教训 |
+| `references/AGENTS-pitfalls.md` | 踩过的坑 1–52（编号稳定，不重排，新增从 53 起） | 排查 / 回写历史缺陷教训 |
 | `references/AGENTS-progress.md` | 进度记录（各轮改动 / 合并 / 验收记录，最新轮在最前） | 追溯某轮改了什么、验收数字、参考仓巡查结论 |
 
 > 这些文件都是 `AGENTS.md` 的从属材料：与 `AGENTS.md` 冲突时以 `AGENTS.md` 为准；改 `AGENTS.md` 的规则时记得同步检查对应 references 文件。
@@ -68,6 +68,23 @@
   - yreidev `fd352dc`：出站 chat body 统一 `marshalJSONNoEscape`（`SetEscapeHTML(false)`），不再把 `<`/`>`/`&` 撑成 6 字节 `\uXXXX`，对齐官方 `JSON.stringify`。
   - 对照后明确不吸收：hub `9ac1ad8` 跳过 `task_type=auto` 的 accept（本仓 `tasksweep` 本来就不跑行为链任务，在 autotask 跳过 accept 会卡死 `first_buddy` 前置解锁）；yreidev `9821e4a` 换号按账号重派生显式 `conversationId`/轮级/trace ID（反转本仓 issue #35 刻意保留的「换号同一轮级聚合 ID」契约，且对方未做真机在线回归）；`stripToolCallNames` `lastKey` 改造（会动既有签名与契约测试，收益不明确）。
 
+- 12-27 批次②（在新分支 `feat/upstream-fusion-2026-12-27b`，合入上游 `364e667..4ea2c16` 共 3 个提交 + 参考仓借鉴 3 项）：
+  - **上游合并内容**：`06bc73e`/`f3da05d`/`4ea2c16`——X-Device-Token 解析优先级重构为「按号内存推送 > `device_token_file`（单文件或按号目录 `<dir>/<uid>.txt`，5 秒热读缓存，目录缺号严格不回退）> 全局内存推送（含内置可选 turing-sdk 供给器）> 账号凭证 > 全局静态兜底」；GL（国际版）默认不发 `X-Device-Token`（`upstream.device_token_intl=true` 才发，防多号共用令牌被关联）；新增内存推送 REST API（`GET/PUT/DELETE /panel/api/device_token`、`POST .../refresh`、按号 `PUT/DELETE .../device_token`）与 `device_token_intl` / `device_token_sdk_dir` / `device_token_node` 三个热生效配置键（`device_token`/`device_token_file` 也移出重启清单改热生效）；内置供给器默认关（`device_token_sdk_dir` 空即不拉起子进程），调用用户本机自备官方 SDK 而非伪造令牌。文本冲突 2 处（`config.example.json` 与 `client.go` 字段注释块），均取上游新结构 + 同步本地注释口径，并同步 `headers.go`「X-Device-Token 两侧都发」旧注释为「CN 默认发、GL 默认由 intl 开关决定」。
+  - **吸收 3 项**（按本仓 Go 架构实现并补测试）：
+    - yreidev `1d0b6bdd`（对照 hub v2.9.2 `22bfa87b`）：设备令牌上限 **4 KiB → 64 KiB（65536 字节）**、推送请求体 **16 KiB → 128 KiB**——上游刚改的 4 KiB 仍会被部分桌面版本数十 KiB 的完整特征块拒收；全链路同步 `DeviceTokenMaxLen`、`deviceTokenBodyMax`、`scripts/device-token/generate.cjs` 的 `MAX_LEN` 与 README/`config.example.json` 注释，旧测试写死 5000/20KiB 的超限夹具改为相对常量构造。
+    - 对照 hub `wb_classic_limits.py` `is_channel_rejection`：`IsChannelBlockedBody` 补数字码 **11128** 识别（原只查子串 `"11-128"`，导致 `{"code":11128,"msg":"unapproved channel"}` 归 `ErrContentBlocked` 后不同号重发一次）；用 JSON 精确比较 `hasBusinessCode` 而非 `HasCodeMarker` 子串，防 `111280` 误匹配（见踩坑 52）。
+    - 对照 hub `5fa8e3c0`（按号设备令牌来源诊断）并补齐上游前端零入口缺口：把优先级判定抽成唯一权威 `resolveDeviceTokenDetail`（`resolveDeviceToken` 与 `ExplainDeviceToken` 共用，**判据同源**，中文原因也由 Go 侧产出，面板不写第二份判据），新增 `GET /panel/api/accounts/{uid}/device_token_status`（只回 `source`/`ready`/`allowed`/`token_prefix`/`token_len`/`reason`，绝不回完整 token，`auth.DeviceTokenValue()` 加锁读取）；面板「上游与高级」补 4 个非密钥热生效配置控件（`device_token_file`/`device_token_intl`/`device_token_sdk_dir`/`device_token_node` 走 `CFG_MAP`，自动支持环境变量托管禁用；`device_token` 静态敏感值遵循面板 secret 不进通用表单惯例，改走内存推送）、全局状态卡（含清缓存重读 `POST .../refresh`、全局内存令牌推送/清除）、按号来源诊断（含 uid datalist 自动补全）。规则「命名参考上游 releases + 每次 Release 必须有 history + 每次 commit 详细 body + workflow 中 `--title "v${VERSION}"`」由 `cmd/server/agents_rules_test.go` 钉住执行端。
+  - **对照后明确不吸收**：
+    - yreidev `b6e72e04`（请求记录 `errMsg` 记断流/空正文根因）：本仓 `reqlog.Event` 没有 `errMsg` 文本列（记 `outcome`/`status`/`finishReason` 且 `hint` 已有 `no_pick{...}` 成因拆解），硬加需改 reqlog 结构、归档与前端表格列，不值得为它扩 schema。
+    - yreidev `b941b987` / `5287bcae`（多文件导入只取首项）：本仓 `import.go` 已遍历 `r.MultipartForm.File["file"]` 全部文件且 `decodeCockpitAccounts` 支持数组及 `accounts`/`data`/`list` 等多组包装键，缺陷不存在。
+    - hub `abb19ff7`（代理启用槽位按 uid 预留计数）：本仓代理池没有「按 uid 启用槽位 cap」模型（节点池 + `lease.go` 出口租约），不适用。
+    - 3304711297 `d2266e33` 的三项子项：① schema `pattern` RE2 兼容——本仓 `payload.go` 已用 Go 原生 RE2（`re2Pattern` 即 `regexp.Compile`）编译校验并转换 `\uXXXX`→`\x{...}`、剔除 NUL 码位（issue #276/#333），比手撸 lookahead 状态机更彻底；② 5xx refresh 防误杀——本仓 `client.go` refresh 判死明确排除 HTTP 5xx；③ 断流 `code=upstream_stream_interrupted`——本仓流式/伪流式/Responses 早已统一发此 code 并有测试钉住。
+    - TraeWorkAssistant `b196166d`（粘性让位候选按模型冷却过滤）：本仓 `CandidatesForModel` 暖号与粘性路径都经 `PickByUIDForModelTokensHold` → `selectableWithCost(..., model, ...)` 按模型过滤，已覆盖。
+    - 3304711297 `ca976e78`（Responses namespace 工具展开还原）：本仓 `responses.go` 已有 namespace 展开/扁平名映射（`flatName`、`etype == "namespace"`），无对应缺陷。
+    - yreidev `9d3b7cd5`/`747b7eff`、hub `22bfa87b` 的「会话定时心跳主动上报」：网关侧默认定时向官方上报会话心跳会扩大非桌面客户端的风控暴露面，本仓已有按需 `probe_ban` 探活与 refresh 保活，不引入主动定时心跳。
+    - modelmux `99969192`（模型偏好不被渠道冷却丢弃）：本仓 `models.routes` 路由与渠道×模型池耦合方式不同，无对应「整渠道冷却顺延到其它家」路径。
+  - **设备令牌合并注意**：上游再改 `resolveDeviceToken` 时必须同步改 `resolveDeviceTokenDetail`（本仓两者合一，detail 是唯一实现，别在上游合入时又把裸 `resolveDeviceToken` 复活成两份判据）；`GL` 默认不发 `X-Device-Token` 是上游 `device_token_intl` 默认 false 的设计（避免多号关联），别当成「RPC 全链路两侧都发」的旧注释改回去。
+
 > 每轮「参考仓巡查」的逐项对照结论（吸收了什么 / 为什么不搬）见各轮 commit message（`git log --grep=参考仓巡查`）；本节只列**已吸收/已对照**的能力入口。
 
 **吸收纪律**：hub 的实现是 Python/另一套架构，吸收时**按本仓 Go 架构重写并补回归测试**，不直接搬运；引用处写明 hub 的 issue/PR 号或文件名便于追溯。新增「参考上游」只在 `AutoBot.yml` 的 `repos` 清单里登记，**不**新增 git remote（`upstream` 只指向 `misakano7545/workbuddy2api-panel`，避免 `git fetch upstream` 拉错仓）。 `smart-open/TraeWorkAssistant` 等其它参考仓同样只读对照、只登记在 `AutoBot.yml` 的 `repos` 清单。
@@ -103,6 +120,7 @@
 - **本地撤销/替换过的上游功能不能被复活**：曾撤销「号池分区」，合并后必须确认 `separate_text_media` / `pool_scope` / `ScopeText` / `ScopeMedia` / `scopeEnforced` / `号池分区` 六个关键词仍为 0 命中。
 - **本地独占模块不能被上游同名逻辑顶掉**：`SetRealmHold` / `hold401.go` / `AutoRepair` / `Distribute` / 出口租约（`lease.go`）上游都没有，确认它们仍在、且接线未断。
 - **「唯一权威」文件是否被绕过**：`internal/pool/transition.go` 是账号状态机唯一权威，上游新增的 `authStateOf`（按 `reason` 文案字符串匹配出六态枚举）与它并行存在——前者只读不改状态、可作派生展示，但**文案匹配与 transition 的判据会漂移**，改动风控时两边都要核。
+- **「设备令牌解析」唯一权威是 `resolveDeviceTokenDetail`**（`internal/upstream/device_token.go`）：出站注入 `resolveDeviceToken` 与面板按号诊断 `ExplainDeviceToken` 都调它；合并上游若带新版 `resolveDeviceToken`，必须把逻辑合进 detail 并删掉平行实现，否则面板显示的「命中来源」会与真实出站头不一致（违反判据同源）。
 - **接口签名变更要追全调用点**：上游把 `proxypool.Do` 从 4 参改成 5 参（多一个 `poolKey`），只改定义不改调用点会编译失败——这次是靠 `go build ./...` 抓到的，说明**编译这一步不能省**。同理 12-14 上游给 `reserveBlocked` / `selectable` 加了 `continuation` 参数，`nopick.go` / `window.go` / `state.go` 四处调用点都要补；**新增参数时先 grep 定义名而不是等编译报错**，因为 `continuation` 传错（true/false 反了）编译是过的，只有测试能抓。
 - **上游的「提前 return」会静默回退本地的补偿逻辑**：12-14 上游在 `NoteModelCost` 里加了 `if tokens <= 0 { return }`（为了「没有 token 就不记单价账本」），而本地 H-6 的语义是「tokens=0 的 3D 按次计费**仍然扣余额**」。自动合并直接收下这个 return，`TestNoteModelCostZeroTokensStillDeducts` 当场变红。**合并时看到上游新增的 early return，先问一句「本地有没有依赖后半段副作用的路径」**——这类冲突文本上不冲突、语义上正相反。
 - **上游新增日志/文案里的 `a.Nickname` 直读**：12-14 上游新加的伪流式日志与 billing 换域日志各带一处 `acct.Nickname` / `a.Nickname`。自动合并不会报错，`-race` 也不一定在常规测试里触发。合并后固定跑：`git diff main -- '*.go' | grep -E '^\+.*\.Nickname\b' | grep -v NicknameValue`，逐处改访问器（12-14 共抓到 5 处）。
@@ -233,7 +251,7 @@ AutoBot（`scripts/autobot.py` + `AutoBot.yml` + `.github/workflows/autobot.yml`
 
 **每次 Release 都必须有 history 正文**，写清楚这次发版包含什么——不能留空 body，也不能只有一行链接。
 
-> **反面教材（上游实测踩坑，2026-12-27 核查）**：上游最近发布的 `v2026.12.25.2259` 和 `v2026.12.6.812`，body **只有一行 `**Full Changelog**: ...` 链接，没有任何改动条目**。原因是 `--generate-notes` 按「上一标签以来合入的 PR」生成条目——若区间内全是直接 push 的提交（没有 PR），GitHub 就只吐一行 Full Changelog。本仓工作流 `binaries.yml` 已在 `gh release create --generate-notes` 后加了兜底：**正文没有项目符号改动条目时，自动用 `<上一标签>..<当前标签>` 的 `git log` 补写中文 `## 本次发版包含` 正文并回读核对**，所以这条规则在本仓有 CI 执行端，不是靠口头约定。
+> **反面教材（上游实测踩坑，2026-12-27 核查）**：上游近 8 个 Release 里有 3 个（`v2026.12.25.2259`、`v2026.12.6.812`、`v2026.12.4.1721`，2026-12-27 实时复查 GitHub API）body **只有一行 `**Full Changelog**: ...` 链接，没有任何改动条目**。原因是 `--generate-notes` 按「上一标签以来合入的 PR」生成条目——若区间内全是直接 push 的提交（没有 PR），GitHub 就只吐一行 Full Changelog。本仓工作流 `binaries.yml` 已在 `gh release create --generate-notes` 后加了兜底：**正文没有项目符号改动条目时，自动用 `<上一标签>..<当前标签>` 的 `git log` 补写中文 `## 本次发版包含` 正文并回读核对**，所以这条规则在本仓有 CI 执行端，不是靠口头约定。
 
 上游两种参考形态都可以接受（本仓发版统一走工作流兜底 + 视需要人工润色）：
 

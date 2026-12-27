@@ -119,6 +119,16 @@ func (a *Auth) NicknameValue() string {
 	return a.Nickname
 }
 
+// DeviceTokenValue 加锁读取设备令牌（与 NicknameValue 同范式，防并发写 auth 时 race）。
+func (a *Auth) DeviceTokenValue() string {
+	if a == nil {
+		return ""
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.DeviceToken
+}
+
 // ExpiresAtValue 加锁读取 access token 到期时刻（Unix 秒，<=0 = 未知）。
 //
 // 同 NicknameValue：RefreshToken 的 applyRefresh 在 a.mu 下改写 ExpiresAt，

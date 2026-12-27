@@ -192,15 +192,16 @@ func IsRefreshThrottled(err error) bool {
 	return false
 }
 
-// IsChannelBlockedBody 报告上游错误体里是否出现了 11-128 通道风控码。
+// IsChannelBlockedBody 报告上游错误体里是否出现了 11-128 通道风控码（含数字形态 11128）。
 //
-// 11-128 是上游通道校验的错误码，文案随版本变化（"blocked by security policy" /
-// "channel verification failed, resend the request"）。上游客户端自己也是按 body
-// 里出现 "11-128" 判定可重发，这里沿用同一口径用于「要不要先同号重发一次」。
-// 分类入口（Classify）另用严格的 hasBusinessCode，不拿子串当业务码——这里的
-// 子串判定只影响已经归为 ErrContentBlocked 的请求要不要多等一轮。
+// 11-128 是上游通道校验的错误码，JSON code 既可能写成字符串 "11-128"，也可能写成数字 11128
+// （对照 hub is_channel_rejection 与上游客户端两种形态都发）。文案随版本变化
+// （"blocked by security policy" / "unapproved channel"）。这里沿用同一口径用于「要不要先同号重发一次」。
+// 分类入口（Classify）另用严格的 hasBusinessCode，不拿子串当业务码——这里的判定只影响
+// 已经归为 ErrContentBlocked 的请求要不要多等一轮。数字形态用 JSON 精确解析 hasBusinessCode
+// 比较 code == 11128（数字或字符串），避免 HasCodeMarker 子串匹配误伤 111280 等尾号相邻的码。
 func IsChannelBlockedBody(body string) bool {
-	return strings.Contains(body, "11-128")
+	return strings.Contains(body, "11-128") || hasBusinessCode(body, "11128")
 }
 
 // accountFaultMarkers 账号级授权/配额故障关键词（大小写不敏感子串匹配）。
@@ -1218,13 +1219,28 @@ type Client struct {
 	// 缺省 false（反代安全边界）；handler 在 chat 路径按请求把 clientIP 传入 ChatStream。
 	PassthroughIP bool
 
-	// DeviceToken 设备风控 Token（X-Device-Token 头）全局兜底来源：config upstream.device_token。
-	// 解析优先级（见 headers.go resolveDeviceToken）：配置了 DeviceTokenFile 时文件优先
-	// （读成功且非空即取文件值），否则 auth.Auth.DeviceToken > DeviceToken（config）。
+	// DeviceToken 设备风控 Token（X-Device-Token 头）静态全局兜底来源：config upstream.device_token。
+	// 解析优先级见 internal/upstream/device_token.go（按号推送 > 文件/目录 > 全局推送（含内置供给器） > 账号 > 本项）。
 	DeviceToken string
 
-	// DeviceTokenFile 设备 token 文件路径（外部供给器持续刷新，1 分钟读取缓存；配置后优先于账号/全局静态值）。
+	// DeviceTokenFile 设备 token 文件（或按号目录）路径，5 秒热读缓存。
 	DeviceTokenFile string
+
+	// DeviceTokenFile 设备 token 文件（或按号目录）路径，5 秒热读缓存。
+
+	// DeviceTokenIntl 国际版是否也发送 X-Device-Token（默认 false：只在 CN 发）。
+	DeviceTokenIntl bool
+
+	// dtCfgMu 保护上面三个配置字段（面板保存配置热生效，与请求路径并发读写）。
+	dtCfgMu sync.RWMutex
+
+	// dtPushMu/dtPushGlobal/dtPushByUID 面板 API 推送的内存设备令牌（不落盘）。
+	dtPushMu     sync.RWMutex
+	dtPushGlobal *pushedDeviceToken
+	dtPushByUID  map[string]*pushedDeviceToken
+
+	// dtFeed 内置 SDK 设备令牌供给器状态（见 device_token_feeder.go）。
+	dtFeed deviceTokenFeeder
 
 	ChatBaseCN    string
 	BillingBaseCN string

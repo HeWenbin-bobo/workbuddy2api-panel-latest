@@ -784,6 +784,7 @@ function inFlightCell(s) {
 }
 
 function renderAccounts(list) {
+  try { fillDtUIDDatalist(list); } catch (e) {}
   lastAccountsList = Array.isArray(list) ? list : [];
   // 账号被移除后清掉它的勾选：集合里只留当前池里还在的 uid（放在 proxy 下拉的 early return 之前）。
   // 空池守卫：renderAccounts 会被 5s 轮询用 d.accounts || [] 调用，一次空快照不等于「账号都没了」，
@@ -2980,6 +2981,10 @@ const CFG_MAP = {
   auth_hold_enabled: ['upstream', 'auth_hold_enabled'],
   restriction_hold_enabled: ['upstream', 'restriction_hold_enabled'],
   restriction_hold_seconds: ['upstream', 'restriction_hold_seconds'],
+  device_token_file: ['upstream', 'device_token_file'],
+  device_token_sdk_dir: ['upstream', 'device_token_sdk_dir'],
+  device_token_node: ['upstream', 'device_token_node'],
+  device_token_intl: ['upstream', 'device_token_intl'],
   prompt_mode: ['prompt', 'mode'], prompt_file: ['prompt', 'file'],
   keep_recent_rounds: ['prompt', 'keep_recent_rounds'],
   token_budget: ['prompt', 'token_budget'],
@@ -3022,7 +3027,7 @@ const CFG_MAP = {
  *
  * update_proxy / update_mirror 也是覆盖型（后端空串 = 直连/不设代理，issue #399）。
  */
-const CLEARABLE_CFG = new Set(['user_agent', 'prompt_file', 'cn_chat_base', 'cn_billing_base', 'global_chat_base', 'global_billing_base', 'models_bare_realm', 'update_proxy', 'update_mirror']);
+const CLEARABLE_CFG = new Set(['user_agent', 'prompt_file', 'cn_chat_base', 'cn_billing_base', 'global_chat_base', 'global_billing_base', 'models_bare_realm', 'update_proxy', 'update_mirror', 'device_token_file', 'device_token_sdk_dir', 'device_token_node']);
 
 function dig(obj, path) { return path.reduce((o, k) => (o == null ? undefined : o[k]), obj); }
 function put(obj, path, val) {
@@ -3061,6 +3066,7 @@ async function loadConfig() {
     $('cfgKey').disabled = !!d.api_key_env_managed;
     $('cfgKey').title = d.api_key_env_managed ? '访问密钥由启动环境变量设置，请在部署配置中修改。' : '';
     $('cfgNote').textContent = managed.length ? '由启动环境管理：' + managed.join('、') : '';
+    try { bindDeviceTokenCard(); refreshDeviceTokenCardSafe(); } catch (e) {}
     refreshEffortDowngradeNote(); // 回填后按当前值算一次降级提示
     loadCacheStats(); // 配置页顺带刷新模型缓存时间统计（失败不影响配置回填）
   } catch (e) { toast('读取配置失败：' + e.message, 'err'); }
@@ -3353,6 +3359,119 @@ $('cfgForm').onsubmit = async ev => {
   } catch (e) { toast('保存失败：' + e.message, 'err'); }
   finally { btn.disabled = false; btn.textContent = '保存配置'; }
 };
+
+/* ── 外部设备令牌（X-Device-Token）状态与内存推送 ──
+ * 说明：全部展示与诊断走后端接口；来源判据唯一实现在 Go（resolveDeviceTokenDetail），
+ * 前端不重复写优先级判断，只做状态展示与调用。所有 DOM 读取均判空并包 try，兼容测试 DOM 桩。 */
+function dtShortModeLabel(mode) {
+  const m = {
+    push_global: '全局内存推送', push_per_account: '按号内存推送', auto: '内置 SDK 供给器',
+    dir: '按号目录文件', file: '单文件 device_token_file', config: '全局静态配置', none: '未配置'
+  };
+  return m[mode] || mode || '-';
+}
+
+async function loadDeviceTokenStatus() {
+  const box = $('dtStatusBox');
+  if (!box) return;
+  try {
+    const st = await api('device_token');
+    const lines = [
+      '全局视角：模式=' + dtShortModeLabel(st.mode) + '，来源=' + (st.source || '-') +
+        '，可用=' + (st.ready ? '是' : '否') +
+        (st.stale ? '（超过 5 分钟未更新）' : '') +
+        (st.token_len ? '，长度=' + st.token_len + ' 字节，前缀=' + (st.token_prefix || '-') : '') +
+        '，按号推送账号数=' + (st.pushed_accounts || 0)
+    ];
+    if (st.updated_at) lines.push('最近更新时间：' + st.updated_at + (st.expires_at ? '；过期时间：' + st.expires_at : ''));
+    if (st.auto) {
+      lines.push('内置供给器：启用=' + (st.auto.enabled ? '是' : '否') +
+        '，目录=' + (st.auto.sdk_dir || '-') +
+        (st.auto.last_success_at ? '，最近成功=' + st.auto.last_success_at : '') +
+        (st.auto.last_error ? '，最近错误=' + st.auto.last_error : ''));
+    }
+    box.textContent = lines.join('\n');
+  } catch (e) {
+    box.textContent = '获取设备令牌状态失败：' + (e && e.message ? e.message : String(e));
+  }
+}
+
+function refreshDeviceTokenCardSafe() {
+  if (!$('dtStatusBox')) return;
+  return loadDeviceTokenStatus();
+}
+
+function fillDtUIDDatalist(list) {
+  const dl = $('dtUIDDatalist');
+  if (!dl || !Array.isArray(list) || typeof document.createElement !== 'function') return;
+  dl.textContent = '';
+  for (const it of list) {
+    const uid = it && (it.uid || (it.account && it.account.uid));
+    if (!uid) continue;
+    const opt = document.createElement('option');
+    opt.value = uid;
+    opt.label = (it.nickname || it.name || '') + ' (' + String(uid).slice(0, 8) + ')';
+    if (typeof dl.appendChild === 'function') dl.appendChild(opt);
+  }
+}
+
+function bindDeviceTokenCard() {
+  const box = $('dtStatusBox');
+  if (!box || box.dataset.dtBound === '1') return;
+  box.dataset.dtBound = '1';
+  const on = (id, fn) => { const el = $(id); if (el && typeof el.addEventListener === 'function') el.addEventListener('click', fn); };
+  on('btnDtReload', () => { loadDeviceTokenStatus(); });
+  on('btnDtRefreshCache', async () => {
+    try {
+      await api('device_token/refresh', { method: 'POST' });
+      await loadDeviceTokenStatus();
+      toast('已清文件缓存并重新读取设备令牌来源', 'ok');
+    } catch (e) { toast('刷新设备令牌缓存失败：' + e.message, 'err'); }
+  });
+  on('btnDtPush', async () => {
+    const inp = $('dtPushToken');
+    const tok = inp ? inp.value.trim() : '';
+    if (!tok) { toast('请先粘贴要推送的全局令牌', 'err'); return; }
+    const ttlInp = $('dtPushTTL');
+    const rawTTL = ttlInp ? ttlInp.value.trim() : '';
+    const body = { token: tok };
+    if (rawTTL !== '') {
+      const n = Number(rawTTL);
+      if (!Number.isInteger(n) || n < 0 || n > 86400) { toast('TTL 必须是 0..86400 的整数秒', 'err'); return; }
+      body.ttl_seconds = n;
+    }
+    try {
+      await api('device_token', { method: 'PUT', body: JSON.stringify(body) });
+      if (inp) inp.value = '';
+      await loadDeviceTokenStatus();
+      toast('全局内存令牌已推送（仅驻留内存，不落盘）', 'ok');
+    } catch (e) { toast('推送失败：' + e.message, 'err'); }
+  });
+  on('btnDtClearPush', async () => {
+    try {
+      await api('device_token', { method: 'DELETE' });
+      await loadDeviceTokenStatus();
+      toast('已清除全局内存推送（不影响文件/按号推送来源）', 'ok');
+    } catch (e) { toast('清除失败：' + e.message, 'err'); }
+  });
+  on('btnDtCheckUID', async () => {
+    const inp = $('dtCheckUID'), out = $('dtCheckResult');
+    const uid = inp ? inp.value.trim() : '';
+    if (!uid) { if (out) out.textContent = '请先输入要查询的账号 uid。'; return; }
+    try {
+      const info = await api('accounts/' + encodeURIComponent(uid) + '/device_token_status');
+      if (out) {
+        out.textContent = '账号 ' + (info.uid || uid) + '（域=' + (info.realm || '-') + '）：本次出站' +
+          (info.ready ? '会携带' : '不会携带') + ' X-Device-Token；允许该域发送=' + (info.allowed ? '是' : '否') +
+          '；来源=' + (info.source || '-') +
+          (info.token_len ? '；长度=' + info.token_len + ' 字节，前缀=' + (info.token_prefix || '') : '') +
+          '；说明：' + (info.reason || '');
+      }
+    } catch (e) {
+      if (out) out.textContent = '查询失败：' + (e && e.message ? e.message : String(e));
+    }
+  });
+}
 
 /* ── 添加账号 ─────────────────────────────────────────────────────── */
 // 导入预览态的暂存：{files: File[], ready: bool, result?: 预览响应}。

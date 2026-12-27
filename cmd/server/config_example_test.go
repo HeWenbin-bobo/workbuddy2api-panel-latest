@@ -184,11 +184,16 @@ func TestConfigExampleIsValid(t *testing.T) {
 	if c.Prompt.TokenBudget != 0 || !strings.Contains(string(raw), `"token_budget"`) {
 		t.Error("prompt.token_budget 示例应存在且默认 0（关闭）")
 	}
-	// device_token_file 新语义（上游 364e667：文件优先 + 1 分钟缓存）必须在示例注释写明，
-	// 避免用户仍按旧的「5 分钟缓存兜底」理解。
+	// device_token_file 最新语义（上游 f3da05d/4ea2c16：5 秒热读 + 支持按号目录缺号不回退 + 完整优先级链）
+	// 必须在示例注释写明，避免用户仍按旧的「1 分钟缓存、只有文件优先」理解。
 	if c.Upstream.DeviceTokenFile != "" || !strings.Contains(string(raw), `"device_token_file"`) ||
-		!strings.Contains(string(raw), `"_comment_device_token_file"`) || !strings.Contains(string(raw), "文件优先") {
-		t.Error("upstream.device_token_file 示例应存在且注释说明文件优先语义")
+		!strings.Contains(string(raw), `"_comment_device_token_file"`) || !strings.Contains(string(raw), "按号推送") ||
+		!strings.Contains(string(raw), "5 秒") || !strings.Contains(string(raw), "缺号") {
+		t.Error("upstream.device_token_file 示例应存在且注释说明新优先级与目录/缓存语义")
+	}
+	// 上游 f3da05d/4ea2c16 新增 3 键：intl 默认 false（GL 不发 X-Device-Token），内置 SDK 供给器默认关闭（空串）。
+	if c.Upstream.DeviceTokenIntl || c.Upstream.DeviceTokenSDKDir != "" || c.Upstream.DeviceTokenNode != "" {
+		t.Error("device_token_intl / device_token_sdk_dir / device_token_node 默认应为 false / 空")
 	}
 }
 
