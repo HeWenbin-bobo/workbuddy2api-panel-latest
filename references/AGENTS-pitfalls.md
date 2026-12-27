@@ -1,10 +1,10 @@
 # AGENTS 参考资料：踩过的坑（Bug 教训，勿重蹈）
 
-> 本文件从 `AGENTS.md` 拆出（2026-12-24）。**排查 / 回写历史缺陷教训时读这里**；编号是历史交叉引用的稳定标识，不因整理而重排，新增从最大编号 +1 开始（当前下一条为 53）。
+> 本文件从 `AGENTS.md` 拆出（2026-12-24）。**排查 / 回写历史缺陷教训时读这里**；编号是历史交叉引用的稳定标识，不因整理而重排，新增从最大编号 +1 开始（当前下一条为 54）。
 
 ## 踩过的坑（Bug 教训，勿重蹈）
 
-> 编号是历史交叉引用的稳定标识，不因整理而重排。新增教训从当前最大编号 +1 开始（当前下一条为 53）。按函数名、提交号或错误文本全文检索。
+> 编号是历史交叉引用的稳定标识，不因整理而重排。新增教训从当前最大编号 +1 开始（当前下一条为 54）。按函数名、提交号或错误文本全文检索。
 >
 > **分段索引**（按编号查主题）：
 >
@@ -49,6 +49,7 @@
 > | 50 | Release --generate-notes 无 PR 时只有链接——CI 兜底补写 git log 并回读核对 |
 > | 51 | 浏览器 E2E 选择器与中文编码、git checkout 临时还原后必须核对恢复 |
 > | 52 | 解冲突切片删共有行、codeMarker 子串误匹配尾号相邻数字码 |
+> | 53 | git archive 在 Windows 转 CRLF 致 tidy 假差异、E2E 标记被出站改码、页面 fetch 缺 Bearer |
 
 1. **签到判据两处漂移**（`f6c4a45`）：面板登录入口的签到判据没对齐 `SupportsPersonalGrowth`，同一账号「能不能签到」在 UI 显示和实际执行不一致。**凡「某账号该不该做某事」的判据，只许一份实现，UI 与引擎必须同源。**
 
@@ -161,3 +162,5 @@
 51. **浏览器 E2E 夹具/选择器口径与临时还原核对**（2026-12-27，Playwright 60/60 断言轮）：① Git Bash `curl -d` 内联中文按 GBK 编码发出导致后端存乱码——改 Python `urllib` 发 UTF-8（同族踩坑 25）。② mock `/v3/config` 的 `data` 必须带 `agents: [{"name":"cli","models":[...]}]`，否则上游拉模型报 `no cli agent models found`；账号文件必须命名 `workbuddy*.json`（`LoadDir` 只匹配这个前缀）。③ 代理池提前导入未监听的节点会让账号出站报 `proxy route: no healthy proxy available`（池中有节点但无可用节点即拦截）——代理池视图放到其余视图之后测并测完删节点。④ `GET /panel/api/config` 返回外层包 `{config:{...}}`，而 POST 收裸配置对象（与踩坑 37② 同源，读写两侧不对称）。⑤ 选择器：分组下拉 `#accGroupFilter` 用 `value`（组名）选，`label` 带 ` (2)` 计数后缀；`#proxyAdd` 打开的是批量导入面板 `#proxyImportPanel`，`#proxyEditor` 由行内 `button[data-proxy-action="edit"]` 打开；`renderBalanceChart` 入参为 `[{uid, nickname, points:[{t:秒, c:余额}]}]`。⑥ **拆提交用 `git checkout HEAD -- <files>` 临时还原文件后，必须回读核对最终内容**：本轮拆 merge 提交时把 `AGENTS-pitfalls.md` 连踩坑 49–50 一起回滚掉，后续只改了「下一条为 51」字符串没生效（原文是 49），直到收尾 grep 才发现 49–50 正文缺失而 `AGENTS.md` 已写 `1–50`。改计数/编号类字符串用断言替换次数（`assert s.count(old)==n`），替换数为 0 立即报错。
 
 52. **按冲突标记切片解冲突会删到标记外的共有行；`codeMarker` 子串匹配不防数字尾号相邻**（2026-12-27，上游 `4ea2c16` 合并轮）：① 用 Python 按 `<<<<<<< HEAD` / `=======` / `>>>>>>> upstream/main` 切片取「上游片段」时，冲突结束标记**之后**的双方共有行（如 `DeviceTokenFile string`）不在 `up_block` 里，而拼接位置若跳到共有行之后就把它静默删掉了——编译报 `c.DeviceTokenFile undefined` 才发现。规矩：解冲突片段只取标记内的行，标记外的公共上下文原样保留；解完立即 `go build ./...` 并 `git diff` 核对结构体字段数，别凭「冲突只剩两处」就信任手工切片。② 给 `IsChannelBlockedBody` 补数字码 `11128` 时先用了现成的 `HasCodeMarker`（内部 `codeMarker` 是 `strings.Contains(lower, ""code":" + code)`），结果 `{"code":111280}` 也返回 true（前缀子串命中）！**判 JSON 业务码必须优先用 `hasBusinessCode`（解析 JSON 递归比较 `code` 值，支持嵌套 `error.code`、数字与字符串形态、精确不等同前缀）**；`HasCodeMarker`/`codeMarker` 只适合宽松的文本兜底，不能拿它判「精确码」。③ 测「intl 开关开启后走账号凭证」这类多分支优先级用例时，先清理前面子步骤遗留的内存推送状态（`perUIDOnly` 会因池里残留别的号的按号推送而让本号不回退账号凭证）——多分支共享内存状态的测试每个场景开始先复位相关状态。
+
+53. **`git archive` 在 Windows 也会把文件转成 CRLF；E2E 标记含 `11128` 被出站改码；页面内 `fetch` 不带面板密钥**（2026-12-27 复测轮实测）：① 以为 `git archive HEAD` 导出到 Linux 容器就是纯 LF，结果容器里 `go mod tidy -diff` 把 `go.sum` 46 行全判为差异（`-` 行每行末尾带 `\r`）——`git show HEAD:go.sum` 在对象库明明是 LF，根因是 **Windows `core.autocrlf=true` 下 `git archive` 会对未在 `.gitattributes` 显式钉 `eol=lf` 的文件套用工作区换行转换**（本仓 `.gitattributes` 只钉了 `*.js`，所以 `TestAppJS` 不受影响，Go 编译测试也不受影响，只有按字节比较 `go.sum`/`gofmt` 的工具会误报）。正确导出纯 LF 提交树：`git -c core.autocrlf=false archive HEAD | docker exec -i <c> tar -x -C /src`（或管道进 `docker run -i` 解 tar）。② 后台脚本里写 `> /logs/xxx` 但容器没挂载 `/logs` 卷时，shell 先报 `cannot create /logs/...: Directory nonexistent`（退出码 2）**压根没执行命令**——不能把重定向失败的退出码当成被测命令的结果；要看真实退出码就输出到容器 `/tmp` 或确保挂载目录存在。③ E2E 想测试 `11128` 渠道拦截重发，在 mock 里匹配请求文本标记 `__E2E_11128_RETRY__`，结果 mock 收到的是 `__E2E_11-128_RETRY__`——**本仓出站清洗会把消息文本里的 `11128` 规范成 `11-128`**！测试标记不要含业务码数字，用无语义串（如 `__E2E_CHANCHECK_RETRY__`）。④ Playwright 里 `page.evaluate(() => fetch("/v1/chat/completions", ...))` **不会自动携带 `localStorage` 里的面板密钥**（面板只在 `api()` 辅助函数里手动加 `Authorization: Bearer`）——直连测试 `/v1/*` 接口必须显式传 `headers: { Authorization: "Bearer " + key }`，否则拿到 401 还以为是上游或模型问题。⑤ 手动用 `Pool.AuthByUID` 或直读 `auth` 结构字段前先看有没有加锁访问器（`DeviceTokenValue()` / `NicknameValue()` 等），别给 `-race` 埋雷。

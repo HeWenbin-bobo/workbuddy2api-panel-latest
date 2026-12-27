@@ -15,6 +15,7 @@
 
 - **本机检出的 Go 文件是 CRLF，`gofmt -l` 会全量误报**（2026-12-09）：`core.autocrlf=true` 下 `gofmt -l ./cmd ./internal` 报出 721 个文件"未格式化"，那不是真的格式问题。要判格式就把工作区拷进容器后先 `dos2unix`/`sed -i 's/\r$//'` 再跑；或者只对本次改动的文件用 `git diff --check` + 人工看。**别为了消这个警告去全仓 `gofmt -w`**，那会把整个仓库刷成一次巨大 diff。
 - **用 Python 脚本批量改文件后要把行尾改回去**：`io.open(..., "w")` 写出的是 LF，而 Windows 检出的工作区是 CRLF，混用后 `gofmt` 与 `git diff` 都会出噪音。要么统一走 `Edit` 工具，要么写完把该文件转回 CRLF（`b.replace(b"\n", b"\r\n")`）。
+- **用 `git archive HEAD` 导出干净提交树到 Linux 容器验证时加 `-c core.autocrlf=false`**（2026-12-27 实测）：Windows 默认 `core.autocrlf=true` 会让 `git archive` 把 `.gitattributes` 未显式钉 `eol=lf` 的文件（如 `go.sum`）转成 CRLF 打进 tar，Linux 里 `go mod tidy -diff` 会报全文件换行假差异。正确写法：`git -c core.autocrlf=false archive HEAD | MSYS_NO_PATHCONV=1 docker run --rm -i ... sh -c 'mkdir -p /work/src && tar -x -C /work/src && cd /work/src && ...'`；验证产物日志写容器内 `/tmp` 或已挂载且已存在的目录（写未挂载的 `/logs` 会在 shell 重定向阶段失败，退出码不是被测命令的）。往容器跑多行 Python 优先 `docker exec -i <c> python3 - <<'EOF'` 走 stdin，避免宿主 cmd/bash 双重引号转义。
 - **验证要在 Docker 里做、不要把测试脚本落到本机**：脚本走 stdin 传给容器（`docker run -i ... node - <<'EOF'`），源码目录用 `:ro` 只读挂载，产物留在容器 `/tmp`。Windows 下 Git Bash 会把容器内路径 `/src` 改写成 `C:/Program Files/Git/src`，**必须加 `MSYS_NO_PATHCONV=1`**。
 - **面板前端渲染不能靠 grep HTML 判断**：`app.js` 里的列表/表格是 JS 动态渲染，静态 HTML 里根本没有那些文本。要看渲染结果就真实执行 `app.js`（在容器里用 node + `vm` 切出目标函数跑），或起服务真正打开页面。
 
