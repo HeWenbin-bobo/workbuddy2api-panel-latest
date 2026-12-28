@@ -1231,8 +1231,9 @@ type Client struct {
 	// DeviceTokenIntl 国际版是否也发送 X-Device-Token（默认 false：只在 CN 发）。
 	DeviceTokenIntl bool
 
-	// dtCfgMu 保护上面三个配置字段（面板保存配置热生效，与请求路径并发读写）。
-	dtCfgMu sync.RWMutex
+	// dtCfgMu 保护上面三个配置字段与 deviceTokenMaxLen（面板保存配置热生效，与请求路径并发读写）。
+	dtCfgMu           sync.RWMutex
+	deviceTokenMaxLen int
 
 	// dtPushMu/dtPushGlobal/dtPushByUID 面板 API 推送的内存设备令牌（不落盘）。
 	dtPushMu     sync.RWMutex

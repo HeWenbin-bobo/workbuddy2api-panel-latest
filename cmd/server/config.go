@@ -187,10 +187,10 @@ type Config struct {
 		ActivityEnabled  bool `json:"activity_enabled"`  // 缺省 true；false = 停活跃上报
 		KeepaliveEnabled bool `json:"keepalive_enabled"` // 缺省 true；false = 关 token 保活
 		GrowthEnabled    bool `json:"growth_enabled"`    // 缺省 true；false = 关成长任务队列
-		// WebActivityEnabled 国际版「网页通道」每日活跃腿（issue #111）。**缺省 false**，
-		// 与上面五个「缺省 true」的开关相反：上游实测每日 30 积分由活跃上报本身触发，
-		// 网页会话不是必要条件；这条腿每天要为每个国际号建一条真实会话并占一条活跃
-		// 名额（上限 10），没必要默认开着。显式 true 才跑。
+		// WebActivityEnabled 国际版「网页通道」每日活跃腿（issue #111）。
+		// **已停用（2026-12-28 起）**：国际版原每日 30 积分活跃奖励已由官方取消、改由每日签到
+		// 发放（上游 issue #434 / hub fe19457）。字段保留仅为兼容旧 config.json（mergeConfigMaps
+		// 深合并原样保留磁盘值），自动排程不再消费它；面板已改为纯说明文字、无开关控件。
 		WebActivityEnabled bool `json:"web_activity_enabled"`
 
 		// IncludeDisabledInTasks 让「保号类」定时任务（签到 / 活跃上报 / token 保活 /
@@ -343,7 +343,7 @@ type Config struct {
 		// DeviceToken 设备风控 Token（X-Device-Token 头）静态全局兜底；空 = 不注入。
 		// 解析优先级：按号推送 > device_token_file > 全局推送（含内置供给器）> 账号凭证 > 本项（见 internal/upstream/device_token.go）。
 		DeviceToken string `json:"device_token"`
-		// DeviceTokenFile device token 文件或按号目录路径（5 秒热读缓存，单令牌上限 64 KiB；目录模式按 <dir>/<uid>.txt，缺号不回退）。
+		// DeviceTokenFile device token 文件或按号目录路径（5 秒热读缓存，单令牌上限默认 128 KiB 可配；目录模式按 <dir>/<uid>.txt，缺号不回退）。
 		DeviceTokenFile string `json:"device_token_file"`
 		// DeviceTokenIntl 国际版是否也发 X-Device-Token（默认 false：只发 CN，避免多号共用设备令牌被关联）。
 		DeviceTokenIntl bool `json:"device_token_intl"`
@@ -354,6 +354,9 @@ type Config struct {
 		// DeviceTokenNode 运行 SDK 用的可执行文件（WorkBuddy-app.exe / node / node.exe；
 		// 空 = PATH 里的 node）。非 Windows 上指向 .exe 时自动经 wine64/wine 执行。
 		DeviceTokenNode string `json:"device_token_node"`
+		// DeviceTokenMaxLen 设备令牌长度上限（字节）；0/未设 = 默认 128 KiB（131072），合法区间 1024..1048576。
+		// 仅校验门槛、不预分配内存；保存即热生效（含推送 body 上限同步跟随）。
+		DeviceTokenMaxLen int `json:"device_token_max_len"`
 		// PassthroughIP 是否透传客户端 IP 给上游（默认 false，反代安全边界）。
 		PassthroughIP bool `json:"passthrough_ip"`
 		// DumpDir 非空时把 chat 请求的出站报文 + 上游原始响应落盘（诊断用，见
@@ -1474,6 +1477,11 @@ func applyEnv(c *Config) {
 	if v := os.Getenv("WB2A_DEVICE_TOKEN_NODE"); v != "" {
 		c.Upstream.DeviceTokenNode = v
 	}
+	if v := os.Getenv("WB2A_DEVICE_TOKEN_MAX_LEN"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil {
+			c.Upstream.DeviceTokenMaxLen = n
+		}
+	}
 	if v := os.Getenv("WB2A_DUMP_UPSTREAM"); v != "" {
 		c.Upstream.DumpDir = v
 	}
@@ -1613,7 +1621,7 @@ func (c *Config) EnvironmentManagedFields() []string {
 		{"WB2A_TLS_FINGERPRINT", "upstream.tls_fingerprint", ""},
 		{"WB2A_CLIENT_VERSION", "upstream.client_version", ""}, {"WB2A_CLI_VERSION", "upstream.cli_version", ""},
 		{"WB2A_CLIENT_NAME", "upstream.client_name", ""}, {"WB2A_DEVICE_TOKEN", "upstream.device_token", ""},
-		{"WB2A_DEVICE_TOKEN_FILE", "upstream.device_token_file", ""}, {"WB2A_DEVICE_TOKEN_INTL", "upstream.device_token_intl", "bool"}, {"WB2A_DEVICE_TOKEN_SDK_DIR", "upstream.device_token_sdk_dir", ""}, {"WB2A_DEVICE_TOKEN_NODE", "upstream.device_token_node", ""}, {"WB2A_PASSTHROUGH_IP", "upstream.passthrough_ip", "bool"},
+		{"WB2A_DEVICE_TOKEN_FILE", "upstream.device_token_file", ""}, {"WB2A_DEVICE_TOKEN_INTL", "upstream.device_token_intl", "bool"}, {"WB2A_DEVICE_TOKEN_SDK_DIR", "upstream.device_token_sdk_dir", ""}, {"WB2A_DEVICE_TOKEN_NODE", "upstream.device_token_node", ""}, {"WB2A_DEVICE_TOKEN_MAX_LEN", "upstream.device_token_max_len", "int"}, {"WB2A_PASSTHROUGH_IP", "upstream.passthrough_ip", "bool"},
 		{"WB2A_SANITIZE_FINGERPRINTS", "features.sanitize_blacklist_fingerprints", "bool"},
 		{"WB2A_SANITIZE_BRAND_SCOPE", "features.sanitize_brand_scope", ""},
 		{"WB2A_PROMPT_MODE", "prompt.mode", ""}, {"WB2A_PROMPT_FILE", "prompt.file", ""},
@@ -1729,6 +1737,13 @@ func (c *Config) normalize() error {
 		c.Models.BareRealm = v
 	default:
 		return fmt.Errorf("models.bare_realm: %q 不是合法档位（留空 / cn / global / auto）", c.Models.BareRealm)
+	}
+	// 设备令牌长度上限：0 = 默认 128 KiB；显式值须在 [1024, 1048576]（保存即热生效，不进重启清单）。
+	if c.Upstream.DeviceTokenMaxLen < 0 || c.Upstream.DeviceTokenMaxLen > 0 && (c.Upstream.DeviceTokenMaxLen < 1024 || c.Upstream.DeviceTokenMaxLen > 1048576) {
+		return fmt.Errorf("upstream.device_token_max_len 须在 1024..1048576 之间（0 = 默认 %d），当前 %d", upstream.DefaultDeviceTokenMaxLen, c.Upstream.DeviceTokenMaxLen)
+	}
+	if c.Upstream.DeviceTokenMaxLen == 0 {
+		c.Upstream.DeviceTokenMaxLen = upstream.DefaultDeviceTokenMaxLen
 	}
 	if err = c.normalizeModelRoutes(); err != nil {
 		return err

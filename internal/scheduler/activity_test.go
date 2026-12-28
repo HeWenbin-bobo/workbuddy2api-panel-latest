@@ -433,7 +433,8 @@ func TestRunDispatchesActivityAndTravel(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// 国际版活跃上报：global 账号不再被跳过（上游 a190252 同口径）
+// 国际版活跃上报：2026-12-16 起官方取消国际版每日活跃奖励（改发每日签到 25 积分），
+// 自动活跃上报只对 CN 个人号执行，global 号跳过（上游 issue #434 / hub fe19457 口径）。
 // ---------------------------------------------------------------------------
 
 // withGlobalSwitch 临时打开 global realm 开关并复位（生产缺省即开，此辅助确保测试隔离）。
@@ -457,9 +458,8 @@ func globalAccount(t *testing.T, uid string) *auth.Auth {
 	return a
 }
 
-// TestRunActivityNowReportsGlobalAccount 纯 global 池：账号必须上报（曾因
-// 「D4 门控：global 无活跃体系」被跳过 → 国际版永远点不亮连登、拿不到每日积分）。
-func TestRunActivityNowReportsGlobalAccount(t *testing.T) {
+// TestRunActivityNowSkipsGlobalAccount 纯 global 池：活跃奖励已取消，不得向 global 发 /v2/report。
+func TestRunActivityNowSkipsGlobalAccount(t *testing.T) {
 	withGlobalSwitch(t)
 	fastActivity(t)
 	var cnHits, globalHits atomic.Int32
@@ -493,17 +493,16 @@ func TestRunActivityNowReportsGlobalAccount(t *testing.T) {
 
 	s.RunActivityNow()
 
-	if n := globalHits.Load(); n == 0 {
-		t.Error("global 账号未上报：/v2/report 未打到 global base（国际版将永远点不亮连登）")
+	if n := globalHits.Load(); n != 0 {
+		t.Errorf("global 号不应再发活跃上报：global /v2/report hits=%d want 0", n)
 	}
 	if n := cnHits.Load(); n != 0 {
 		t.Errorf("CN base hits=%d want 0（global 账号不应打到 CN 端点）", n)
 	}
 }
 
-// TestRunActivityNowMixedPoolReportsBoth 混池：CN 与 global 各上报一次，
-// 且分别路由到各自 realm 的 base。
-func TestRunActivityNowMixedPoolReportsBoth(t *testing.T) {
+// TestRunActivityNowMixedPoolReportsOnlyCN 混池：只给 CN 发 /v2/report，global 跳过（即使开着 web_activity 开关也不建网页会话）。
+func TestRunActivityNowMixedPoolReportsOnlyCN(t *testing.T) {
 	withGlobalSwitch(t)
 	fastActivity(t)
 	var cnHits, globalHits atomic.Int32
@@ -515,9 +514,7 @@ func TestRunActivityNowMixedPoolReportsBoth(t *testing.T) {
 	}))
 	defer cnSrv.Close()
 	globalSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/v2/report" {
-			globalHits.Add(1)
-		}
+		globalHits.Add(1)
 		w.Write([]byte(`{"code":0,"msg":"OK"}`))
 	}))
 	defer globalSrv.Close()
@@ -533,21 +530,20 @@ func TestRunActivityNowMixedPoolReportsBoth(t *testing.T) {
 		ChatBaseGlobal:    globalSrv.URL,
 		BillingBaseGlobal: globalSrv.URL,
 	}
-	s := New(Config{Pool: p, Upstream: up})
+	s := New(Config{Pool: p, Upstream: up, WebActivityDisabled: false})
 
 	s.RunActivityNow()
 
 	if n := cnHits.Load(); n != 1 {
 		t.Errorf("CN report hits=%d want 1", n)
 	}
-	if n := globalHits.Load(); n != 1 {
-		t.Errorf("global report hits=%d want 1", n)
+	if n := globalHits.Load(); n != 0 {
+		t.Errorf("global 请求数=%d want 0（国际版已停发活跃奖励，不模拟聊天/上报）", n)
 	}
 }
 
-// TestRunActivityNowGlobalErrorDoesNotSkipCN global report 失败（404）时
-// CN 账号照常上报：单账号失败只 break 该号，不影响遍历。
-func TestRunActivityNowGlobalErrorDoesNotSkipCN(t *testing.T) {
+// TestRunActivityNowGlobalDisabledDoesNotAffectCN global 端点不可用也不影响 CN 上报。
+func TestRunActivityNowGlobalDisabledDoesNotAffectCN(t *testing.T) {
 	withGlobalSwitch(t)
 	fastActivity(t)
 	var cnHits atomic.Int32
@@ -580,7 +576,7 @@ func TestRunActivityNowGlobalErrorDoesNotSkipCN(t *testing.T) {
 	s.RunActivityNow() // 不应 panic
 
 	if n := cnHits.Load(); n != 1 {
-		t.Errorf("CN report hits=%d want 1（global 失败不应影响 CN 账号）", n)
+		t.Errorf("CN report hits=%d want 1（global 号被跳过、不影响 CN 账号）", n)
 	}
 }
 

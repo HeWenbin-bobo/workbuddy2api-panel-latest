@@ -195,6 +195,9 @@ func TestConfigExampleIsValid(t *testing.T) {
 	if c.Upstream.DeviceTokenIntl || c.Upstream.DeviceTokenSDKDir != "" || c.Upstream.DeviceTokenNode != "" {
 		t.Error("device_token_intl / device_token_sdk_dir / device_token_node 默认应为 false / 空")
 	}
+	if c.Upstream.DeviceTokenMaxLen != 131072 {
+		t.Errorf("device_token_max_len 示例应为默认 131072（128 KiB），实得 %d", c.Upstream.DeviceTokenMaxLen)
+	}
 }
 
 // TestConfigExampleCoversAllConfigKeys 示例必须把 Config 默认序列化出的每个键都写出来

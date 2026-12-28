@@ -12,9 +12,9 @@ import (
 	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 )
 
-// TestDeviceTokenPushBodyLimit128KiB 吸收 yreidev 1d0b6bdd：推送请求体上限 128 KiB，
-// 32 KiB / 64 KiB 单令牌可正常推送，超 64 KiB 令牌与超 128 KiB body 拒绝。
-func TestDeviceTokenPushBodyLimit128KiB(t *testing.T) {
+// TestDeviceTokenPushBodyDynamicLimit 推送 body 上限跟随 device_token_max_len 动态取值（默认 128 KiB 令牌 + 8 KiB 信封余量）：
+// 32 KiB / 120 KiB 单令牌可正常推送，超默认令牌上限与超动态 body 上限拒绝；调小上限后 body 上限随之收紧。
+func TestDeviceTokenPushBodyDynamicLimit(t *testing.T) {
 	up := &upstream.Client{}
 	p := New(Config{Upstream: up, Pool: pool.New(""), APIKey: "test-key"})
 	put := func(tok string) int {
@@ -27,24 +27,39 @@ func TestDeviceTokenPushBodyLimit128KiB(t *testing.T) {
 		return rec.Code
 	}
 	if code := put("v3:" + strings.Repeat("a", 32*1024)); code != http.StatusOK {
-		t.Fatalf("32 KiB token push code=%d want 200（旧 16 KiB body 上限误拒）", code)
+		t.Fatalf("32 KiB token push code=%d want 200", code)
 	}
-	tok64 := "v3:" + strings.Repeat("b", upstream.DeviceTokenMaxLen-3)
-	if code := put(tok64); code != http.StatusOK {
-		t.Fatalf("64 KiB token push code=%d want 200", code)
+	tok128 := "v3:" + strings.Repeat("b", upstream.DefaultDeviceTokenMaxLen-3)
+	if code := put(tok128); code != http.StatusOK {
+		t.Fatalf("128 KiB token push code=%d want 200", code)
 	}
-	overTok := "v3:" + strings.Repeat("c", upstream.DeviceTokenMaxLen-2)
+	overTok := "v3:" + strings.Repeat("c", upstream.DefaultDeviceTokenMaxLen-2)
 	if code := put(overTok); code != http.StatusBadRequest {
 		t.Fatalf("oversized token push code=%d want 400", code)
 	}
-	// 超大请求体（超 128 KiB）：LimitReader 直接拦下
-	bigBody := strings.Repeat("x", 130*1024)
+	// 超过动态 body 上限（128 KiB + 8 KiB = 139264）：LimitReader 直接拦下
+	bigBody := strings.Repeat("x", 150*1024)
 	req := httptest.NewRequest(http.MethodPut, "/panel/api/device_token", strings.NewReader(bigBody))
 	req.Header.Set("Authorization", "Bearer test-key")
 	rec := httptest.NewRecorder()
 	p.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("oversized body code=%d want 400", rec.Code)
+	}
+	// 调小实例上限到 2048：~9 KiB body（默认上限下合法）应立即被 2 KiB+8 KiB 动态 body 上限拦下。
+	up.SetDeviceTokenMaxLen(2048)
+	smallOverBody, _ := json.Marshal(map[string]any{"token": "v3:" + strings.Repeat("d", 10000)})
+	req2 := httptest.NewRequest(http.MethodPut, "/panel/api/device_token", strings.NewReader(string(smallOverBody)))
+	req2.Header.Set("Authorization", "Bearer test-key")
+	rec2 := httptest.NewRecorder()
+	p.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusBadRequest {
+		t.Fatalf("调小令牌上限后 10KB 令牌应被 400 拒收，got %d", rec2.Code)
+	}
+	// 恢复默认后同一令牌仍被拒（超 128 KiB？不，10 KiB 在 128 KiB 下合法 → 200）。
+	up.SetDeviceTokenMaxLen(0)
+	if code := put("v3:" + strings.Repeat("d", 10000)); code != http.StatusOK {
+		t.Fatalf("恢复默认 128 KiB 后 10 KiB 令牌应可推送，got %d", code)
 	}
 }
 

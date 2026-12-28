@@ -445,12 +445,15 @@ func (p *Pool) deductExpiryLocked(e *entry, d int64) {
 		return
 	}
 	left := d
+	now := time.Now()
 	for i := range e.expiryBuckets {
 		if left == 0 {
 			break
 		}
 		b := &e.expiryBuckets[i]
-		if b.Remain <= 0 {
+		// 精确到期时刻已过的桶在上游已作废，不可能再被扣费（issue #450）：
+		// 跳过并在下方一并剔除，不拿作废桶去抵下午的消费。
+		if b.Remain <= 0 || (!b.ExpireAt.IsZero() && !b.ExpireAt.After(now)) {
 			continue
 		}
 		take := b.Remain
@@ -460,10 +463,10 @@ func (p *Pool) deductExpiryLocked(e *entry, d int64) {
 		b.Remain -= take
 		left -= take
 	}
-	// 清掉被扣穿的桶（保持升序；切片原地过滤）。
+	// 清掉被扣穿与已精确过期的桶（保持升序；切片原地过滤）。
 	out := e.expiryBuckets[:0]
 	for _, b := range e.expiryBuckets {
-		if b.Remain > 0 {
+		if b.Remain > 0 && (b.ExpireAt.IsZero() || b.ExpireAt.After(now)) {
 			out = append(out, b)
 		}
 	}
@@ -1108,6 +1111,15 @@ func (p *Pool) List() []Status {
 }
 func (p *Pool) statusOf(uid string, e *entry) Status {
 	now := time.Now()
+	// 快照透出的到期桶与派生字段同样按 now 清洗（issue #450）：精确时刻已过、但日期
+	// 仍是今天的桶不再显示为「今天到期」，earliest 字段也不指到已过期的桶上。
+	buckets := sanitizeExpiryBuckets(e.expiryBuckets, now)
+	earliestAt, earliestRem := e.creditsEarliestExpiry, e.creditsEarliestRemaining
+	if len(buckets) > 0 {
+		earliestAt, earliestRem = buckets[0].ExpireAt, buckets[0].Remain
+	} else if !earliestAt.After(now) {
+		earliestAt, earliestRem = time.Time{}, 0
+	}
 	st := Status{
 		UID: uid,
 		// 限额台账（issue #36）：仅「带解析时间 6004 的模型级软冷却」仍在生效时非空，
@@ -1130,11 +1142,12 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		DailyCreditCapped:        p.dailyCapped(e, now),
 		LatencyEWMA:              latencySnapshot(e),
 		CreditsExpiring:          e.creditsExpiring,
-		CreditsEarliestExpiry:    e.creditsEarliestExpiry,
-		CreditsEarliestRemaining: e.creditsEarliestRemaining,
+		CreditsEarliestExpiry:    earliestAt,
+		CreditsEarliestRemaining: earliestRem,
 		// 拷贝一份：List 返回后 JSON 序列化在锁外进行，不能与 NoteModelCost 的
 		// 原地扣减共享底层数组（数据竞争）。
-		CreditsExpiryBuckets: append([]ExpiryBucket(nil), e.expiryBuckets...),
+		CreditsExpiryBuckets: buckets,
+		CreditsUpdatedAt:     e.creditsUpdatedAt,
 		Priority:             p.priorityOf(uid),
 		Share:                p.shareOf(uid),
 		Cooling:              now.Before(e.until) || now.Before(e.breakerUntil),

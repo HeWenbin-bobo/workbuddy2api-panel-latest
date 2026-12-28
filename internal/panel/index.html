@@ -808,6 +808,7 @@ legend { font-size: 12px; color: var(--ink-3); font-weight: 600; padding-bottom:
      改成淡青/灰蓝后，它是「背景参考信息」而不是竞争焦点。
      点半径同步缩小（2→1.4）：1682 个点铺满画布时，点太大就糊成色块。 */
   .uschart-body .hitline { fill: none; stroke: color-mix(in srgb, var(--accent) 45%, #8899aa); stroke-width: 1; opacity: .75; }
+  .uschart-body .hitline.hitgap { stroke-dasharray: 3 3; opacity: .4; }
   .uschart-body .hitdot { fill: color-mix(in srgb, var(--accent) 45%, #8899aa); opacity: .55; }
   /* 吐字速率折线：独立一张图，主色实线 + 小圆点（悬停看该桶明细）。 */
   .uschart-body .speedline { fill: none; stroke: var(--accent); stroke-width: 1.8; opacity: .9; }
@@ -2436,10 +2437,8 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
                   <input type="checkbox" name="activity_enabled"></div>
                 <label class="fld"><span class="lb">上报时点（小时，逗号分隔）</span>
                   <input name="activity_hours" placeholder="10">
-                  <span class="hint">点亮连登 + 解锁领养前置</span></label>
-                <div class="switch"><span class="lb">国际版网页会话腿</span>
-                  <input type="checkbox" name="web_activity_enabled">
-                  <span class="hint">默认关：每日 30 积分靠上报即到账，网页会话非必需</span></div>
+                  <span class="hint">仅国内版：点亮连登 + 解锁领养前置</span></label>
+                <div class="hint" style="margin-top:6px"><strong>国际版每日签到</strong>：国际版原每日 30 积分活跃奖励已由官方取消、改由每日签到发放（每日 25 积分基础 + 阶梯，随上方「签到」排程执行，立即刷新积分）。国际版自动活跃上报与网页会话腿已停用；旧配置 <code>web_activity_enabled</code> 保留在配置文件中兼容，不再提供可勾选开关</div>
               </div>
             </div>
             <div class="hr"></div>
@@ -2725,7 +2724,10 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
             <div class="grid2">
               <label class="fld"><span class="lb">设备令牌文件 / 按号目录（device_token_file）</span>
                 <input name="device_token_file" placeholder="留空 = 不读文件；可填单文件路径或按号目录路径">
-                <span class="hint">5 秒热读缓存，单令牌上限 64 KiB、仅可见 ASCII；目录模式按 <code>&lt;dir&gt;/&lt;uid&gt;.txt</code> 读取且缺号严格不回退全局（防串号）；保存即热生效</span></label>
+                <span class="hint">5 秒热读缓存，单令牌上限默认 128 KiB（下方 device_token_max_len 可改）、仅可见 ASCII；目录模式按 <code>&lt;dir&gt;/&lt;uid&gt;.txt</code> 读取且缺号严格不回退全局（防串号）；保存即热生效</span></label>
+              <label class="fld"><span class="lb">设备令牌长度上限（device_token_max_len）</span>
+                <input name="device_token_max_len" type="number" min="0" max="1048576" step="1" placeholder="131072">
+                <span class="hint">X-Device-Token 字节上限，默认 131072（128 KiB），合法 1024..1048576，填 0 恢复默认。官方 5.13.2 完整 v3 令牌实测 28–38 KB；推送请求体上限同步跟随。保存即热生效</span></label>
               <label class="fld"><span class="lb">内置 SDK 供给器目录（device_token_sdk_dir）</span>
                 <input name="device_token_sdk_dir" placeholder="留空 = 关闭（默认）；填本机 turing-sdk 目录路径">
                 <span class="hint">默认关闭。非空时进程周期调用本机自备的官方 turing-sdk 刷新全局内存令牌（4 分钟刷新 / 失败 1 分钟重试）；网关不下载、不分发 SDK；保存即热生效</span></label>

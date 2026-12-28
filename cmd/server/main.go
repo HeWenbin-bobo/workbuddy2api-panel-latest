@@ -303,7 +303,9 @@ func main() {
 			GCInterval:   cfg.SessionGCInterval,
 			HistoryDepth: cfg.SessionSticky.HistoryDepth,
 			Store:        store,
-			Available:    p.AvailableUIDs,
+			// 本地粘性落盘（未配 Upstash 时的重启兜底）：随 state_file 目录搬移，文件内不含正文/令牌。
+			PersistPath: stateSibling(cfg.StateFile, "session-sticky.json"),
+			Available:   p.AvailableUIDs,
 			// realm 感知闭包：带前缀模型名按 realm 过滤可用账号（跨 realm 不泄漏）；
 			// 裸名走 cn（现状零回归）。闭包内部 resolveModel 剥前缀，再按 realm 过滤。
 			AvailableForModel: realmAwareAvailableForModel(p),
@@ -452,6 +454,7 @@ func main() {
 	up.CliVersion = cfg.Upstream.CliVersion
 	up.ClientName = cfg.Upstream.ClientName
 	up.SetDeviceTokenConfig(cfg.Upstream.DeviceToken, cfg.Upstream.DeviceTokenFile, cfg.Upstream.DeviceTokenIntl)
+	up.SetDeviceTokenMaxLen(cfg.Upstream.DeviceTokenMaxLen)
 	up.ConfigureDeviceTokenFeeder(cfg.Upstream.DeviceTokenSDKDir, cfg.Upstream.DeviceTokenNode)
 	up.DumpDir = cfg.Upstream.DumpDir
 	up.DumpRequestMax = cfg.Upstream.DumpMaxBytes
@@ -710,6 +713,8 @@ func main() {
 	requestLog.SetObserver(cacheStats.Observe)
 	if sessRouter != nil {
 		sessRouter.SetTTLFor(cacheStats.TTLFor)
+		// 按模型 TTL 就位后再读本地粘性快照，过期判定才准确（Redis 恢复的绑定优先保留）。
+		sessRouter.LoadFromFile()
 	}
 	cacheStats.Start()
 	defer cacheStats.Stop()
@@ -1531,6 +1536,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	up.SetEffortPolicy(effortPolicyOf(newCfg))
 	// 设备令牌配置热生效（v3 字符串 / 文件或目录路径 / intl 开关），并清空文件热读缓存。
 	up.SetDeviceTokenConfig(newCfg.Upstream.DeviceToken, newCfg.Upstream.DeviceTokenFile, newCfg.Upstream.DeviceTokenIntl)
+	up.SetDeviceTokenMaxLen(newCfg.Upstream.DeviceTokenMaxLen)
 	up.ConfigureDeviceTokenFeeder(newCfg.Upstream.DeviceTokenSDKDir, newCfg.Upstream.DeviceTokenNode)
 	up.InvalidateDeviceTokenCaches()
 	newConnPoolOn := newCfg.Upstream.ConnPoolPerCredential == nil || *newCfg.Upstream.ConnPoolPerCredential

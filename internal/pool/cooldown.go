@@ -138,6 +138,44 @@ func (p *Pool) SetCreditsSnapshot(uid string, s CreditsSnapshot) {
 	e.creditsEarliestExpiry = earliestAt
 	e.creditsEarliestRemaining = earliestRemaining
 	e.expiryBuckets = buckets
+	e.creditsUpdatedAt = now
+	p.dirty.Store(true)
+}
+
+// SetExpiryBucketsFromPackages 用已经拉到的上游积分包明细同步池内到期桶与派生的
+// 最早批次/快过期窗口（上游 issue #450：积分构成页已付过上游请求成本，不必再让用户
+// 跑一次全量 balance_all 才能纠回「积分到期提醒」）。
+// 只写到期桶相关字段与 creditsUpdatedAt，不动 e.credits / e.creditsTotal /
+// e.creditsRemainder（池内余额由 NoteModelCost 本地扣减与 SetCreditsSnapshot 维护），
+// 也不触碰 disabled/cooldown 等选号状态。
+// expiringSoon 必须由调用方按**逐包** `!end.After(now+window)` 口径算好传入（与日桶口径一致，
+// 不能用日桶的最早 ExpireAt 代表同一天全部包）；并像 SetCreditsSnapshot 一样无条件夹紧到
+// [0, e.credits]，保证 creditsExpiring <= credits 不变量。
+func (p *Pool) SetExpiryBucketsFromPackages(uid string, expiring []ExpiryBucket, expiringSoon int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.byUID[uid]
+	if !ok {
+		return
+	}
+	now := time.Now()
+	buckets := sanitizeExpiryBuckets(expiring, now)
+	e.expiryBuckets = buckets
+	if len(buckets) > 0 {
+		e.creditsEarliestExpiry = buckets[0].ExpireAt
+		e.creditsEarliestRemaining = buckets[0].Remain
+	} else {
+		e.creditsEarliestExpiry = time.Time{}
+		e.creditsEarliestRemaining = 0
+	}
+	if expiringSoon < 0 {
+		expiringSoon = 0
+	}
+	if expiringSoon > e.credits {
+		expiringSoon = e.credits
+	}
+	e.creditsExpiring = expiringSoon
+	e.creditsUpdatedAt = now
 	p.dirty.Store(true)
 }
 

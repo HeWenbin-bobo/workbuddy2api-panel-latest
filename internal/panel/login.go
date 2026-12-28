@@ -273,13 +273,13 @@ func loginDeviceNonce() string {
 //
 //	CODEBUDDY_LOGIN_DEVICE_TOKEN 环境变量
 //	CODEBUDDY_LOGIN_DEVICE_TOKEN_FILE 指向的文件（宿主从桌面端落盘处导出）
-func loginDeviceToken() string {
-	if v := strings.TrimSpace(os.Getenv("CODEBUDDY_LOGIN_DEVICE_TOKEN")); upstream.ValidDeviceToken(v) && len(v) <= upstream.DeviceTokenMaxLen {
+func loginDeviceTokenMax(maxLen int) string {
+	if v := strings.TrimSpace(os.Getenv("CODEBUDDY_LOGIN_DEVICE_TOKEN")); upstream.ValidDeviceToken(v) && len(v) <= maxLen {
 		return v
 	}
 	if p := strings.TrimSpace(os.Getenv("CODEBUDDY_LOGIN_DEVICE_TOKEN_FILE")); p != "" {
 		if b, err := os.ReadFile(p); err == nil {
-			if v := strings.TrimSpace(string(b)); upstream.ValidDeviceToken(v) && len(v) <= upstream.DeviceTokenMaxLen {
+			if v := strings.TrimSpace(string(b)); upstream.ValidDeviceToken(v) && len(v) <= maxLen {
 				return v
 			}
 		}
@@ -289,13 +289,16 @@ func loginDeviceToken() string {
 
 // deviceTokenFor 登录链路的设备令牌：先按环境变量取，未配置则复用 upstream 的
 // 外部来源（目录 default.txt / 单文件 / 全局推送 / 静态配置）。国际版登录站点默认
-// 不发该头（upstream.device_token_intl=true 才发）。空 = 不发。
+// 不发该头（upstream.device_token_intl=true 才发）。上限取实例 device_token_max_len。
 func (p *Panel) deviceTokenFor(site loginSite) string {
-	if v := loginDeviceToken(); v != "" {
-		return v
-	}
 	if p == nil || p.cfg.Upstream == nil {
+		if v := loginDeviceTokenMax(upstream.DefaultDeviceTokenMaxLen); v != "" {
+			return v
+		}
 		return ""
+	}
+	if v := loginDeviceTokenMax(p.cfg.Upstream.DeviceTokenMaxLenValue()); v != "" {
+		return v
 	}
 	if site.Realm == loginsite.RealmGlobal && !p.cfg.Upstream.DeviceTokenIntlEnabled() {
 		return ""

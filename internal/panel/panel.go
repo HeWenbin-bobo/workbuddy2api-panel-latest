@@ -622,6 +622,11 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 		// 更新（默认每 5 分钟）——把这两个数透出，前端才能如实标注「x 分钟前更新」。
 		"balance_refresh_sec":  p.balanceRefreshSec(),
 		"balance_refreshed_at": p.balanceRefreshedAt(),
+		// 最旧未禁用账号桶的上游同步时间（issue #450）：与「全局轮次完成时刻」并列展示，
+		// 防止全局刚跑完而个别号十几小时没刷成功被掩盖。
+		"balance_oldest_synced_at":  p.balanceOldestSyncedAt(),
+		"balance_unsynced_accounts": p.balanceUnsyncedAccounts(),
+		"balance_idle_every":        schedulerBalanceIdleEvery(),
 		// 账号目录热重载（issue #199）：面板显示「上次重载时间/结果摘要」。
 		"reload": p.reloadSnapshot(),
 		// 域级派发暂停（401 失效潮 / 11140 风控连坐）：无暂停时为 null。
@@ -716,6 +721,40 @@ func (p *Panel) balanceRefreshedAt() time.Time {
 		return time.Time{}
 	}
 	return p.cfg.Scheduler.BalanceRefreshedAt()
+}
+
+// balanceOldestSyncedAt 池内已同步过的未禁用个人号中最早的 credits_updated_at（零值 = 尚无已同步号）。
+func (p *Panel) balanceOldestSyncedAt() time.Time {
+	var oldest time.Time
+	for _, st := range p.cfg.Pool.List() {
+		if st.Disabled || st.APIKey || st.Enterprise || st.CreditsUpdatedAt.IsZero() {
+			continue
+		}
+		if oldest.IsZero() || st.CreditsUpdatedAt.Before(oldest) {
+			oldest = st.CreditsUpdatedAt
+		}
+	}
+	return oldest
+}
+
+// balanceUnsyncedAccounts 统计未禁用个人号里**自启动/入池以来从未成功同步过**（credits_updated_at 为零）
+// 的账号数（禁拿「零值跳过」当豁免键把一直刷失败的号藏起来，评审 MEDIUM 意见）。
+func (p *Panel) balanceUnsyncedAccounts() int {
+	n := 0
+	for _, st := range p.cfg.Pool.List() {
+		if st.Disabled || st.APIKey || st.Enterprise {
+			continue
+		}
+		if st.CreditsUpdatedAt.IsZero() {
+			n++
+		}
+	}
+	return n
+}
+
+// schedulerBalanceIdleEvery 空闲号刷新间隔倍率（直接引用 scheduler.BalanceIdleEvery，零平行常量）。
+func schedulerBalanceIdleEvery() int {
+	return scheduler.BalanceIdleEvery
 }
 
 func (p *Panel) updateSnapshot() any {
@@ -2254,6 +2293,17 @@ func (p *Panel) collectPackages(accts []pool.Status) []packageRow {
 				out[i] = it
 				return
 			}
+			// 已经拿到上游真实包列表（与 UserResourceSnapshot 同一端点同一 body），
+			// 顺手把池内到期桶纠回，不再让用户为「积分到期提醒」多跑一轮 balance_all
+			//（上游 issue #450）。守卫：仅普通 CN 个人号写回——企业/API Key 端点不同，
+			// global 号走 CN 分页 body 会解出空 Accounts，误写会清空桶。失败号不动旧快照。
+			if s.Realm != "global" && !a.UsesEnterpriseBilling() {
+				buckets := creditPackageExpiryBuckets(packs, time.Now())
+				// 有余额却一个到期时刻都没解析出来 = 上游响应缺时间字段的异常形态，不拿空桶覆盖旧快照。
+				if len(buckets) > 0 || remain == 0 {
+					p.cfg.Pool.SetExpiryBucketsFromPackages(s.UID, buckets, creditPackageExpiringSoon(packs, time.Now(), p.expiringSoonWindow()))
+				}
+			}
 			it.Packages = packs
 			it.Remain = remain
 			it.Size = size
@@ -2269,6 +2319,61 @@ func (p *Panel) collectPackages(accts []pool.Status) []packageRow {
 
 	// 余额降序：多的在前，便于和少的对比。
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Remain > out[j].Remain })
+	return out
+}
+
+// creditPackageExpiringSoon 按逐包口径计算窗口内快过期子集，与 UserResourceSnapshot 的
+// `if soon > 0 && !end.After(now.Add(soon)) { expiring += r }` 完全同源（不按日桶最早时刻近似）。
+func creditPackageExpiringSoon(packs []upstream.CreditPackage, now time.Time, soon time.Duration) int64 {
+	if soon <= 0 {
+		return 0
+	}
+	cutoff := now.Add(soon)
+	var sum int64
+	for _, pk := range packs {
+		if pk.Remain <= 0 || pk.ExpiresAt <= 0 {
+			continue
+		}
+		end := time.UnixMilli(pk.ExpiresAt)
+		if end.After(now) && !end.After(cutoff) {
+			sum += pk.Remain
+		}
+	}
+	return sum
+}
+
+// creditPackageExpiryBuckets 把 CreditPackages 逐包结果聚合成按自然日升序的到期桶，
+// 过滤条件与 UserResourceSnapshot CN 聚合段一致：Remain>0、ExpiresAt>0 且精确到期时刻晚于 now；
+// 按 ExpireAt（不是 end_time 字符串前 10 位）所在 UTC+8 自然日归组。
+func creditPackageExpiryBuckets(packs []upstream.CreditPackage, now time.Time) []pool.ExpiryBucket {
+	byDate := make(map[string]*pool.ExpiryBucket, len(packs))
+	for _, pk := range packs {
+		if pk.Remain <= 0 || pk.ExpiresAt <= 0 {
+			continue
+		}
+		end := time.UnixMilli(pk.ExpiresAt)
+		if !end.After(now) {
+			continue
+		}
+		day := end.In(cst.Loc).Format("2006-01-02")
+		b, ok := byDate[day]
+		if !ok {
+			b = &pool.ExpiryBucket{Date: day, ExpireAt: end}
+			byDate[day] = b
+		} else if end.Before(b.ExpireAt) {
+			b.ExpireAt = end
+		}
+		b.Remain += pk.Remain
+	}
+	dates := make([]string, 0, len(byDate))
+	for d := range byDate {
+		dates = append(dates, d)
+	}
+	sort.Strings(dates)
+	out := make([]pool.ExpiryBucket, 0, len(dates))
+	for _, d := range dates {
+		out = append(out, *byDate[d])
+	}
 	return out
 }
 

@@ -17,6 +17,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -25,16 +26,63 @@ import (
 )
 
 var (
-	errDeviceTokenTooLarge = errors.New("device token too large (max 65536 bytes)")
+	errDeviceTokenTooLarge = errors.New("device token too large (exceeds device_token_max_len)")
 	errDeviceTokenInvalid  = errors.New("device token must be single-line visible ASCII")
 )
 
 // deviceTokenFileTTL 外部文件热读缓存：社区口径 5 秒（供给器 3–4 分钟刷新一次）。
 const deviceTokenFileTTL = 5 * time.Second
 
-// DeviceTokenMaxLen 令牌最大字节数。真机 v3 基础令牌约 1.2KB，但部分桌面版本产出的完整特征块
-// 可达数十 KiB——4KB 上限会拒收合法长令牌（yreidev 1d0b6bdd / hub v2.9.2 社区实测），统一放宽至 64 KiB。
-const DeviceTokenMaxLen = 65536
+// DefaultDeviceTokenMaxLen 默认令牌最大字节数：128 KiB（131072）。
+// 对齐 hub v2.9.2（PR #268，实测官方 5.13.2 Windows 完整 v3 令牌 28–38 KB，留足膨胀余量）；
+// 可由 upstream.device_token_max_len / WB2A_DEVICE_TOKEN_MAX_LEN 覆盖，保存即热生效。
+// DeviceTokenMaxLen 保留为默认上限别名（命令行登录工具等独立进程只按默认上限校验）。
+const (
+	DefaultDeviceTokenMaxLen = 128 * 1024
+	DeviceTokenMaxLen        = DefaultDeviceTokenMaxLen
+)
+
+const (
+	// minDeviceTokenMaxLen 下限 1 KiB，防误配成极小值把正常令牌全拒掉。
+	minDeviceTokenMaxLen = 1024
+	// maxDeviceTokenMaxLen 上限 1 MiB（仅校验门槛、不预分配内存，封顶只防手滑配成 GB 级）。
+	maxDeviceTokenMaxLen = 1024 * 1024
+)
+
+// DeviceTokenMaxLenValue 返回当前客户端生效的令牌字节上限（0 或越界值 → DefaultDeviceTokenMaxLen）。
+func (c *Client) DeviceTokenMaxLenValue() int {
+	if c == nil {
+		return DefaultDeviceTokenMaxLen
+	}
+	c.dtCfgMu.RLock()
+	n := c.deviceTokenMaxLen
+	c.dtCfgMu.RUnlock()
+	return normalizeDeviceTokenMaxLen(n)
+}
+
+// SetDeviceTokenMaxLen 运行时覆盖令牌长度上限（启动装配 + saveConfig 热生效）。
+// n <= 0 恢复默认 DefaultDeviceTokenMaxLen；越界值夹紧到 [1KiB, 1MiB]。不碰包级全局变量，无 -race 风险。
+func (c *Client) SetDeviceTokenMaxLen(n int) {
+	if c == nil {
+		return
+	}
+	c.dtCfgMu.Lock()
+	c.deviceTokenMaxLen = normalizeDeviceTokenMaxLen(n)
+	c.dtCfgMu.Unlock()
+}
+
+func normalizeDeviceTokenMaxLen(n int) int {
+	if n <= 0 {
+		return DefaultDeviceTokenMaxLen
+	}
+	if n < minDeviceTokenMaxLen {
+		return minDeviceTokenMaxLen
+	}
+	if n > maxDeviceTokenMaxLen {
+		return maxDeviceTokenMaxLen
+	}
+	return n
+}
 
 const (
 	deviceTokenStaleAfter    = 5 * time.Minute
@@ -54,22 +102,24 @@ var dtFileCache = struct {
 }{entries: map[string]dtFileEntry{}}
 
 // readDeviceTokenFile 读取并缓存 device token 文件；5 秒内复用上次结果。
+// 缓存键带 maxLen：上限热改后立即换槽重读，不复用旧上限下的结果。
 // 返回空串表示无可用 token（读失败 / 过长 / 非可见 ASCII / 空白）。
-func readDeviceTokenFile(path string) string {
+func readDeviceTokenFile(path string, maxLen int) string {
 	if path == "" {
 		return ""
 	}
 	now := time.Now()
+	key := path + "\x00" + strconv.Itoa(maxLen)
 	dtFileCache.mu.Lock()
 	defer dtFileCache.mu.Unlock()
-	if e, ok := dtFileCache.entries[path]; ok && now.Sub(e.readAt) < deviceTokenFileTTL {
+	if e, ok := dtFileCache.entries[key]; ok && now.Sub(e.readAt) < deviceTokenFileTTL {
 		return e.token
 	}
-	tok, err := readTrimmedFile(path, DeviceTokenMaxLen)
+	tok, err := readTrimmedFile(path, maxLen)
 	if err != nil {
 		tok = ""
 	}
-	dtFileCache.entries[path] = dtFileEntry{token: tok, readAt: now}
+	dtFileCache.entries[key] = dtFileEntry{token: tok, readAt: now}
 	return tok
 }
 
@@ -108,10 +158,10 @@ func ValidDeviceToken(tok string) bool {
 	return true
 }
 
-// cleanDeviceToken 归一化并校验令牌文本（trim 首尾空白后判长度与可见 ASCII）。
-func cleanDeviceToken(raw string) (string, error) {
+// cleanDeviceTokenMax 按指定字节上限归一化并校验令牌（trim 首尾空白后判长度与可见 ASCII）。
+func cleanDeviceTokenMax(raw string, maxLen int) (string, error) {
 	tok := strings.TrimSpace(raw)
-	if len(tok) > DeviceTokenMaxLen {
+	if len(tok) > normalizeDeviceTokenMaxLen(maxLen) {
 		return "", errDeviceTokenTooLarge
 	}
 	if !ValidDeviceToken(tok) {
@@ -153,13 +203,13 @@ func readTrimmedFile(path string, maxLen int) (string, error) {
 //   - 普通文件：直接热读。
 //
 // isDir 让调用方区分「目录模式缺号」与「未配置文件」。
-func readDeviceTokenSource(path, uid string) (tok string, isDir bool) {
+func readDeviceTokenSource(path, uid string, maxLen int) (tok string, isDir bool) {
 	info, err := os.Stat(path)
 	if err != nil {
 		return "", false
 	}
 	if !info.IsDir() {
-		return readDeviceTokenFile(path), false
+		return readDeviceTokenFile(path, maxLen), false
 	}
 	name := "default"
 	if uid != "" {
@@ -170,7 +220,7 @@ func readDeviceTokenSource(path, uid string) (tok string, isDir bool) {
 	}
 	for _, cand := range []string{filepath.Join(path, name+".txt"), filepath.Join(path, name)} {
 		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
-			return readDeviceTokenFile(cand), true
+			return readDeviceTokenFile(cand, maxLen), true
 		}
 	}
 	return "", true
@@ -289,7 +339,7 @@ func (c *Client) resolveDeviceTokenDetail(a *auth.Auth) (tok, source, reason str
 	}
 	// 2) 外部文件 / 按号目录
 	if cfgFile != "" {
-		if t, isDir := readDeviceTokenSource(cfgFile, uid); t != "" {
+		if t, isDir := readDeviceTokenSource(cfgFile, uid, c.DeviceTokenMaxLenValue()); t != "" {
 			if isDir {
 				return t, "dir_uid", "命中按号目录文件（<dir>/<uid>.txt）"
 			}
@@ -331,7 +381,7 @@ func (c *Client) LoginDeviceToken() string {
 	cfgTok, cfgFile, _ := c.deviceTokenConfig()
 	snap := c.snapshotPushed("", time.Now())
 	if cfgFile != "" {
-		if tok, _ := readDeviceTokenSource(cfgFile, ""); tok != "" {
+		if tok, _ := readDeviceTokenSource(cfgFile, "", c.DeviceTokenMaxLenValue()); tok != "" {
 			return tok
 		}
 	}
@@ -355,7 +405,7 @@ func (c *Client) putPushedDeviceToken(uid, token string, ttl time.Duration, auto
 	if c == nil {
 		return errors.New("upstream client unavailable")
 	}
-	tok, err := cleanDeviceToken(token)
+	tok, err := cleanDeviceTokenMax(token, c.DeviceTokenMaxLenValue())
 	if err != nil {
 		return err
 	}
@@ -471,11 +521,12 @@ func (c *Client) DeviceTokenStatus() DeviceTokenStatus {
 		st.Mode, st.Source, st.Ready = "push_per_account", "push", true
 	case cfgFile != "":
 		info, err := os.Stat(cfgFile)
+		maxLen := c.DeviceTokenMaxLenValue()
 		switch {
 		case err == nil && info.IsDir():
 			st.Mode, st.Source = "dir", "file"
 			at = info.ModTime()
-			if t, _ := readDeviceTokenSource(cfgFile, ""); t != "" {
+			if t, _ := readDeviceTokenSource(cfgFile, "", maxLen); t != "" {
 				st.Ready, tok = true, t
 			} else if entries, derr := os.ReadDir(cfgFile); derr == nil {
 				for _, e := range entries {
@@ -490,7 +541,7 @@ func (c *Client) DeviceTokenStatus() DeviceTokenStatus {
 		case err == nil:
 			st.Mode, st.Source = "file", "file"
 			at = info.ModTime()
-			if t := readDeviceTokenFile(cfgFile); t != "" {
+			if t := readDeviceTokenFile(cfgFile, maxLen); t != "" {
 				st.Ready, tok = true, t
 			}
 		default:

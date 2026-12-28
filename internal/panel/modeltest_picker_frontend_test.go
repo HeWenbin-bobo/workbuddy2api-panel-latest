@@ -7,12 +7,13 @@ import (
 	"testing"
 )
 
-// TestAppJSModelTestPickerInsertsIntoParent 「模型与档位」页行内「测」按钮弹出的
-// 账号选择框必须插在按钮所在的容器里（btn.parentNode），不能直接 cell.insertBefore
-// 到 td：btn 包在 <div style="margin-top:4px"> 里，不是 td 的直接子节点，旧写法
-// 抛 NotFoundError，点「测」没反应（issue #334 回归，2026-12-21 浏览器冒烟抓到）。
-// 用最小 DOM 桩复现「btn 不是 cell 子节点」的真实结构：insertBefore 只接受直接子节点。
-func TestAppJSModelTestPickerInsertsIntoParent(t *testing.T) {
+// TestAppJSModelTestPickerFloatingLayer 「模型与档位」页行内「测」按钮弹出的账号选择浮层
+// 挂在 document.body（position:fixed 贴着按钮），不插进 td/按钮父容器：
+//
+//  1. 彻底避开 issue #334「btn 包在 div 里、cell.insertBefore 抛 NotFoundError」；
+//  2. 不被模型表横向滚动挤出视口（上游 PR #444 c19e3f8）；
+//  3. 再点同一模型的「测」收起浮层；「发」走原有 models/test 并移除浮层。
+func TestAppJSModelTestPickerFloatingLayer(t *testing.T) {
 	node, err := exec.LookPath("node")
 	if err != nil {
 		t.Skip("node not installed; model test picker test skipped")
@@ -24,10 +25,13 @@ const src = fs.readFileSync(process.argv[2], 'utf8');
 const start = src.indexOf("// 行内「测」（issue #334）");
 const end = src.indexOf('function resetModelFilter');
 assert(start >= 0 && end > start, 'model test picker block not found');
-// 最小 DOM：每个节点记录 children/parentNode；insertBefore 要求 ref 是直接子节点（与真实 DOM 同）。
 function node(tag) {
-  const n = { tag, children: [], parentNode: null, style: {}, dataset: {}, listeners: {}, _html: '',
-    setAttribute(k, v) { this['attr:' + k] = v; }, addEventListener(t, fn) { (this.listeners[t] = this.listeners[t] || []).push(fn); },
+  const n = { tag, children: [], parentNode: null, style: {}, dataset: {}, listeners: {}, attrs: {}, _html: '',
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; },
+    addEventListener(t, fn) { (this.listeners[t] = this.listeners[t] || []).push(fn); },
+    contains(el) { let cur = el; while (cur) { if (cur === this) return true; cur = cur.parentNode; } return false; },
+    getBoundingClientRect() { return { left: 800, right: 860, top: 120, bottom: 148 }; },
     querySelector(sel) {
       if (sel === 'select') return n.sel;
       if (sel === '[data-cancel]') return n.cancel;
@@ -36,49 +40,68 @@ function node(tag) {
     },
     get innerHTML() { return this._html; }, set innerHTML(v) { this._html = v; },
     appendChild(c) { c.parentNode = this; this.children.push(c); return c; },
-    insertBefore(c, ref) {
-      if (ref.parentNode !== this) { const e = new Error('NotFoundError: insertBefore ref is not a child'); e.name = 'NotFoundError'; throw e; }
-      c.parentNode = this; this.children.splice(this.children.indexOf(ref), 0, c); return c;
-    },
-    remove() { if (this.parentNode && this.parentNode.children) { const i = this.parentNode.children.indexOf(this); if (i >= 0) this.parentNode.children.splice(i, 1); } this.parentNode = null; },
+    remove() { if (this.parentNode) { const cs = this.parentNode.children; const i = cs.indexOf(this); if (i >= 0) cs.splice(i, 1); this.parentNode = null; } },
   };
   return n;
 }
-const td = node('td'); td.className = 'vis';
-const wrap = node('div'); wrap.parentNode = td; td.children.push(wrap); // <div style="margin-top:4px">（td 的直接子节点，btn 不是）
-const btn = node('button'); btn.dataset.testId = 'cn:glm-5.3'; wrap.appendChild(btn); // 按钮不是 td 的直接子节点
-btn.closest = sel => (sel === 'td.vis' ? td : null);
-td.querySelector = sel => (sel === '[data-test-pick]' ? (td.children.find(c => c['attr:data-test-pick']) || null) : null);
+const td = node('td');
+const wrap = node('div'); wrap.appendChild(td);
+const btn = node('button'); btn.dataset.testId = 'cn:glm-5.3'; td.appendChild(btn);
+const body = node('body');
 let created = null;
-const doc = { createElement: () => { const b = node('div'); b.sel = node('select'); b.sel.selectedOptions = [{ textContent: '甲（国内版）' }]; b.sel.value = 'u1'; b.cancel = node('button'); b.go = node('button');
-  Object.defineProperty(b, 'innerHTML', { get() { return b._html; }, set(v) { b._html = v; } }); created = b; return b; } };
+const docListeners = {};
+const doc = {
+  body,
+  createElement: () => { const b = node('div'); b.sel = node('select'); b.sel.selectedOptions = [{ textContent: '甲（国内版）' }]; b.sel.value = 'u1'; b.cancel = node('button'); b.go = node('button'); created = b; return b; },
+  querySelector: sel => (sel === '[data-test-pick]' ? (body.children.find(c => c.getAttribute('data-test-pick') !== null) || null) : null),
+  addEventListener: (t, fn) => { (docListeners[t] = docListeners[t] || []).push(fn); },
+  removeEventListener: (t, fn) => { docListeners[t] = (docListeners[t] || []).filter(f => f !== fn); },
+};
 let posted = null;
 const els = {};
+const winListeners = {};
 const ctx = {
   document: doc,
+  window: { innerWidth: 1000, innerHeight: 800,
+    addEventListener: (t, fn) => { (winListeners[t] = winListeners[t] || []).push(fn); },
+    removeEventListener: (t, fn) => { winListeners[t] = (winListeners[t] || []).filter(f => f !== fn); } },
+  setTimeout,
   $: id => (els[id] = els[id] || { addEventListener(t, fn) { (this.listeners = this.listeners || {})[t] = fn; } }),
   lastAccountsList: [{ uid: 'u1', nickname: '甲', realm: 'cn' }],
   esc: s => String(s), remarkText: (u, n) => n, toast: () => {},
   api: async (p, o) => { if (p === 'models/test') { posted = JSON.parse(o.body); return { ok: true, elapsed_ms: 12, detail: '' }; } throw new Error('unexpected ' + p); },
   mdTestResults: {}, renderModels: () => {}, fmtLocalDateTime: x => x,
-  sel: { selectedOptions: [{ textContent: '甲（国内版）' }], value: 'u1' },
 };
 vm.createContext(ctx);
 vm.runInContext("'use strict';\n" + src.slice(start, end), ctx);
 const handler = els.mdBody.listeners.click;
-Promise.resolve(handler({ target: { closest: sel => (sel === 'button[data-test-id]' ? btn : null) } })).then(() => {
+const clickBtn = () => handler({ target: { closest: sel => (sel === 'button[data-test-id]' ? btn : null) } });
+// 模拟浏览器真实事件序列：pointerdown（捕获阶段）→ click。
+const realClickBtn = async () => {
+  for (const fn of (docListeners.pointerdown || []).slice()) fn({ target: btn });
+  await clickBtn();
+};
+new Promise(r => setTimeout(r, 10)).then(() => realClickBtn()).then(() => {
   assert(created, 'picker box not created');
-  assert.strictEqual(created.parentNode, wrap, 'picker box must be inserted into btn.parentNode (the wrapper div), not td');
-  assert.strictEqual(wrap.children[0], created);
-  // 再点一次不应重复插（cell.querySelector('[data-test-pick]') 命中）
-  td.querySelector = sel => (sel === '[data-test-pick]' ? created : null);
-  return handler({ target: { closest: sel => (sel === 'button[data-test-id]' ? btn : null) } });
+  assert.strictEqual(created.parentNode, body, 'picker box must be appended to document.body');
+  assert(created.style.cssText.includes('position:fixed'), 'picker must be position:fixed');
+  assert(body.children.includes(created));
+  const prev = created;
+  // 真实「再点同一按钮」：pointerdown 不得先关掉浮层（否则 click 会重开）。
+  return new Promise(r => setTimeout(r, 10)).then(() => realClickBtn()).then(() => {
+    assert.strictEqual(prev.parentNode, null, 'clicking same model 测 again should toggle off (pointerdown+click sequence)');
+    assert.strictEqual(body.children.length, 0);
+    assert.strictEqual((docListeners.pointerdown || []).length, 0, 'document pointerdown listener must be removed after close');
+    // 再打开并点「发」
+    return realClickBtn();
+  });
 }).then(() => {
-  const goFn = created.go.listeners.click[0];
-  return goFn();
+  assert(body.children.length === 1, 'picker reopened');
+  return body.children[0].go.listeners.click[0]();
 }).then(() => {
   assert.deepStrictEqual(posted, { uid: 'u1', model: 'cn:glm-5.3' });
-  assert(created.parentNode === null, 'box should be removed after test');
+  assert.strictEqual(body.children.length, 0, 'box removed after test');
+  assert.strictEqual((docListeners.pointerdown || []).length, 0, 'listener removed after go');
   assert(/✓/.test(ctx.mdTestResults['cn:glm-5.3']), 'result rendered: ' + ctx.mdTestResults['cn:glm-5.3']);
   console.log('model test picker OK');
 }).catch(e => { console.error(e && e.stack || e); process.exit(1); });`

@@ -123,7 +123,11 @@ func classifyCheckin(env apiEnvelope, raw []byte, err error) CheckinReceipt {
 		case containsAnyText(text, checkinFailureMarkers):
 			rec.State = CheckinFailed
 		case IsAlreadyCheckin(err):
+			// 文案明确「今天已签到」优先于数值码 1002：部分端点重复签到也回 1002，
+			// 若保留 Inactive=true，面板 accountCheckin 会把 State=already 覆盖成
+			// 「活动未开放（inactive）」，与 checkinOne 的 already 判定分裂（判据同源）。
 			rec.State = CheckinAlready
+			rec.Inactive = false
 		}
 		return rec
 	}
@@ -135,6 +139,7 @@ func classifyCheckin(env apiEnvelope, raw []byte, err error) CheckinReceipt {
 		return rec
 	case isAlreadyCheckinMsg(rec.Msg):
 		rec.State = CheckinAlready
+		rec.Inactive = false
 		return rec
 	}
 	rec.State = CheckinChecked

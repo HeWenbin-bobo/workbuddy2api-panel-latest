@@ -1665,7 +1665,7 @@ if ($('accGroupActions')) {
         const r = await api('accounts/' + encodeURIComponent(s.uid) + '/' + b.dataset.gact, { method: 'POST' });
         /* 签到端点对失败也回 200（错误在 body 里）：只按 HTTP 成功计数，会把「今天早就
            签过」和上游拒签一起算进「成功 N 个」——hub#875 那类误报的同一个根。
-           按 checkin_state 分开统计，already / 不适用（国际区号等）各自单独报，不冒充新签到。 */
+           按 checkin_state 分开统计，already / 不适用（企业版、API Key）各自单独报，不冒充新签到。 */
         if (b.dataset.gact === 'checkin') {
           const c = checkinBatchResult(r);
           if (c.already) { already++; continue; }
@@ -2200,28 +2200,72 @@ $('mdBody').addEventListener('click', async ev => {
   const btn = ev.target.closest('button[data-test-id]');
   if (!btn) return;
   const id = btn.dataset.testId;
-  const cell = btn.closest('td.vis');
-  if (!cell || cell.querySelector('[data-test-pick]')) return;
   let list = lastAccountsList || [];
   if (!list.length) {
     try { const o = await api('overview'); list = Array.isArray(o.accounts) ? o.accounts : []; }
     catch (e) { toast('读取账号列表失败：' + e.message, 'err'); return; }
     if (!list.length) { toast('号池为空，没有可测的账号', 'err'); return; }
   }
+  // 「测」选择浮层挂在 body 上（position:fixed 贴着按钮），不塞进 td：
+  // ① 模型表列多横向滚动时内联浮层会被挤出视口，用户点了像没反应（上游 PR #444 c19e3f8）；
+  // ② 彻底绕开「btn 不是 cell 直接子节点」导致的 insertBefore NotFoundError（issue #334）。
+  const prevBox = document.querySelector('[data-test-pick]');
+  if (prevBox) {
+    const same = prevBox.getAttribute('data-test-pick') === id;
+    if (prevBox._destroy) prevBox._destroy(); else prevBox.remove();
+    if (same) return; // 再点同一模型的「测」= 收起
+  }
   const opts = list.map(s => '<option value="' + esc(s.uid) + '">' +
     esc(remarkText(s.uid, s.nickname || String(s.uid).slice(0, 8))) +
     '（' + (s.realm === 'global' ? '国际版' : '国内版') + (s.disabled ? '·停用' : '') + '）</option>').join('');
   const box = document.createElement('div');
-  box.setAttribute('data-test-pick', '1');
-  box.style.marginTop = '4px';
+  box.setAttribute('data-test-pick', id);
+  box.style.cssText = 'position:fixed;z-index:120;display:flex;flex-wrap:wrap;gap:6px;align-items:center;' +
+    'padding:8px;border-radius:8px;border:.5px solid var(--line);background:var(--bg-2,#1e1e1f);' +
+    'box-shadow:0 8px 24px rgba(0,0,0,.35);max-width:260px';
   box.innerHTML = '<select style="max-width:150px">' + opts + '</select> ' +
     '<button class="xs primary" type="button" data-go="1">发</button> ' +
     '<button class="xs ghost" type="button" data-cancel="1">取消</button>';
-  // btn 包在 <div style="margin-top:4px"> 里，不是 td 的直接子节点：直接
-  // cell.insertBefore(box, btn) 会抛 NotFoundError（issue #334 的「测」点了没反应）。
-  btn.parentNode.insertBefore(box, btn);
+  document.body.appendChild(box);
+  // 默认贴着按钮右下方（右对齐按钮右缘），超出视口则翻到上方/贴边。
+  const rc = btn.getBoundingClientRect();
+  const bw = box.offsetWidth || 240, bh = box.offsetHeight || 48;
+  const vw = (typeof window !== 'undefined' && window.innerWidth) || 1024;
+  const vh = (typeof window !== 'undefined' && window.innerHeight) || 768;
+  const left = Math.min(Math.max(8, rc.right - bw), Math.max(8, vw - bw - 8));
+  let top = rc.bottom + 6;
+  if (top + bh > vh - 8) top = Math.max(8, rc.top - bh - 6);
+  box.style.left = left + 'px';
+  box.style.top = top + 'px';
+  // 点浮层外区域收起（延后一帧注册捕获监听，防本次点击立即自关）。
+  // closeBox 里放行触发按钮本身（btn.contains(e2.target)）：否则浏览器真实事件序列
+  // pointerdown（捕获阶段先关浮层）→ click（prevBox 已 null 又重开）会让「再点同一
+  // 按钮收起」永远失效（评审 MEDIUM）；把开关切换交给 click 里的 same 分支处理。
+  let closed = false;
+  const destroyBox = () => {
+    if (closed) return;
+    closed = true;
+    box.remove();
+    document.removeEventListener('pointerdown', closeBox, true);
+    window.removeEventListener('scroll', onScroll, true);
+  };
+  const closeBox = e2 => {
+    if (box.contains(e2.target) || btn.contains(e2.target)) return;
+    destroyBox();
+  };
+  const onScroll = e2 => {
+    // 表格/页面滚动时浮层若不跟随会与按钮脱节：直接收起（与「点外部收起」一致）。
+    if (box.contains(e2.target)) return;
+    destroyBox();
+  };
+  box._destroy = destroyBox;
+  setTimeout(() => {
+    if (closed) return;
+    document.addEventListener('pointerdown', closeBox, true);
+    window.addEventListener('scroll', onScroll, true);
+  }, 0);
   const sel = box.querySelector('select');
-  box.querySelector('[data-cancel]').addEventListener('click', () => box.remove());
+  box.querySelector('[data-cancel]').addEventListener('click', () => destroyBox());
   const go = box.querySelector('[data-go]');
   go.addEventListener('click', async () => {
     const who = sel.selectedOptions[0] ? sel.selectedOptions[0].textContent : sel.value;
@@ -2230,12 +2274,12 @@ $('mdBody').addEventListener('click', async ev => {
     try {
       r = await api('models/test', { method: 'POST', body: JSON.stringify({ uid: sel.value, model: id }) });
     } catch (e) {
-      box.remove();
+      destroyBox();
       mdTestResults[id] = '<span class="id" style="color:var(--err)">✗ ' + esc(e.message || String(e)) + '</span>';
       renderModels();
       return;
     }
-    box.remove();
+    destroyBox();
     // 结论直接用服务端给的三态：通了 / 额度满（给了重置时刻）/ 其它错误带原始回执。
     const head = r.ok ? '✓ ' : (r.limited ? '⏳ 额度满 ' : '✗ ');
     const bits = [(r.elapsed_ms / 1000).toFixed(1) + 's'];
@@ -2923,7 +2967,6 @@ const CFG_MAP = {
   checkin_hours: ['schedule', 'checkin_hours'], checkin_enabled: ['schedule', 'checkin_enabled'], growth_hours: ['schedule', 'growth_hours'], growth_enabled: ['schedule', 'growth_enabled'],
   travel_hours: ['schedule', 'travel_hours'], travel_enabled: ['schedule', 'travel_enabled'],
   activity_hours: ['schedule', 'activity_hours'], activity_enabled: ['schedule', 'activity_enabled'],
-  web_activity_enabled: ['schedule', 'web_activity_enabled'],
   growth_hours: ['schedule', 'growth_hours'], growth_enabled: ['schedule', 'growth_enabled'],
   growth_concurrency: ['schedule', 'growth_concurrency'],
   include_disabled_in_tasks: ['schedule', 'include_disabled_in_tasks'],
@@ -2982,6 +3025,7 @@ const CFG_MAP = {
   restriction_hold_enabled: ['upstream', 'restriction_hold_enabled'],
   restriction_hold_seconds: ['upstream', 'restriction_hold_seconds'],
   device_token_file: ['upstream', 'device_token_file'],
+  device_token_max_len: ['upstream', 'device_token_max_len'],
   device_token_sdk_dir: ['upstream', 'device_token_sdk_dir'],
   device_token_node: ['upstream', 'device_token_node'],
   device_token_intl: ['upstream', 'device_token_intl'],
@@ -3840,7 +3884,7 @@ function checkinResultNote(r) {
   if (r.balance_error) return { message: '签到成功' + gain + '；余额刷新失败：' + r.balance_error, severity: 'err' };
   return { message: '签到成功' + gain + balance, severity: 'ok' };
 }
-// 批量签到里一个号的归类：只有本次真签到才算 ok；今天已签过 / 不适用签到（国际区、企业版、API Key）
+// 批量签到里一个号的归类：只有本次真签到才算 ok；今天已签过 / 不适用签到（企业版、API Key）
 // 各自单独计数，处理中（pending）与失败都不算成功。
 function checkinBatchResult(r) {
   const n = checkinResultNote(r);
@@ -5079,30 +5123,39 @@ function renderUsageChart(series) {
     prevDay = d;
   }
 
-  // 命中率曲线：右轴 50-100%，断开处不连线（见上）。
-  //
-  // 为什么轴从 50% 起而不是 0：命中率实际几乎总在 50% 以上，0-50% 那半屏永远空着，
-  // 既浪费垂直空间、又让「60%」看着只有半高（人按容器边界估计位置，会把画面中部
-  // 当成均值，从而低估实际值）。截断轴在这里是诚实的——刻度明确写着 50% 起点。
+  // 命中率曲线：右轴下限自适应（全部 ≥50% 仍从 50% 起；存在 <50% 真实样本时降到 0），
+  // 无观测点与跨时间空档都用虚线跨过（上游 PR #453 e12ac41 / 47c2e8e）。
   if (hasHit) {
-    const RATE_MIN = 0.5;
+    let rateMin = 1;
+    for (const p of pts) if (p.rate !== null && p.rate < rateMin) rateMin = p.rate;
+    const RATE_MIN = rateMin >= 0.5 ? 0.5 : 0;
     const yRate = r => PT + ih - ih * ((r - RATE_MIN) / (1 - RATE_MIN));
-    for (const pct of [50, 75, 100]) {
+    const tickPcts = RATE_MIN === 0.5 ? [50, 75, 100] : [0, 25, 50, 75, 100];
+    for (const pct of tickPcts) {
       const y = yRate(pct / 100);
       out += '<text class="tk" x="' + (W - PR + 4) + '" y="' + (y + 3.5).toFixed(1) + '">' + pct + '%</text>';
     }
+    const stepOf = p => (p.scope === 'day' ? 86400e3 : 3600e3);
+    const isGap = (a, b) => (b.t - a.t) > 1.5 * Math.max(stepOf(a), stepOf(b));
     let seg = [];
+    let prev = null;     // 上一个有数据的点 { t, xy }
+    let broken = false;  // 上一个有点之后是否跨过了无观测点（rate=null）
     const flush = () => {
       if (seg.length > 1) out += '<polyline class="hitline" points="' + seg.join(' ') + '"/>';
       seg = [];
     };
     for (const p of pts) {
-      if (p.rate === null) { flush(); continue; }
-      // 低于 50% 的点钳到底边，而不是冲出绘图区（截断轴的必要处理）。
+      if (p.rate === null) { flush(); broken = prev !== null; continue; }
       const clamped = Math.max(RATE_MIN, p.rate);
       const x = xOf(p.t).toFixed(1), y = yRate(clamped).toFixed(1);
+      const xy = x + ',' + y;
+      const gap = prev !== null && isGap(prev, p);
+      if (prev && (broken || gap)) out += '<polyline class="hitline hitgap" points="' + prev.xy + ' ' + xy + '"/>';
+      if (gap) { flush(); }
+      broken = false;
       out += '<circle class="hitdot" cx="' + x + '" cy="' + y + '" r="1.4"/>';
-      seg.push(x + ',' + y);
+      seg.push(xy);
+      prev = { t: p.t, xy: xy };
     }
     flush();
   }
@@ -6183,11 +6236,24 @@ function renderExpirySnapshot(d) {
   const at = d && d.balance_refreshed_at ? new Date(d.balance_refreshed_at).getTime() : 0;
   let cadence = '未开启后台刷新';
   if (iv > 0) {
-    cadence = '每 ' + (iv % 60 === 0 ? iv / 60 + ' 分钟' : iv + ' 秒') + '后台刷新';
+    const fmtSec = sec => {
+      if (sec % 60 === 0) return sec / 60 + ' 分钟';
+      return (sec / 60).toFixed(1) + ' 分钟';
+    };
+    const idleEvery = Number(d && d.balance_idle_every) || 3;
+    cadence = '每 ' + fmtSec(iv) + '后台刷新（空闲号 ' + fmtSec(iv * idleEvery) + '）';
     if (Number.isFinite(at) && at > 0) {
       const min = Math.floor((Date.now() - at) / 60000);
       cadence += '，' + (min < 1 ? '刚刚更新' : min + ' 分钟前更新');
     }
+    const unsynced = Number(d && d.balance_unsynced_accounts) || 0;
+    const oldestMs = d && d.balance_oldest_synced_at ? new Date(d.balance_oldest_synced_at).getTime() : 0;
+    if (Number.isFinite(oldestMs) && oldestMs > 0) {
+      const om = Math.floor((Date.now() - oldestMs) / 60000);
+      const ol = om < 1 ? '刚刚' : (om < 60 ? om + ' 分钟前' : (om / 60).toFixed(1) + ' 小时前');
+      cadence += '；最旧已同步账号桶同步于 ' + ol;
+    }
+    if (unsynced > 0) cadence += '；另有 ' + unsynced + ' 个账号尚未同步成功';
   }
   const noteParts = [];
   if (usableRows.length) noteParts.push(usableRows.length + ' 个可用账号有未到期批次');

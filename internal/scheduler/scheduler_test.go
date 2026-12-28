@@ -1048,3 +1048,25 @@ func TestCreditExpiryReminderPersistsAcrossRestart(t *testing.T) {
 		t.Fatalf("重启后同一天提醒批次=%d，应为 0（记账应已落盘）", n)
 	}
 }
+
+// TestBalanceFailureClearsLongIdleDueForNextCycleRetry 评审 MEDIUM：空闲号余额查询失败后，
+// balanceRetryAt 到期时不得再被 balanceDueAt 的 interval×3 挡住——下一轮刷新周期即可重试。
+func TestBalanceFailureClearsLongIdleDueForNextCycleRetry(t *testing.T) {
+	s := &Scheduler{}
+	s.balanceInterval.Store(int64(5 * time.Minute))
+	base := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	// 空闲号在 base 到期一次（记 balanceDueAt=base）。
+	if !s.balanceDue("idle1", false, base, 5*time.Minute) {
+		t.Fatal("首次应到期")
+	}
+	// 模拟 1 分钟后查询失败：记录 2 分钟短退避下限并清掉 balanceDueAt。
+	s.noteBalanceFailure("idle1", base.Add(time.Minute), errors.New("upstream 500"))
+	// 失败 1.5 分钟内（短退避未过）不得立刻重试。
+	if s.balanceDue("idle1", false, base.Add(90*time.Second), 5*time.Minute) {
+		t.Fatal("短退避期内不应立即重试")
+	}
+	// 2 分钟退避结束后（远早于 idle 的 15 分钟间隔），下一轮 tick 应立即允许重试。
+	if !s.balanceDue("idle1", false, base.Add(6*time.Minute), 5*time.Minute) {
+		t.Fatal("短退避到期后仍被 balanceDueAt 的 15 分钟间隔挡住（未重试）")
+	}
+}

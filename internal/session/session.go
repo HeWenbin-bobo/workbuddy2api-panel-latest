@@ -85,14 +85,26 @@ type Config struct {
 	// 时，它仍握着这段会话的上游前缀缓存。保留历史后降级只把该号后移（Demote），
 	// 冷却结束可原地复用缓存，而不是重新哈希到一个从未见过的号上（整段前缀 miss）。
 	HistoryDepth int
+
+	// PersistPath 非空时把绑定快照落盘到该 JSON 文件（未配 Redis 时的本地兜底，重启恢复）。
+	// 空 = 不落盘。PersistDebounce 为去抖窗口（默认 2s），PersistMaxWait 为最大延迟上限
+	//（默认 15s，持续流量下也保证至少每隔该上限落盘一次）。见 persist.go。
+	PersistPath     string
+	PersistDebounce time.Duration
+	PersistMaxWait  time.Duration
 }
 
 // Router 会话粘性路由器。
 type Router struct {
-	mu      sync.RWMutex
-	entries map[string]entry
-	cfg     Config
-	stop    chan struct{}
+	mu            sync.RWMutex
+	entries       map[string]entry
+	cfg           Config
+	stop          chan struct{}
+	persistTimer  *time.Timer // 复用的去抖/节流定时器（见 persist.go）
+	persistWrite  sync.Mutex  // persistWriteMu：写盘串行锁，锁序 persistWriteMu → r.mu
+	lastPersistAt time.Time
+	persistDirtyAt time.Time
+	closed        bool // StopGC 已调用：不再排新落盘
 }
 
 // New 构建路由器。若 cfg.Store 为 nil 则用 Noop（纯内存）；cfg.Available 为 nil 视为空池。
@@ -150,14 +162,25 @@ func (r *Router) StartGC() {
 	}()
 }
 
-// StopGC 停止后台 GC（幂等）。
+// StopGC 停止后台 GC（幂等），停止去抖定时器并同步冲一次本地落盘（升级/重启不丢粘性）。
 func (r *Router) StopGC() {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.stop != nil {
-		close(r.stop)
-		r.stop = nil
+	if r.closed {
+		r.mu.Unlock()
+		return
 	}
+	r.closed = true
+	stop := r.stop
+	r.stop = nil
+	if r.persistTimer != nil {
+		r.persistTimer.Stop()
+		r.persistTimer = nil
+	}
+	r.mu.Unlock()
+	if stop != nil {
+		close(stop)
+	}
+	r.flushPersist()
 }
 
 // LoadFromStore 启动时从 redisstore 恢复绑定（内存覆盖本地，读操作仅此处发生）。
@@ -261,6 +284,7 @@ func (r *Router) ResolveForModel(key, model string) (string, bool) {
 			}
 			promoted := promote(e2.uids, uid)
 			r.entries[key] = entry{uids: promoted, lastActive: now, model: model}
+			r.schedulePersistLocked()
 			r.cfg.Store.SetBind(key, promoted[0], ttl)
 			return uid, true
 		}
@@ -312,6 +336,7 @@ func (r *Router) ResolveForModel(key, model string) (string, bool) {
 		next = r.clampDepth(next)
 	}
 	r.entries[key] = entry{uids: next, lastActive: now, model: model}
+	r.schedulePersistLocked()
 	r.cfg.Store.SetBind(key, uid, ttl)
 	return uid, true
 }
@@ -365,6 +390,7 @@ func (r *Router) touch(key, uid string, now time.Time, model string) {
 	e.model = model
 	r.entries[key] = e
 	ttl := r.ttlForModel(model)
+	r.schedulePersistLocked()
 	r.mu.Unlock()
 	r.cfg.Store.SetBind(key, uid, ttl)
 }
@@ -393,6 +419,7 @@ func (r *Router) BindForModel(key, uid, model string) {
 		prev.lastActive = now
 		prev.model = model
 		r.entries[key] = prev
+		r.schedulePersistLocked()
 		r.mu.Unlock()
 		r.cfg.Store.SetBind(key, uid, ttl)
 		return
@@ -407,6 +434,7 @@ func (r *Router) BindForModel(key, uid, model string) {
 		uids = []string{uid}
 	}
 	r.entries[key] = entry{uids: uids, lastActive: now, model: model}
+	r.schedulePersistLocked()
 	r.mu.Unlock()
 	r.cfg.Store.SetBind(key, uid, ttl)
 }
@@ -446,6 +474,7 @@ func (r *Router) Demote(key, uid string) bool {
 		// 唯一候选：保留（删了下次也是哈希到它附近），只刷新时间戳。
 		e.lastActive = now
 		r.entries[key] = e
+		r.schedulePersistLocked()
 		lead := e.lead()
 		ttl := r.ttlForModel(e.model)
 		r.mu.Unlock()
@@ -458,6 +487,7 @@ func (r *Router) Demote(key, uid string) bool {
 	}
 	demoted = append(demoted, uid)
 	r.entries[key] = entry{uids: demoted, lastActive: now, model: e.model}
+	r.schedulePersistLocked()
 	lead := demoted[0]
 	ttl := r.ttlForModel(e.model)
 	// 新首位此刻如果本身也不可用（典型：两个暖号同时进软冷却），就别把它镜像成
@@ -516,6 +546,7 @@ func (r *Router) Unbind(key string) bool {
 	_, found := r.entries[key]
 	if found {
 		delete(r.entries, key)
+		r.schedulePersistLocked()
 	}
 	r.mu.Unlock()
 	if found {
@@ -546,6 +577,9 @@ func (r *Router) gcOnce(now time.Time) int {
 	}
 	for _, key := range expiredKeys {
 		delete(r.entries, key)
+	}
+	if len(expiredKeys) > 0 {
+		r.schedulePersistLocked()
 	}
 	r.mu.Unlock()
 	for _, key := range expiredKeys {

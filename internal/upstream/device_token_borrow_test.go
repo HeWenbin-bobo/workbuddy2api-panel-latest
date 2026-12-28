@@ -10,15 +10,14 @@ import (
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
 )
 
-// TestDeviceToken64KiBLimitAcrossSources 吸收 yreidev 1d0b6bdd / 对照 hub v2.9.2：
-// 部分桌面版本完整特征块令牌可达数十 KiB，上限统一 64 KiB（65536 字节），
-// 文件、目录、推送三条路径对 65536 接受、65537 拒绝。
-func TestDeviceToken64KiBLimitAcrossSources(t *testing.T) {
-	if DeviceTokenMaxLen != 65536 {
-		t.Fatalf("DeviceTokenMaxLen = %d, want 65536 (64 KiB)", DeviceTokenMaxLen)
+// TestDeviceTokenDefaultLimitAcrossSources 默认上限与 hub v2.9.2（PR #268）对齐为 128 KiB（131072），
+// 且支持实例级 SetDeviceTokenMaxLen 覆盖与恢复默认；文件、目录、推送三条路径同口径。
+func TestDeviceTokenDefaultLimitAcrossSources(t *testing.T) {
+	if DefaultDeviceTokenMaxLen != 128*1024 || DeviceTokenMaxLen != DefaultDeviceTokenMaxLen {
+		t.Fatalf("DefaultDeviceTokenMaxLen = %d, want 131072 (128 KiB)", DefaultDeviceTokenMaxLen)
 	}
-	maxTok := "v3:" + strings.Repeat("a", DeviceTokenMaxLen-3)
-	overTok := "v3:" + strings.Repeat("a", DeviceTokenMaxLen-2)
+	maxTok := "v3:" + strings.Repeat("a", DefaultDeviceTokenMaxLen-3)
+	overTok := "v3:" + strings.Repeat("a", DefaultDeviceTokenMaxLen-2)
 
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "device_token")
@@ -29,7 +28,7 @@ func TestDeviceToken64KiBLimitAcrossSources(t *testing.T) {
 	resetDeviceTokenFileCache(fp)
 	a := &auth.Auth{UID: "u64", AccessToken: "at"}
 	if got := c.resolveDeviceToken(a); got != maxTok {
-		t.Fatalf("64 KiB file token not accepted, got len=%d", len(got))
+		t.Fatalf("128 KiB file token not accepted, got len=%d", len(got))
 	}
 	if err := os.WriteFile(fp, []byte(overTok+"\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -49,13 +48,13 @@ func TestDeviceToken64KiBLimitAcrossSources(t *testing.T) {
 	}
 	c2 := &Client{DeviceTokenFile: dtokDir}
 	if got := c2.resolveDeviceToken(a); got != maxTok {
-		t.Fatalf("64 KiB dir token not accepted, got len=%d", len(got))
+		t.Fatalf("128 KiB dir token not accepted, got len=%d", len(got))
 	}
 
 	// 内存推送路径（按号与全局）
 	c3 := &Client{}
 	if _, err := c3.SetPushedDeviceToken("u64", maxTok, 0); err != nil {
-		t.Fatalf("64 KiB push rejected: %v", err)
+		t.Fatalf("128 KiB push rejected: %v", err)
 	}
 	if _, err := c3.SetPushedDeviceToken("", maxTok, 0); err != nil {
 		t.Fatalf("64 KiB global push rejected: %v", err)

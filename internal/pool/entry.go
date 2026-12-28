@@ -141,6 +141,9 @@ type Status struct {
 	// 面板首页「积分到期提醒」快照直接用它渲染，与明细的逐包按日汇总同口径；
 	// 只有最早一批的旧字段无法表达「同一天多个包」「后续批次」。
 	CreditsExpiryBuckets []ExpiryBucket `json:"credits_expiry_buckets,omitempty"`
+	// CreditsUpdatedAt 最近一次从上游成功同步余额/到期桶的时刻（零值 = 尚未同步过）。
+	// 供面板区分「后台周期刚跑完」与「该号桶本身多久没纠回」（上游 issue #450）。
+	CreditsUpdatedAt time.Time `json:"credits_updated_at,omitempty"`
 	// Priority / Share 账号级路由偏好（issue #62，config 里的 account_priority /
 	// account_share），0 = 未配置。透出来是为了让配置能自证生效：uid 打错时这里恒 0。
 	Priority      int       `json:"priority,omitempty"`
@@ -320,11 +323,14 @@ type entry struct {
 	// expiryBuckets 全部未来到期批次按自然日聚合（升序）。供面板快照展示与
 	// NoteModelCost 的 FEFO 近似扣减；由 SetCreditsSnapshot 整体替换。
 	expiryBuckets []ExpiryBucket
-	successCount  int64      // 累计成功
-	errTotal      int64      // 累计错误（供成功率权重 successRate = successCount/(successCount+errTotal)，不清零）
-	lastErr       time.Time  // 最近一次错误时间
-	lastSuccess   time.Time  // 最近一次成功时间
-	tokenUsage    TokenUsage // 聊天请求 token 用量摘要（持久化）
+	// creditsUpdatedAt 最近一次上游权威同步（SetCreditsSnapshot / 积分构成回写）的时刻；
+	// 纯本地 NoteModelCost 扣减不刷新它，避免把本地估算时间冒充成上游纠回时间。
+	creditsUpdatedAt time.Time
+	successCount     int64      // 累计成功
+	errTotal         int64      // 累计错误（供成功率权重 successRate = successCount/(successCount+errTotal)，不清零）
+	lastErr          time.Time  // 最近一次错误时间
+	lastSuccess      time.Time  // 最近一次成功时间
+	tokenUsage       TokenUsage // 聊天请求 token 用量摘要（持久化）
 	// lastCheckinDay 最近一次签到成功的本地日期（"2006-01-02"）。签到成功与上游
 	// 幂等拒绝（"今天已签到"）都算；statusOf 据此输出 CheckinDone 供面板按钮显示
 	// 签到/已签。持久化：跨重启不丢当日状态。
@@ -711,6 +717,8 @@ type stateAccount struct {
 	// CreditsExpiring 快过期积分子集（credits 的子集）。持久化以保留到期路由
 	// （最早到期路由）的偏好——重启后到下次签到之间不应失忆。
 	CreditsExpiring int64 `json:"credits_expiring"`
+	// CreditsUpdatedAt 最近一次从上游成功同步余额/到期桶的时刻（持久化，重启后页脚「最旧同步时间」不失忆）。
+	CreditsUpdatedAt time.Time `json:"credits_updated_at,omitempty"`
 	// CreditsEarliestExpiry / CreditsEarliestRemaining 最早未来到期批次及剩余量。
 	// 与 CreditsExpiring 一并持久化，重启后首次请求仍可沿用最近一次余额快照。
 	CreditsEarliestExpiry    time.Time `json:"credits_earliest_expiry,omitempty"`

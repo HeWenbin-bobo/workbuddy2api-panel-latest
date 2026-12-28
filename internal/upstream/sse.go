@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/misakano7545/workbuddy2api-panel/internal/session"
 )
 
 // errEmptyStream 上游返回 200 但没有有效 SSE 数据帧（空流/只有注释/[DONE]）。
@@ -382,6 +384,9 @@ func AggregateWithSession(r io.Reader, sess *RedactSession) (map[string]any, err
 			for _, c := range calls {
 				delete(c, "index")
 			}
+			// 严格客户端（Codex app-server / T3 Code）要求 id 与 type 非空（借鉴 ithtelab
+			// 0081 / issue #547）：上游整条流都没给 id/type 时兜底补齐。
+			ensureToolCallIDs(calls)
 			message["tool_calls"] = calls
 		}
 	}
@@ -464,13 +469,18 @@ func num64(v any) (float64, bool) {
 }
 
 // mergeToolCallDelta 把流式 tool_call 片段合并到累计对象：
-// id/type/function.name 直覆盖（后续分片通常缺省），function.arguments 拼接。
+// id/type/name 只取**首个非空白值**（后续分片常为 id:"" 或重复 id，绝不允许把已确认的
+// id 覆盖掉，见 ithtelab 0081 / issue #547），function.arguments 顺序拼接。
 func mergeToolCallDelta(merged, delta map[string]any) {
-	if v, ok := delta["id"].(string); ok && v != "" {
-		merged["id"] = v
+	if v, ok := delta["id"].(string); ok && strings.TrimSpace(v) != "" {
+		if cur, _ := merged["id"].(string); strings.TrimSpace(cur) == "" {
+			merged["id"] = strings.TrimSpace(v)
+		}
 	}
-	if v, ok := delta["type"].(string); ok && v != "" {
-		merged["type"] = v
+	if v, ok := delta["type"].(string); ok && strings.TrimSpace(v) != "" {
+		if cur, _ := merged["type"].(string); strings.TrimSpace(cur) == "" {
+			merged["type"] = strings.TrimSpace(v)
+		}
 	}
 	df, _ := delta["function"].(map[string]any)
 	if df == nil {
@@ -481,14 +491,114 @@ func mergeToolCallDelta(merged, delta map[string]any) {
 		mf = map[string]any{}
 		merged["function"] = mf
 	}
-	if v, ok := df["name"].(string); ok && v != "" {
-		mf["name"] = v
+	if v, ok := df["name"].(string); ok && strings.TrimSpace(v) != "" {
+		if cur, _ := mf["name"].(string); strings.TrimSpace(cur) == "" {
+			mf["name"] = strings.TrimSpace(v)
+		}
 	}
 	if v, ok := df["arguments"].(string); ok && v != "" {
 		if prev, _ := mf["arguments"].(string); prev != "" {
 			mf["arguments"] = prev + v
 		} else {
 			mf["arguments"] = v
+		}
+	}
+}
+
+// newToolCallID 为缺失/空白工具调用 id 生成非空兜底 id（call_wb_ + 32 位 hex 消息 ID）。
+// NewMessageID 为「12 hex 毫秒时间戳 + 20 hex crypto/rand」，直接用完整串避免截断后
+// 同毫秒只剩 16 bit 随机熵导致同响应多个缺 id 调用碰撞（评审 LOW 意见）。
+func newToolCallID() string {
+	return "call_wb_" + session.NewMessageID()
+}
+
+// ensureToolCallIDs 为非流式聚合体里仍为空白 id/type 的 tool_call 补齐字段。
+func ensureToolCallIDs(calls []map[string]any) {
+	for _, call := range calls {
+		if call == nil {
+			continue
+		}
+		if v, _ := call["id"].(string); strings.TrimSpace(v) == "" {
+			call["id"] = newToolCallID()
+		} else {
+			call["id"] = strings.TrimSpace(v)
+		}
+		if v, _ := call["type"].(string); strings.TrimSpace(v) == "" {
+			call["type"] = "function"
+		}
+	}
+}
+
+// streamToolState 流式透传时单个调用槽位的身份状态（当前只需记录是否已发过 id）。
+type streamToolState struct {
+	idSent bool
+}
+
+// normalizeStreamToolCallIDs 在 StreamHint 透传前稳定流式 tool_calls 的 id/type
+// （与 stripToolCallNames 正交，后者只管 name、有自己的既有契约测试）：
+//   - 有 index 的标准流：按 (choice, index) 归槽——首片 id 缺失/空白补 call_wb_xxx、
+//     type 缺失/空白补 function；后续分片一律删 id 与 type 键（防累加客户端拼出
+//     "call_1call_1" / "functionfunction"、防覆盖客户端被空串清掉）。
+//   - 无 index 的上游（mergeToolCallsChunk / stripToolCallNames / noteToolCallDelta 同样
+//     兼容的形态，评审 HIGH #1）：带**未见过的新非空 id** 的分片视为新工具调用，必须
+//     保留其真实 id（若删了，第二个并行调用会被客户端并进第一个调用）；已见过的 id
+//     或空白/缺 id 的分片归入最近槽位，若该槽位已发过 id 则删 id、首见则补齐 id。
+func normalizeStreamToolCallIDs(obj map[string]any, state map[string]*streamToolState, lastKey map[int]string, seenIDs map[string]bool) {
+	choices, _ := obj["choices"].([]any)
+	for _, ci := range choices {
+		c, _ := ci.(map[string]any)
+		if c == nil {
+			continue
+		}
+		choiceIdx := 0
+		if v, ok := c["index"].(float64); ok {
+			choiceIdx = int(v)
+		}
+		delta, _ := c["delta"].(map[string]any)
+		if delta == nil {
+			continue
+		}
+		tcs, _ := delta["tool_calls"].([]any)
+		for _, tci := range tcs {
+			tc, _ := tci.(map[string]any)
+			if tc == nil {
+				continue
+			}
+			id, _ := tc["id"].(string)
+			id = strings.TrimSpace(id)
+			var key string
+			if idx, ok := tc["index"].(float64); ok {
+				key = "c" + strconv.Itoa(choiceIdx) + ":i:" + strconv.Itoa(int(idx))
+			} else if id != "" && !seenIDs[id] {
+				// 无 index 且带全新非空 id：新调用，按 id 独立成槽，保留 id。
+				key = "c" + strconv.Itoa(choiceIdx) + ":id:" + id
+			} else if lk := lastKey[choiceIdx]; lk != "" {
+				// 无 index 的空白 id / 已见过 id 的延续分片：归入最近槽位。
+				key = lk
+			} else if id != "" {
+				key = "c" + strconv.Itoa(choiceIdx) + ":id:" + id
+			} else {
+				key = "c" + strconv.Itoa(choiceIdx) + ":i:0"
+			}
+			lastKey[choiceIdx] = key
+
+			st := state[key]
+			if st == nil || !st.idSent {
+				if id == "" {
+					id = newToolCallID()
+				}
+				tc["id"] = id
+				if typ, _ := tc["type"].(string); strings.TrimSpace(typ) != "" {
+					tc["type"] = strings.TrimSpace(typ)
+				} else {
+					tc["type"] = "function"
+				}
+				seenIDs[id] = true
+				state[key] = &streamToolState{idSent: true}
+				continue
+			}
+			delete(tc, "id")
+			delete(tc, "type")
 		}
 	}
 }
@@ -1041,6 +1151,10 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 	// toolCallSeen 跨帧记录 delta.tool_calls 里已发过首片的 index，
 	// 供逐 chunk 透传时收敛 name 为「每 index 一次」（对齐 OpenAI 官方流）。
 	toolCallSeen := map[string]bool{}
+	// toolIDState 跨帧记录调用槽位是否已发过 id（id/type 收敛见 normalizeStreamToolCallIDs）。
+	toolIDState := map[string]*streamToolState{}
+	toolLastKey := map[int]string{}
+	toolSeenIDs := map[string]bool{}
 
 	// firstID 透传流的消息级 id 基准：缓存首个非空上游 id，后续帧缺失/空串时复用
 	// （issue #35：同一条 SSE 消息所有帧共用一个真实 id，后台按 id 归并；此前中间帧
@@ -1094,6 +1208,7 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 		}
 		// 先按 index 收敛 tool_calls name（每 index 仅首片保留，后续分片删 name 键），再规范化透传。
 		stripToolCallNames(obj, toolCallSeen)
+		normalizeStreamToolCallIDs(obj, toolIDState, toolLastKey, toolSeenIDs)
 		// id 续传：首帧非空真实 id 缓存；后续帧缺 id / 空 id 一律用缓存值，
 		// 有自己 id 的帧保持原样（不同流分裂的帧允许各自 id）。
 		if firstID == "" {

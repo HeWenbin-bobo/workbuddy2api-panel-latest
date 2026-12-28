@@ -280,7 +280,9 @@ func fetchDeviceTokenViaSDK(ctx context.Context, nodeExe, sdkDir, version string
 		}
 		return "", fmt.Errorf("Turing SDK 报错: %s", conciseText(msg, 200))
 	}
-	tok, err := cleanDeviceToken(payload.Token)
+	// 上限校验统一交给调用方 c.putPushedDeviceToken（按当前实例 device_token_max_len 判），
+	// 这里只按硬上限 maxDeviceTokenMaxLen 挡离谱输出，避免用户调高实例上限后在这里被默认值截住。
+	tok, err := cleanDeviceTokenMax(payload.Token, maxDeviceTokenMaxLen)
 	if err != nil {
 		return "", fmt.Errorf("Turing SDK 返回非法令牌: %w", err)
 	}

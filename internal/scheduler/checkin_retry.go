@@ -210,7 +210,7 @@ func (s *Scheduler) checkinRetryLoop(ctx context.Context, pending []string, dela
 				continue
 			}
 			a := s.cfg.Pool.AuthByUID(uid)
-			if a == nil || a.IsGlobal() || !a.SupportsPersonalEndpoints() {
+			if a == nil || !a.SupportsPersonalEndpoints() {
 				continue
 			}
 			// 与主循环同一条禁用规则：禁用只关选号、不停保号，但要看开关。
@@ -221,7 +221,13 @@ func (s *Scheduler) checkinRetryLoop(ctx context.Context, pending []string, dela
 				return
 			}
 			called = true
-			done, err := s.checkinOne(a, uid)
+			var done bool
+			var err error
+			if a.IsGlobal() {
+				done, err = s.checkinGlobal(a)
+			} else {
+				done, err = s.checkinOne(a, uid)
+			}
 			switch {
 			case done:
 				log.Printf("[checkin] 补签成功 %s（第 %d 轮 / 共 %d 轮）",

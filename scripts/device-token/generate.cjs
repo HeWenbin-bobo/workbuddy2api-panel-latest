@@ -16,7 +16,8 @@
 const fs = require('node:fs');
 const path = require('node:path');
 
-const MAX_LEN = 65536; // 64 KiB：部分桌面完整特征块令牌达数十 KiB（与网关 DeviceTokenMaxLen 一致）
+const envMax = Number(process.env.DEVICE_TOKEN_MAX_LEN);
+const MAX_LEN = Number.isFinite(envMax) && envMax >= 1024 && envMax <= 1048576 ? Math.floor(envMax) : 131072; // 默认 128 KiB（与网关默认 device_token_max_len 一致；网关推送按实例上限复检）
 
 function parseArgs(argv) {
   const out = {};

@@ -157,8 +157,9 @@ func TestWebActivityGlobalRunsFullChain(t *testing.T) {
 	}
 }
 
-// TestWebActivityGateDefaultOff 缺省配置下活跃轮次不再碰网页腿：国际号只发
-// /v2/report，零 console/as 调用（否则每天白建一条真实会话、占一条活跃名额）。
+// TestWebActivityGateDefaultOff 自动活跃轮次不再触发网页腿（国际版每日活跃奖励已由官方取消，
+// 2026-12-28 起 runActivity 跳过 global 且不再自动调 runWebActivityLeg）；直接调用
+// runWebActivityLeg 的链路本身仍保持可用（兼容诊断与既有单测）。
 func TestWebActivityGateDefaultOff(t *testing.T) {
 	withGlobalSwitch(t)
 	fastActivity(t)
@@ -175,14 +176,14 @@ func TestWebActivityGateDefaultOff(t *testing.T) {
 	off, fOff := newSched(true)
 	off.RunActivityNow()
 	if fOff.sawPath("/console/as/conversations/") {
-		t.Errorf("关闭时不该建云会话: %v", fOff.paths)
+		t.Errorf("自动活跃轮次不该建云会话: %v", fOff.paths)
 	}
 
-	// 对照：同一路径把开关打开就会建会话，证明上面那条是开关生效而不是链路坏了。
+	// 即便旧配置把 web_activity_enabled 留成 true（WebActivityDisabled=false），自动轮次也不再触发网页腿。
 	on, fOn := newSched(false)
 	on.RunActivityNow()
-	if !fOn.sawPath("/console/as/conversations/") {
-		t.Errorf("打开时应当建云会话: %v", fOn.paths)
+	if fOn.sawPath("/console/as/conversations/") {
+		t.Errorf("国际版活跃奖励已下线，自动轮次不应再建云会话: %v", fOn.paths)
 	}
 }
 

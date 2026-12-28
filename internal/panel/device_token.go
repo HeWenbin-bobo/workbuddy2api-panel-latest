@@ -16,6 +16,7 @@ package panel
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"time"
@@ -23,7 +24,18 @@ import (
 	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 )
 
-const deviceTokenBodyMax = 128 << 10
+// deviceTokenBodySlack 推送 JSON 信封余量（字段名、ttl_seconds、转义冗余）。
+const deviceTokenBodySlack = 8 << 10
+
+// deviceTokenBodyLimit 推送请求体上限跟随当前实例令牌上限动态取值（令牌上限 + 信封余量），
+// 避免「调大了 device_token_max_len 但请求体先被硬编码上限拒掉」（上游 PR #449 / issue #441）。
+func deviceTokenBodyLimit(c *upstream.Client) int64 {
+	maxLen := upstream.DefaultDeviceTokenMaxLen
+	if c != nil {
+		maxLen = c.DeviceTokenMaxLenValue()
+	}
+	return int64(maxLen) + deviceTokenBodySlack
+}
 
 // deviceTokenPutBody 推送请求体（ttl_seconds 省略/0 = 不设硬过期，上限 86400）。
 type deviceTokenPutBody struct {
@@ -40,11 +52,13 @@ func (p *Panel) upstreamForDeviceToken(w http.ResponseWriter) *upstream.Client {
 	return p.cfg.Upstream
 }
 
-// decodeDeviceTokenPut 解析并校验推送请求体（上限 128 KiB，容纳 64 KiB 令牌；业务校验由 upstream 层做）。
-func decodeDeviceTokenPut(w http.ResponseWriter, r *http.Request) (token string, ttl time.Duration, ok bool) {
-	raw, err := io.ReadAll(io.LimitReader(r.Body, deviceTokenBodyMax+1))
-	if err != nil || len(raw) > deviceTokenBodyMax {
-		writeErr(w, http.StatusBadRequest, "invalid body (max 128 KiB)")
+// decodeDeviceTokenPut 解析并校验推送请求体（上限 = 令牌上限 + 信封余量；业务校验由 upstream 层做）。
+// 调用前 deviceTokenPutForUID 已校验 Upstream 非 nil。
+func (p *Panel) decodeDeviceTokenPut(w http.ResponseWriter, r *http.Request) (token string, ttl time.Duration, ok bool) {
+	lim := deviceTokenBodyLimit(p.cfg.Upstream)
+	raw, err := io.ReadAll(io.LimitReader(r.Body, lim+1))
+	if err != nil || len(raw) > int(lim) {
+		writeErr(w, http.StatusBadRequest, fmt.Sprintf("invalid body (max %d KiB)", lim>>10))
 		return "", 0, false
 	}
 	var req deviceTokenPutBody
@@ -86,7 +100,7 @@ func (p *Panel) deviceTokenPutForUID(w http.ResponseWriter, r *http.Request, uid
 	if c == nil {
 		return
 	}
-	tok, ttl, ok := decodeDeviceTokenPut(w, r)
+	tok, ttl, ok := p.decodeDeviceTokenPut(w, r)
 	if !ok {
 		return
 	}

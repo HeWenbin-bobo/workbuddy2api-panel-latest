@@ -19,7 +19,7 @@
 | 验证 / 起服务 / 跑测试 / 浏览器冒烟 / 远端部署 | `references/AGENTS-verification.md`（Docker、node、GOPROXY、Playwright/agent-browser 的具体命令与坑） |
 | 查某轮改了什么 / 验收数字 / 参考仓巡查结论 | `references/AGENTS-progress.md`（进度记录，最新轮在最前） |
 
-> **当前基线**：Go 1.26.10，全部包跑 `go build ./...` + `go test ./...`（2026-12-27 融合②收尾计数：642 个 `*_test.go`、34 个测试包、957 个跟踪文件、86 个 `TestAppJS*`；以后写新文件后按 `git ls-files '*_test.go' | wc -l` 与 `git ls-files '*_test.go' | xargs -n1 dirname | sort -u | wc -l` 更新，别沿用过时数字）。执行事实以当前代码为准；历史记录用于追溯，不用旧结果替代本轮验收。
+> **当前基线**：Go 1.26.10，全部包跑 `go build ./...` + `go test ./...`（2026-12-28 融合轮收尾实测：648 个 `*_test.go`、34 个测试包、964 个跟踪文件、86 个 `TestAppJS*`；以后写新文件后按 `git ls-files '*_test.go' | wc -l` 与 `git ls-files '*_test.go' | xargs -n1 dirname | sort -u | wc -l` 更新，别沿用过时数字）。执行事实以当前代码为准；历史记录用于追溯，不用旧结果替代本轮验收。
 
 ## 参考资料（references/）
 
@@ -29,7 +29,7 @@
 |---|---|---|
 | `references/AGENTS-structure.md` | 项目结构速查（命令入口 / 核心包 / 脚本与 CI）、文件分类与仓库整洁、账号文件命名约定 | 找目录、判断文件该放哪、改账号文件命名 |
 | `references/AGENTS-verification.md` | 验证与验收（Docker 测试、起真实二进制冒烟、浏览器 E2E、协议验收、远端部署与 QwenPaw 通道） | 跑测试、起服务、做浏览器冒烟、远端部署 |
-| `references/AGENTS-pitfalls.md` | 踩过的坑 1–53（编号稳定，不重排，新增从 54 起） | 排查 / 回写历史缺陷教训 |
+| `references/AGENTS-pitfalls.md` | 踩过的坑 1–55（编号稳定，不重排，新增从 56 起） | 排查 / 回写历史缺陷教训 |
 | `references/AGENTS-progress.md` | 进度记录（各轮改动 / 合并 / 验收记录，最新轮在最前） | 追溯某轮改了什么、验收数字、参考仓巡查结论 |
 
 > 这些文件都是 `AGENTS.md` 的从属材料：与 `AGENTS.md` 冲突时以 `AGENTS.md` 为准；改 `AGENTS.md` 的规则时记得同步检查对应 references 文件。
@@ -71,7 +71,7 @@
 - 12-27 批次②（在新分支 `feat/upstream-fusion-2026-12-27b`，合入上游 `364e667..4ea2c16` 共 3 个提交 + 参考仓借鉴 3 项）：
   - **上游合并内容**：`06bc73e`/`f3da05d`/`4ea2c16`——X-Device-Token 解析优先级重构为「按号内存推送 > `device_token_file`（单文件或按号目录 `<dir>/<uid>.txt`，5 秒热读缓存，目录缺号严格不回退）> 全局内存推送（含内置可选 turing-sdk 供给器）> 账号凭证 > 全局静态兜底」；GL（国际版）默认不发 `X-Device-Token`（`upstream.device_token_intl=true` 才发，防多号共用令牌被关联）；新增内存推送 REST API（`GET/PUT/DELETE /panel/api/device_token`、`POST .../refresh`、按号 `PUT/DELETE .../device_token`）与 `device_token_intl` / `device_token_sdk_dir` / `device_token_node` 三个热生效配置键（`device_token`/`device_token_file` 也移出重启清单改热生效）；内置供给器默认关（`device_token_sdk_dir` 空即不拉起子进程），调用用户本机自备官方 SDK 而非伪造令牌。文本冲突 2 处（`config.example.json` 与 `client.go` 字段注释块），均取上游新结构 + 同步本地注释口径，并同步 `headers.go`「X-Device-Token 两侧都发」旧注释为「CN 默认发、GL 默认由 intl 开关决定」。
   - **吸收 3 项**（按本仓 Go 架构实现并补测试）：
-    - yreidev `1d0b6bdd`（对照 hub v2.9.2 `22bfa87b`）：设备令牌上限 **4 KiB → 64 KiB（65536 字节）**、推送请求体 **16 KiB → 128 KiB**——上游刚改的 4 KiB 仍会被部分桌面版本数十 KiB 的完整特征块拒收；全链路同步 `DeviceTokenMaxLen`、`deviceTokenBodyMax`、`scripts/device-token/generate.cjs` 的 `MAX_LEN` 与 README/`config.example.json` 注释，旧测试写死 5000/20KiB 的超限夹具改为相对常量构造。
+    - yreidev `1d0b6bdd`（对照 hub v2.9.2 `22bfa87b`）：设备令牌上限 **4 KiB → 64 KiB（65536 字节）**、推送请求体 **16 KiB → 128 KiB**——上游刚改的 4 KiB 仍会被部分桌面版本数十 KiB 的完整特征块拒收；全链路同步 `DeviceTokenMaxLen`、`deviceTokenBodyMax`、`scripts/device-token/generate.cjs` 的 `MAX_LEN` 与 README/`config.example.json` 注释，旧测试写死 5000/20KiB 的超限夹具改为相对常量构造。（注：64 KiB 为 12-27 当时口径；12-28 起升级为 `device_token_max_len` 可配、默认 **128 KiB** 对齐 hub v2.9.2 实际值，见下方「12-28 批次」。）
     - 对照 hub `wb_classic_limits.py` `is_channel_rejection`：`IsChannelBlockedBody` 补数字码 **11128** 识别（原只查子串 `"11-128"`，导致 `{"code":11128,"msg":"unapproved channel"}` 归 `ErrContentBlocked` 后不同号重发一次）；用 JSON 精确比较 `hasBusinessCode` 而非 `HasCodeMarker` 子串，防 `111280` 误匹配（见踩坑 52）。
     - 对照 hub `5fa8e3c0`（按号设备令牌来源诊断）并补齐上游前端零入口缺口：把优先级判定抽成唯一权威 `resolveDeviceTokenDetail`（`resolveDeviceToken` 与 `ExplainDeviceToken` 共用，**判据同源**，中文原因也由 Go 侧产出，面板不写第二份判据），新增 `GET /panel/api/accounts/{uid}/device_token_status`（只回 `source`/`ready`/`allowed`/`token_prefix`/`token_len`/`reason`，绝不回完整 token，`auth.DeviceTokenValue()` 加锁读取）；面板「上游与高级」补 4 个非密钥热生效配置控件（`device_token_file`/`device_token_intl`/`device_token_sdk_dir`/`device_token_node` 走 `CFG_MAP`，自动支持环境变量托管禁用；`device_token` 静态敏感值遵循面板 secret 不进通用表单惯例，改走内存推送）、全局状态卡（含清缓存重读 `POST .../refresh`、全局内存令牌推送/清除）、按号来源诊断（含 uid datalist 自动补全）。规则「命名参考上游 releases + 每次 Release 必须有 history + 每次 commit 详细 body + workflow 中 `--title "v${VERSION}"`」由 `cmd/server/agents_rules_test.go` 钉住执行端。
   - **对照后明确不吸收**：
@@ -85,6 +85,13 @@
     - modelmux `99969192`（模型偏好不被渠道冷却丢弃）：本仓 `models.routes` 路由与渠道×模型池耦合方式不同，无对应「整渠道冷却顺延到其它家」路径。
   - **设备令牌合并注意**：上游再改 `resolveDeviceToken` 时必须同步改 `resolveDeviceTokenDetail`（本仓两者合一，detail 是唯一实现，别在上游合入时又把裸 `resolveDeviceToken` 复活成两份判据）；`GL` 默认不发 `X-Device-Token` 是上游 `device_token_intl` 默认 false 的设计（避免多号关联），别当成「RPC 全链路两侧都发」的旧注释改回去。
 
+- 12-28 批次（在新分支 `feat/upstream-fusion-2026-12-28`；`upstream/main` 仍为 `4ea2c16`（已全在本仓，0 个新提交，上游仅新发指向 `4ea2c16` 的标签 `v2026.12.27.2326`），改为吸收上游**未合入 main 的开放 PR / 新 issue 修复**与参考仓新提交）：
+  - **上游开放 PR 吸收 5 项**：① PR #452（`b310969`，issue #451）抽 `recomputeEntryRulesLocked` 并在 `upsertLocked`（含 parked 复活）与 `Reconcile`（`AdoptNewer` 换域）重算规则快查表，修 global 号重启沿用 cn 白名单导致 `model_not_allowed`；② PR #446（`06bb658`，issue #445）`tokensPerSecond` 增加 `maxPlausibleTPS=600` 与 `maxTTFBGenRatio=20` 生成窗口可信度守卫；③ PR #449 思路改造吸收为「设备令牌上限可配 `upstream.device_token_max_len`（env `WB2A_DEVICE_TOKEN_MAX_LEN`，1024..1048576，0=恢复默认），推送 body 上限 = 令牌上限 + 8 KiB 动态跟随」——**不搬其包级可变变量 `DeviceTokenMaxLen`**（有 `-race` 竞争），改为存在 `Client.deviceTokenMaxLen` 由 `dtCfgMu` 保护、全链路按 `DeviceTokenMaxLenValue()` 同源读取，且**默认上限直接对齐 hub v2.9.2（PR #268）实际值 128 KiB（131072）**（纠正 12-27 注释误把 hub v2.9.2 写成 64 KiB），顺带修掉上轮 `scripts/device-token/README.md` 的「664 KiB」笔误；④ PR #444 `c19e3f8`「测」选择框改 `document.body` 下 `position:fixed` 浮层（防横向滚动挤出视口，再点同按钮收起）；⑤ PR #453 中 3 项：`e12ac41`/`47c2e8e` 命中率曲线右轴 <50% 自适应降 0 与空档 `.hitgap` 虚线，`4ecb9e1` 会话粘性本地 JSON 落盘（`internal/session/persist.go`，`safefile.Write` 原子写 + 复用 Timer 2s 去抖 + 15s 最大等待防持续流量饥饿 + `persistWrite` 写盘串行锁防旧快照晚写覆盖 + `StopGC` 首次冲盘幂等 + 与 Upstash 共存合并 MRU 尾候选，`stateSibling` 路径 `session-sticky.json`，只存 key/uids/model/时间戳）。
+  - **上游新 issue 真缺陷修复（issue #450）**：① `deductExpiryLocked` 与 `statusOf` 都跳过/剔除精确到期时刻 `ExpireAt` 已过的桶（不再拿作废桶抵消费、不显示已过期桶为「今天到期」）；② `GET /panel/api/packages` 拉到普通 CN 个人号真实包后调 `SetExpiryBucketsFromPackages` 顺手纠回池内到期桶（不动 `e.credits`/`creditsTotal`，失败号/global 号/企业号不写，避免空桶误清）；③ 余额刷新失败非 429 按 2 分钟短退避（`balanceRetryAt`，不干扰 429 域级退避），`lastBalanceRefresh` 只在 `queried > 0` 时更新，池透出 `credits_updated_at` 与 overview `balance_oldest_synced_at`，到期提醒页脚展示空闲号间隔与最旧账号桶同步时刻。
+  - **上游 E2E 新抓出的本仓真缺陷（踩坑 54）**：`classifyCheckin` 在 `IsAlreadyCheckin` 分支把 `State` 改为 `already` 时同步清 `Inactive=false`（上游 1002 + 「今天已签到」文案不再被面板覆盖成 `inactive`）；「国际版网页会话腿」移出 `cfgForm` 与 `CFG_MAP` 改纯 `<div class="hint">` 说明（旧配置键在 Go/`config.example.json` 与磁盘 `mergeConfigMaps` 中原样保留，`TestConfigFormMatchesCFGMap` 一一对应通过；初版给它加 disabled 会被配置回填 `el.disabled = managed.includes(...)` 清掉，且即便禁用也是可被误读的假开关）。
+  - **参考仓吸收 4 项**：① ithtelab/workbuddy-manager `89e7d92`（0081 补丁 / #547）工具调用身份字段稳定——`mergeToolCallDelta` 的 id/type/name 只取首个非空白值，`StreamHint` 新增 `normalizeStreamToolCallIDs`（首片缺 id 补 `call_wb_`、缺 type 补 `function`，后续分片删 `id` 与空白 `type`，防客户端累加或清空 call_id），`Aggregate` 收尾 `ensureToolCallIDs`；**`stripToolCallNames` 签名与「只动 name」契约保持不变**；② niyouqianma/workbuddy2api-hub `fe19457` + 上游 issue #434 + CangShui v1.14.51 国际版规则变更——国际版原每日 30 积分活跃奖励已取消、改发每日签到（25 积分基础 + 阶梯），`runActivity` 不再对 global 发 `/v2/report` 或自动建网页会话腿（`web_activity_enabled` 保留配置键兼容、UI 标「已停用」），`checkinGlobal` 补 `taskhist` 台账，`runCheckin` 中 global 签到后顺流刷新余额与到期桶（对照 hub `70f580e`）；③ hub `22bfa87`（PR #268）设备令牌 128 KiB 默认上限（同上）。
+  - **对照后明确不吸收（本轮巡查）**：yreidev `3e2d2bb`/`63e2824` 刷新后仍 401 防抖与空窗守卫（本仓 `RefreshToken` 已有按 UID 单飞 + `renewed` 结果复用窗 + 网关 401 已由 `gateway401` 合并后走 `VerifySessionByRefresh`，refresh 成功只进 60s 软冷却，不会每次请求连换 RT）；yreidev `d9f4122` 看门狗掐流哨兵（本仓 `continueReader.clientGone()` 已只看客户端请求 `ctx` 区分看门狗，非流式看门狗超时按上游断流换号重试属既有语义）；yreidev `9821e4a`/`5b6a85b` 换号重派生显式 `prompt_cache_key`/会话 ID（维持 issue #35 轮级聚合契约）；上游 PR #448 到期积分两层选号（1515 行大改，改动 `pick`/`demand` 核心调度且仍 open 未合入，风险高于收益）；上游 PR #444 DeepSeek 官网价折算卡与 PR #453 跨域借调 `realm_pool_join`/`max_share`（本仓未合入上游对应跨域借调主干，PR 尚 open 且改动面数千行）；上游 PR #436 meta 默认/免费模型（PR 被上游关闭未合并，本仓 `clientpick` 已有速度预设与付费变体单列口径）；TraeWorkAssistant #317 CodeArts 护栏拒答与 #316 CodeArts vault 落库锁（CodeArts 专属，本仓无 CodeArts 通道；本仓 `persistRefreshed` 已有 `SaveAtomicRetry` 退避重试 + 失败打 ERR 留痕）；CLIProxyAPI `3fd0027`（Gemini thought signature 专属）；International 主动会话心跳（沿用 12-27 结论：扩大风控暴露面，不引入定时上报）。
+
 > 每轮「参考仓巡查」的逐项对照结论（吸收了什么 / 为什么不搬）见各轮 commit message（`git log --grep=参考仓巡查`）；本节只列**已吸收/已对照**的能力入口。
 
 **吸收纪律**：hub 的实现是 Python/另一套架构，吸收时**按本仓 Go 架构重写并补回归测试**，不直接搬运；引用处写明 hub 的 issue/PR 号或文件名便于追溯。新增「参考上游」只在 `AutoBot.yml` 的 `repos` 清单里登记，**不**新增 git remote（`upstream` 只指向 `misakano7545/workbuddy2api-panel`，避免 `git fetch upstream` 拉错仓）。 `smart-open/TraeWorkAssistant` 等其它参考仓同样只读对照、只登记在 `AutoBot.yml` 的 `repos` 清单。
@@ -96,7 +103,7 @@
 
 - 未经明确确认不执行 `git commit/tag/push`；`reset/rebase`、强推和删除历史必须明确指示。提交前检查 `git status` 与 `git diff --cached`。
 - 提交信息沿用本仓惯例：`<type>(<scope>): 中文描述`（`feat/fix/chore/test`，scope 如 `panel`/`pool`/`upstream`/`proxypool`/`autobot`/`server`）；关联 issue 在句尾标 `（issue #N）`。
-- **每次 commit 都要写详细到底做了什么**（用户要求，2026-12-19；2026-12-21 再次强调「把这条规则写进去」；2026-12-24 与 2026-12-27 收尾两次再次点名保留；由 `cmd/server/agents_rules_test.go` 测试钉住原文与 CI 执行端）：**每一次** commit（不只是大改/合并）标题之外都必须有 body，逐条写清楚「做了什么 / 为什么这样做 / 涉及哪些模块或文件 / 验证方式与结果 / 未验证项（如有） / 风险与回滚」。不要一句话 commit、不要只写标题；合并/大改的 body 按条目列关键决策；纯文档/测试提交也要写清核对方式。正文用中文，结尾带 `Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>`。
+- **每次 commit 都要写详细到底做了什么**（用户要求，2026-12-19；2026-12-21 再次强调「把这条规则写进去」；2026-12-24、2026-12-27 收尾与 2026-12-28 保存进度收尾多次点名保留；由 `cmd/server/agents_rules_test.go` 测试钉住原文与 CI 执行端）：**每一次** commit（不只是大改/合并）标题之外都必须有 body，逐条写清楚「做了什么 / 为什么这样做 / 涉及哪些模块或文件 / 验证方式与结果 / 未验证项（如有） / 风险与回滚」。不要一句话 commit、不要只写标题；合并/大改的 body 按条目列关键决策；纯文档/测试提交也要写清核对方式。正文用中文，结尾带 `Co-Authored-By: Claude Opus 5 <noreply@anthropic.com>`。
 - **用户明确说「commit / push / 合回 main」时即视为授权**：按「先 commit（详细 body）→ 在 main 上 ff-only 合入分支（若分支领先 main 多笔，`main` 上 `git merge --ff-only <分支>` 即可把整条分支的提交线性带入）→ `git push origin main`」执行；仍只推 `origin`，绝不推上游（见「上游边界」）。未获明确指示时不得擅自 commit/tag/push。
 - **每次收尾交付（保存进度 / 整理文件 / 更新文档 / 合回 main）都要按同一条 checklist 走**：① 读 `git status` 与 `git log`，确认工作区干净、无未跟踪文件、无子目录残留 `.omc/`（`internal/panel/.omc/` 这种会随 OMC 在子目录运行再生，`rm -rf` 即可）；② 根目录只留受跟踪的 16 个文件 + `references/`（AGENTS 参考资料）+ `.gitignore` 覆盖的 `.omc/`/`.idea/`/`.remember/`；③ 新学到的经验写进 `references/AGENTS-pitfalls.md` 的「踩过的坑」（编号 +1，不重排）、每轮做了什么写进 commit body（`git log` 即历史）、基线计数更新为当前 `git ls-files` 实数；④ commit 用详细 body（见上一条）；⑤ `bash` 里验证并清理临时文件/容器后，再 ff-only 合 main 并 push。
 - 在 main 上直接做小修可以，但较大改动或 CI/发布相关改动先开分支验证，再合 main。
@@ -251,7 +258,7 @@ AutoBot（`scripts/autobot.py` + `AutoBot.yml` + `.github/workflows/autobot.yml`
 
 **每次 Release 都必须有 history 正文**，写清楚这次发版包含什么——不能留空 body，也不能只有一行链接。
 
-> **反面教材（上游实测踩坑，2026-12-27 核查）**：上游近 8 个 Release 里有 3 个（`v2026.12.25.2259`、`v2026.12.6.812`、`v2026.12.4.1721`，2026-12-27 实时复查 GitHub API）body **只有一行 `**Full Changelog**: ...` 链接，没有任何改动条目**。原因是 `--generate-notes` 按「上一标签以来合入的 PR」生成条目——若区间内全是直接 push 的提交（没有 PR），GitHub 就只吐一行 Full Changelog。本仓工作流 `binaries.yml` 已在 `gh release create --generate-notes` 后加了兜底：**正文没有项目符号改动条目时，自动用 `<上一标签>..<当前标签>` 的 `git log` 补写中文 `## 本次发版包含` 正文并回读核对**，所以这条规则在本仓有 CI 执行端，不是靠口头约定。
+> **反面教材（上游实测踩坑，2026-12-27 核查）**：上游近 9 个 Release 里有 4 个（`v2026.12.27.2326`（2026-12-28 实时复查新增）、`v2026.12.25.2259`、`v2026.12.6.812`、`v2026.12.4.1721`）body **只有一行 `**Full Changelog**: ...` 链接，没有任何改动条目**。原因是 `--generate-notes` 按「上一标签以来合入的 PR」生成条目——若区间内全是直接 push 的提交（没有 PR），GitHub 就只吐一行 Full Changelog。本仓工作流 `binaries.yml` 已在 `gh release create --generate-notes` 后加了兜底：**正文没有项目符号改动条目时，自动用 `<上一标签>..<当前标签>` 的 `git log` 补写中文 `## 本次发版包含` 正文并回读核对**，所以这条规则在本仓有 CI 执行端，不是靠口头约定。
 
 上游两种参考形态都可以接受（本仓发版统一走工作流兜底 + 视需要人工润色）：
 
@@ -272,6 +279,7 @@ AutoBot（`scripts/autobot.py` + `AutoBot.yml` + `.github/workflows/autobot.yml`
 - 标签与 Release 标题严格相同，格式为 `v<上海日期>.<上海时分>`（不补零），未打 `v1.x`；
 - `gh release view "v$VERSION" --json body` 回读 body **非空且至少含一条改动说明**，不能只有 `**Full Changelog**` 链接；
 - 若用中文 history，正文写清本次合入了哪些上游提交 / 本仓自有功能与修复、关键验证结论。
+- 本规则「命名参考上游 releases」+「每次 Release 必须有 history」+「每次 commit 写详细 body」三者由 `cmd/server/agents_rules_test.go`、`cmd/server/release_workflow_test.go`（含假 `gh` + 真实临时 git 仓的行为测试 `TestReleaseHistoryFallbackScriptBehaviors`）钉住；**每次 commit 写详细中文标题与正文也是 Release history 可读的前提**（CI 兜底逐条取自 commit 标题）。
 
 ### 打标签
 

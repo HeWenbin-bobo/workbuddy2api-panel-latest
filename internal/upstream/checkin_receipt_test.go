@@ -169,3 +169,33 @@ func TestCheckinInactiveCodes(t *testing.T) {
 		})
 	}
 }
+
+// TestCheckinCode1002WithAlreadyMsgIsAlreadyNotInactive 上游部分端点用 code=1002 返回「今天已签到」：
+// 文案已明确是已签到时 Inactive 必须为 false（否则面板 accountCheckin 会把 already 覆盖成
+// 「活动未开放」、checkinGlobal 台账也会把已签错记为未签，违反判据同源）。纯「无资格」1002 仍 inactive。
+func TestCheckinCode1002WithAlreadyMsgIsAlreadyNotInactive(t *testing.T) {
+	shortBillingRetry(t)
+	cases := []struct {
+		name         string
+		status       int
+		body         string
+		wantState    CheckinState
+		wantInactive bool
+	}{
+		{"1002 + 今天已签到 http400 → already 且非 inactive", 400, `{"code":1002,"msg":"今天已签到，请勿重复签到"}`, CheckinAlready, false},
+		{"1002 + already checked in http400 → already 且非 inactive", 400, `{"code":1002,"msg":"already checked in today"}`, CheckinAlready, false},
+		{"1002 无资格文案 → 仍 failed + inactive", 400, `{"code":1002,"msg":"无参与资格"}`, CheckinFailed, true},
+		{"1003 活动已结束 → 仍 failed + inactive", 400, `{"code":1003,"msg":"活动已结束"}`, CheckinFailed, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testClient(func(r *http.Request) (*http.Response, error) {
+				return jsonResp(tc.status, tc.body), nil
+			})
+			rec, _ := c.CheckinReceipt(&auth.Auth{AccessToken: "at"})
+			if rec.State != tc.wantState || rec.Inactive != tc.wantInactive {
+				t.Fatalf("got state=%q inactive=%v, want state=%q inactive=%v", rec.State, rec.Inactive, tc.wantState, tc.wantInactive)
+			}
+		})
+	}
+}

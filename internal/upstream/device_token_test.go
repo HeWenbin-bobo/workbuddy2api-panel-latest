@@ -141,7 +141,7 @@ func TestDeviceTokenFromConfigOrFile_Overrides(t *testing.T) {
 	}
 }
 
-// TestDeviceTokenFileTooLarge 文件超过 DeviceTokenMaxLen（64 KiB）上限时忽略不注入。
+// TestDeviceTokenFileTooLarge 文件超过 DeviceTokenMaxLen（128 KiB）上限时忽略不注入。
 func TestDeviceTokenFileTooLarge(t *testing.T) {
 	dir := t.TempDir()
 	fp := filepath.Join(dir, "device_token")

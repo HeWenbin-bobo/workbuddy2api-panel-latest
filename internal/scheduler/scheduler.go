@@ -207,6 +207,8 @@ type Scheduler struct {
 	// 活跃号每轮都到期，空闲号每 balanceIdleRefreshEvery 轮才到期一次。
 	balanceDueMu sync.Mutex
 	balanceDueAt map[string]time.Time
+	// balanceRetryAt 非 429 余额查询失败后的单号短退避（不占用 balanceDueAt 记账）。
+	balanceRetryAt map[string]time.Time
 	// balanceLimitMu/balanceLimit 各 realm 的余额查询 429 连击与退避。上游已经在
 	// 限流时继续按分钟级刷，只会延长封锁，故整域停刷一段时间（见 nextBalanceLimit）。
 	balanceLimitMu sync.Mutex
@@ -776,33 +778,40 @@ func (s *Scheduler) runCheckin(ctx context.Context, spread bool) {
 		if a == nil || (a.RefreshTokenValue() == "" && !a.IsAPIKey()) {
 			continue
 		}
-		// 国际版签到：**不是**「无签到体系」——checkin-activity-status 与 daily-checkin
-		// 两个端点在国际域都存在（2026-10-29 复验：前者 200，后者在活动未开启时
-		// 400 code=10001），国际客户端的 main/account.js 里也有 checkinStatus /
-		// claimDailyCheckin 两个方法。与 CN 的差别只在**判据**：国际版活动长期处于
-		// 未配置状态（active=false、start/end 全空），盲发写请求只会每天撞一次 10001，
-		// 白白多一次风控面。故国际版走「先查 status，仅 active 且当日未签才 claim」。
+		// 国际版走每日签到端点（checkin-activity-status + daily-checkin），不模拟对话活跃。
+		// 2026-12-16 起活动已开放（每日 25 积分 + 阶梯）；仍先查 status，仅 active 且当日
+		// 未签才 claim，活动未开启时零写请求（不每天盲撞 400 code=10001）。
 		// 经 auth.Realm() 统一判定：逃生门（global.enabled=false）下 global 账号被降级
 		// 为 cn、按 CN 处理——这是逃生门的刻意语义（纯 CN 部署锁死一切 global）。
 		if a.IsGlobal() {
-			s.checkinGlobal(a)
-			continue
-		}
-		if !plan.wait(ctx, st.UID) {
-			return // ctx 取消：剩余账号下轮再签
-		}
-		// 企业版无签到体系：上游对 POST /v2/billing/meter/daily-checkin 直接
-		// 400 code 10001「企业账号不支持该操作」。跳过签到，但**不 continue**——
-		// 下方余额查询照常跑（企业额度走 get-enterprise-user-usage 口径，且是
-		// credit_floor 判定与面板额度展示的唯一数据源）。
-		if a.SupportsPersonalEndpoints() {
-			done, cerr := s.checkinOne(a, st.UID)
+			if !plan.wait(ctx, st.UID) {
+				return
+			}
+			done, cerr := s.checkinGlobal(a)
+			// 国际版每日收益现在只靠签到（原活跃奖励已取消）：瞬时失败同样进补签队列，
+			// 由 checkinRetryLoop 分发回 checkinGlobal（判据同源，不在重试循环另写一份逻辑）。
 			if !done && cerr != nil && upstream.IsTransientBilling(cerr) && !errors.Is(cerr, errCheckinActivityClosed) {
-				// 只有「过一会儿再试可能好」的失败才值得排补签。业务拒绝（企业号、
-				// 参数错）重试必然同样失败，排进去只会每天多打几轮无效请求。
-				// errCheckinActivityClosed（活动已结束 / 1002 无资格 / 1003 活动结束）是
-				// 普通 error，IsTransientBilling 会把它当网络错误放行，必须显式排除。
 				retryUIDs = append(retryUIDs, st.UID)
+			}
+			// 不 continue：顺流进入下方公共 UserResourceSnapshot 段，签到后顺手刷新
+			// 积分与到期桶（hub 70f580e：签到成功立即刷新积分快照，不等下一轮后台刷新）。
+		} else {
+			if !plan.wait(ctx, st.UID) {
+				return // ctx 取消：剩余账号下轮再签
+			}
+			// 企业版无签到体系：上游对 POST /v2/billing/meter/daily-checkin 直接
+			// 400 code 10001「企业账号不支持该操作」。跳过签到，但**不 continue**——
+			// 下方余额查询照常跑（企业额度走 get-enterprise-user-usage 口径，且是
+			// credit_floor 判定与面板额度展示的唯一数据源）。
+			if a.SupportsPersonalEndpoints() {
+				done, cerr := s.checkinOne(a, st.UID)
+				if !done && cerr != nil && upstream.IsTransientBilling(cerr) && !errors.Is(cerr, errCheckinActivityClosed) {
+					// 只有「过一会儿再试可能好」的失败才值得排补签。业务拒绝（企业号、
+					// 参数错）重试必然同样失败，排进去只会每天多打几轮无效请求。
+					// errCheckinActivityClosed（活动已结束 / 1002 无资格 / 1003 活动结束）是
+					// 普通 error，IsTransientBilling 会把它当网络错误放行，必须显式排除。
+					retryUIDs = append(retryUIDs, st.UID)
+				}
 			}
 		}
 		// 分桶查余额：配置窗口内的积分单独标记，同时记录最早未来到期批次与
@@ -858,15 +867,17 @@ func (s *Scheduler) runActivity(ctx context.Context, spread bool) {
 		if !a.SupportsPersonalGrowth() {
 			continue
 		}
+		// 国际版每日活跃奖励（原每日 30 积分）已被官方取消、改由每日签到发放
+		//（上游 issue #434；对照 hub fe19457 停发每日活跃、CangShui v1.14.51「国际站只做
+		// 每日签到，不模拟聊天或完成活跃任务」）。继续对 global 号发 /v2/report 与建网页
+		// 活跃会话既无积分收益、又白增风控暴露面，故自动活跃上报只跑 CN 个人号；
+		// global 号的每日收益统一走上方 runCheckin 的 checkinGlobal。
+		if a.IsGlobal() {
+			continue
+		}
 		if !plan.wait(ctx, st.UID) {
 			return // ctx 取消：剩余账号下轮再报
 		}
-		// 注意：活跃上报**不**跳过 global 账号（上游 a190252 同口径）。国际版
-		// /v2/report 在 workbuddy.ai 上实测 code=0 可用（PR #45），billingBase(a)
-		// 按 realm 切 base、BillingHeaders 按 realm 切 Origin/Referer/UA——此前
-		// 照抄的「D4 门控：global 无任务中心/活跃体系」会让国际版从不发上报，
-		// 连登永远点不亮、每日积分拿不到。签到/旅行各自的 global 门控不在此列
-		// （它们确实没有国际版端点），别顺手删。
 		if !first {
 			if !sleepCtx(ctx, activityAccountDelay) {
 				return // 优雅停机：不等限速睡满，剩余账号下轮再报
@@ -881,14 +892,8 @@ func (s *Scheduler) runActivity(ctx context.Context, spread bool) {
 		} else {
 			s.checkActivityStreak(a) // 上报成功 → 回读 streak 自检
 		}
-		// 国际版另有网页通道腿（issue #111）：默认关（WebActivityDisabled）。上游实测
-		// 每日 30 积分的判据是活跃上报本身，网页会话不是必要条件（对照号从没跑过会话
-		// 照样 +30），而这条腿每天要为每个国际号建一条真实会话、占一条活跃名额
-		// （上限 10，漏收尾就永久少一条）。需要时用 schedule.web_activity_enabled=true
-		// 打开；国内号在 runWebActivityLeg 内部按 IsGlobal 直接返回，零上游调用。
-		if !s.cfg.WebActivityDisabled {
-			s.runWebActivityLeg(ctx, a)
-		}
+		// 国际版「网页通道」活跃腿已随国际版每日活跃奖励下线：不再进入自动活跃循环
+		//（runWebActivityLeg 函数保留供诊断/兼容直接调用，但调度不再触发）。
 	}
 }
 
@@ -1104,8 +1109,10 @@ func poolExpiryBuckets(in []upstream.ExpiryBucket) []pool.ExpiryBucket {
 //   - 429 退避：同一 realm 连续 balanceRateLimitStreak 轮全部 429 → 整域停刷
 //     balanceRateLimitBackoff，退避期内一次查询都不发；任意一次成功即清零。
 const (
-	// balanceIdleRefreshEvery 空闲号每几轮查一次余额（以 balanceInterval 为单位）。
-	balanceIdleRefreshEvery = 3
+	// BalanceIdleEvery 空闲号刷新间隔倍率（导出供面板 overview 同源展示，避免前端硬编码 ×3）。
+	BalanceIdleEvery = 3
+	// balanceIdleRefreshEvery 空闲号每几轮查一次余额（以 balanceInterval 为单位），唯一真源为 BalanceIdleEvery。
+	balanceIdleRefreshEvery = BalanceIdleEvery
 	// balanceActiveWindow 判活跃的窗口：最近一次成功出站在这个窗口内即视为活跃。
 	balanceActiveWindow = 30 * time.Minute
 	// balanceRateLimitStreak 同一 realm 连续几轮余额查询全 429 后整域停刷。
@@ -1145,6 +1152,13 @@ func (s *Scheduler) balanceDue(uid string, active bool, now time.Time, interval 
 	}
 	s.balanceDueMu.Lock()
 	defer s.balanceDueMu.Unlock()
+	// 上一轮失败短退避期内的号不再查（也不重记 balanceDueAt，退避到期后照常到期）。
+	if t, ok := s.balanceRetryAt[uid]; ok {
+		if now.Before(t) {
+			return false
+		}
+		delete(s.balanceRetryAt, uid)
+	}
 	if t, ok := s.balanceDueAt[uid]; ok && now.Sub(t) < every {
 		return false
 	}
@@ -1153,6 +1167,30 @@ func (s *Scheduler) balanceDue(uid string, active bool, now time.Time, interval 
 	}
 	s.balanceDueAt[uid] = now
 	return true
+}
+
+// noteBalanceFailure 记录某号本轮余额查询失败：清除 balanceDueAt 里已提前记下的本次到期记账，
+// 让该号不再受「空闲号 interval×3」惩罚，而是下一轮刷新周期（interval）立即重试；
+// 同时写 balanceRetryAt（now + min(2m, interval)）作为短退避下限，防止周期被改得极小时密集打失败上游。
+// 429 交给域级退避（balanceLimitUntil），不走本函数。手动全量刷新（RunBalanceRefreshNow）
+// 不走 balanceDue，不受任何退避表影响。
+const balanceRetryDelay = 2 * time.Minute
+
+func (s *Scheduler) noteBalanceFailure(uid string, now time.Time, err error) {
+	if balanceRateLimited(err) {
+		return
+	}
+	delay := balanceRetryDelay
+	if iv := s.balanceTickInterval(); iv > 0 && iv < delay {
+		delay = iv
+	}
+	s.balanceDueMu.Lock()
+	defer s.balanceDueMu.Unlock()
+	delete(s.balanceDueAt, uid)
+	if s.balanceRetryAt == nil {
+		s.balanceRetryAt = make(map[string]time.Time)
+	}
+	s.balanceRetryAt[uid] = now.Add(delay)
 }
 
 // balanceLimitUntil realm 的 429 退避截止（零值 = 未退避）。
@@ -1233,6 +1271,7 @@ func (s *Scheduler) runBalanceRefresh(dueOnly bool) {
 	type realmOutcome struct{ ok, limited bool }
 	var outMu sync.Mutex
 	outcomes := map[string]*realmOutcome{}
+	var succeeded atomic.Int64 // 本轮真正成功拉到上游余额并写入快照的账号数（全失败不算一次刷新完成）
 	noteRealm := func(realm string, err error) {
 		outMu.Lock()
 		defer outMu.Unlock()
@@ -1266,7 +1305,7 @@ func (s *Scheduler) runBalanceRefresh(dueOnly bool) {
 			}
 		}
 		wg.Add(1)
-		go func(a *auth.Auth, uid, realm string, wait time.Duration) {
+		go func(a *auth.Auth, uid, realm, nick string, wait time.Duration) {
 			defer wg.Done()
 			if wait > 0 && !sleepCtx(context.Background(), wait) {
 				return
@@ -1276,6 +1315,9 @@ func (s *Scheduler) runBalanceRefresh(dueOnly bool) {
 			if err != nil {
 				log.Printf("WARN: balance %s: %v", logfmt.Label(uid, a.NicknameValue()), err)
 				s.noteBalanceAuthFailure(a, uid, err)
+				if dueOnly {
+					s.noteBalanceFailure(uid, time.Now(), err)
+				}
 				return
 			}
 			s.cfg.Pool.ReenableIfCredits(uid, remain, total)
@@ -1287,15 +1329,16 @@ func (s *Scheduler) runBalanceRefresh(dueOnly bool) {
 				EarliestRemaining: earliestRemaining,
 				ExpiryBuckets:     poolExpiryBuckets(buckets),
 			})
+			succeeded.Add(1)
 			// 余额采样：这里已拿到新鲜余额，顺手记一点（不额外打上游）。
 			// 内部按 30 分钟节流，故多数刷新周期不会落点。
 			if s.cfg.Balance != nil {
-				s.cfg.Balance.SetName(uid, st.Nickname)
+				s.cfg.Balance.SetName(uid, nick)
 				if s.cfg.Balance.Add(uid, remain) {
 					log.Printf("balance-sample %s: credits=%d", uid, remain)
 				}
 			}
-		}(a, st.UID, realm, spreadStaggerDelay(stagger, st.UID))
+		}(a, st.UID, realm, st.Nickname, spreadStaggerDelay(stagger, st.UID))
 	}
 	wg.Wait()
 	// 轮末统一记连击：本轮有任一成功即清零；整轮全 429 才 +1（见 noteRealm 注释）。
@@ -1310,7 +1353,11 @@ func (s *Scheduler) runBalanceRefresh(dueOnly bool) {
 			}
 		}
 	}
-	s.lastBalanceRefresh.Store(time.Now().UnixNano())
+	// 只在至少一个账号真正成功写入上游余额时更新 lastBalanceRefresh（issue #450）：
+	// 全被分档跳过或本轮查询全失败时不刷「刚刚更新」，避免掩盖账号桶已陈旧的事实。
+	if succeeded.Load() > 0 {
+		s.lastBalanceRefresh.Store(time.Now().UnixNano())
+	}
 	// 余额快照刚写完，顺手看一眼到期批次（见本文件 credit expiry 段）。必须放在
 	// wg.Wait() 之后：buckets 是各 goroutine 并发写进去的，提前看会漏掉本轮刚更新的账号。
 	s.checkCreditExpiryReminders(cst.Now())

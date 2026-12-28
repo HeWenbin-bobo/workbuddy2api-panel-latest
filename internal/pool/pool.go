@@ -882,12 +882,14 @@ func (p *Pool) Remove(uid string) *auth.Auth {
 func (p *Pool) upsertLocked(a *auth.Auth) {
 	if e, ok := p.byUID[a.UID]; ok {
 		e.a = a // 保留 credits/cooling 状态
+		p.recomputeEntryRulesLocked(e)
 		return
 	}
 	if e, ok := p.parked[a.UID]; ok {
 		// 热重载移出过的号回来了：沿用原条目，人工设的禁用/暂停/分组不因文件挪开一阵就丢。
 		delete(p.parked, a.UID)
 		e.a = a
+		p.recomputeEntryRulesLocked(e)
 		p.byUID[a.UID] = e
 		p.dirty.Store(true)
 		return
@@ -922,6 +924,12 @@ func (p *Pool) Reconcile(a *auth.Auth) ReconcileResult {
 	cur := e.a
 	p.mu.Unlock()
 	if cur.AdoptNewer(a) {
+		// AdoptNewer 也会更新 Domain/realm：重算该号规则快查表，防跨域重登后沿用旧域展开结果。
+		p.mu.Lock()
+		if cur, ok := p.byUID[a.UID]; ok {
+			p.recomputeEntryRulesLocked(cur)
+		}
+		p.mu.Unlock()
 		// 换上磁盘上更新的令牌（典型为面板重登）⇒ RT 链路重新被证明：撤掉「不可续期」
 		// 与 12153 连坐计数。不清的话重登后的号会一直挂 renew_dead，还可能因此被
 		// 保活排除在外，永远等不到那次能清它的 refresh（issue #370）。
