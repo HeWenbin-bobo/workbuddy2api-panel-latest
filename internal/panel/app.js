@@ -2278,10 +2278,11 @@ $('mdBody').addEventListener('click', async ev => {
   if (top + bh > vh - 8) top = Math.max(8, rc.top - bh - 6);
   box.style.left = left + 'px';
   box.style.top = top + 'px';
-  // 点浮层外区域收起（延后一帧注册捕获监听，防本次点击立即自关）。
-  // closeBox 里放行触发按钮本身（btn.contains(e2.target)）：否则浏览器真实事件序列
-  // pointerdown（捕获阶段先关浮层）→ click（prevBox 已 null 又重开）会让「再点同一
-  // 按钮收起」永远失效（评审 MEDIUM）；把开关切换交给 click 里的 same 分支处理。
+  // 点浮层外区域收起：同步立即注册捕获监听，不用 setTimeout(0) 延后。
+  // 为什么安全（不会自关）：浮层在 click 阶段才创建，而本次点击的 pointerdown 在 click 之前早已派发完毕；
+  // 若用 setTimeout(0) 延后注册，浏览器会在 timer 任务之前先派发紧随的下一个 pointerdown，导致浮层刚打开
+  // 几十毫秒内点外部「穿透」（全细节重测压测抓到：打开后立即外部点击 40/40 未关闭，延时后再点才关）。
+  // closeBox 里放行触发按钮本身（btn.contains(e2.target)），开关切换交给 click 里的 same 分支处理。
   let closed = false;
   const destroyBox = () => {
     if (closed) return;
@@ -2302,11 +2303,8 @@ $('mdBody').addEventListener('click', async ev => {
     destroyBox();
   };
   box._destroy = destroyBox;
-  setTimeout(() => {
-    if (closed) return;
-    document.addEventListener('pointerdown', closeBox, true);
-    window.addEventListener('scroll', onScroll, true);
-  }, 0);
+  document.addEventListener('pointerdown', closeBox, true);
+  window.addEventListener('scroll', onScroll, true);
   const sel = box.querySelector('select');
   box.querySelector('[data-cancel]').addEventListener('click', () => { bodyEl._pickSeq = (bodyEl._pickSeq || 0) + 1; destroyBox(); });
   const go = box.querySelector('[data-go]');

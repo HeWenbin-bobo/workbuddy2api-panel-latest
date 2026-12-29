@@ -126,6 +126,7 @@ new Promise(r => setTimeout(r, 10)).then(() => realClickBtn()).then(() => {
 // 当 lastAccountsList 为空（用户未经账号池页直接进模型页）需要 await api('overview') 时：
 //  1. 连续点两次「测」：旧实现两次回调都在 await 后才查 prevBox，会叠出 2 个浮层；
 //  2. 一次慢请求点击在途时，先发生一次新的点击并已被外部点击关闭，慢请求迟到返回不得再幽灵弹出浮层。
+//  3. 浮层刚创建（未等 setTimeout）立即收到外部 pointerdown 必须立刻关闭（监听器必须同步注册，不得 setTimeout 延迟）。
 func TestAppJSModelTestPickerAsyncRace(t *testing.T) {
 	node, err := exec.LookPath("node")
 	if err != nil {
@@ -222,6 +223,18 @@ function makeWorld() {
     pSlow();
     await w.flush();
     assert.strictEqual(w.countBoxes(), 0, '迟到回调不得在关闭后重新弹出浮层');
+  }
+  // 场景 3：浮层刚创建、尚未等任何 setTimeout 时立即收到外部 pointerdown，必须立刻关闭（不允许 setTimeout 窗口穿透）。
+  {
+    const w = makeWorld();
+    w.click();
+    // overview 立即同步回调模拟缓存命中前的最短异步路径：先让回调推进到浮层创建（ flush 仅排微任务 + 0ms 以内）
+    w.pendingOverview[0]();
+    await new Promise(r => setTimeout(r, 0)); // 只等 overview Promise 微任务，不用 20ms 宽等掩盖 setTimeout(0) 窗口
+    assert.strictEqual(w.countBoxes(), 1, '浮层应已创建');
+    // 关键：在 click 事件同步栈结束后立即派发外部 pointerdown（若监听器用 setTimeout(0) 注册，此时一定还没挂上）
+    for (const fn of (w.docListeners.pointerdown || []).slice()) fn({ target: { tagName: 'DIV', contains: () => false } });
+    assert.strictEqual(w.countBoxes(), 0, '打开后立即外部 pointerdown 未关闭浮层（监听器延迟注册窗口穿透）');
   }
   console.log('model test picker async race OK');
 })().catch(e => { console.error(e && e.stack || e); process.exit(1); });`
