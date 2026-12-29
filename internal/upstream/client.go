@@ -154,7 +154,26 @@ var softRateMarkers = []string{
 	"请求过于频繁", "限流",
 }
 
-var sessionDeadMarkers = []string{"Offline user session not found", "12153"}
+const sessionDeadOfflineMsg = "Offline user session not found"
+
+// isSessionDeadBody 判定 body 是否携带 session 失效证据（借鉴 justin0406 bbdc326 收紧裸数字）：
+// 旧实现 strings.Contains(body, "12153") 对任意 HTTP 状态裸匹配 5 位数字——错误文案、
+// requestId（如 "req-12153-..."）或参数值里恰好含 12153 都会被误判 session dead 并罚号。
+// 现在只认：
+//   - 结构化 code=12153（hasBusinessCode 精确匹配 code 键，不误伤 112153 等尾号相邻码）；
+//   - 完整短语 "Offline user session not found"；
+//   - HTTP 401 响应体内的 12153；
+//   - "12153:" 或 "code=12153"（消息内嵌码 / 格式化错误串）形态。
+func isSessionDeadBody(status int, body string) bool {
+	if !strings.Contains(body, "12153") {
+		return strings.Contains(body, sessionDeadOfflineMsg)
+	}
+	return status == http.StatusUnauthorized ||
+		hasBusinessCode(body, "12153") ||
+		strings.Contains(body, sessionDeadOfflineMsg) ||
+		strings.Contains(body, "12153:") ||
+		strings.Contains(body, "code=12153")
+}
 
 // refreshThrottleMarkers 刷新端点的频控/限流文案（小写比较；中文不受 ToLower 影响）。
 //
@@ -599,7 +618,7 @@ func IsWafBlocked(status int, body string) bool {
 //	<body><html><head><title>401 Authorization Required</title>…openresty…</body>
 //
 // 与 403 WAF 页同族：都是边缘（APISIX）拦下来的 HTML 页，没有 `{"code":…}` 信封。
-// 业务层 401 一定带信封（如 code 12153 offline session），走既有 sessionDeadMarkers。
+// 业务层 401 一定带信封（如 code 12153 offline session），走既有 isSessionDeadBody。
 // 判为 ErrSessionDead 的依据是本机实测：同一 token 在 /v3/config 仍 200、在 /v2/*
 // 全 401，且 refresh 端点对该 token 回 invalid_grant（Session doesn't have required
 // client / Refresh token issued before the user session started）——即「session 已被
@@ -798,7 +817,7 @@ func normalizeResetZoneSuffix(ts string) string {
 //     最先判（只认 400/404，429+11102 属限流语义走第 4 层）；11158「该账号类型无权限」
 //     紧随其后（IsModelBlocked），两者处置不同：前者请求级不轮转，后者换号。
 //  1. 402 —— 真正的计费余额耗尽状态码，最严、最不可自愈，最先判。
-//  2. sessionDeadMarkers —— 需要人工重登的终态。若 401 body 同时含 "12153" 与
+//  2. isSessionDeadBody —— 需要人工重登的终态。若 401 body 同时含 "12153" 与
 //     "rate limit"（如网关错误页混排），归 session_dead：短冷却救不活失效 session，
 //     误判为限流会让该死号留在池中反复被选中；且此层 marker 是精确词（12153 等），
 //     比限流层的大范围子串更具体，具体优先于宽泛。
@@ -854,10 +873,8 @@ func Classify(status int, body string) ErrKind {
 	// sessionDead / accountFault 先于 status==429：账号级终态等不来自愈，限流状态码
 	// 不得掩盖它们（429+14017 必须 accountFault，401+12153 混排 "rate limit" 必须
 	// sessionDead——此层 marker 是精确词，比限流层的大范围子串更具体，具体优先于宽泛）。
-	for _, m := range sessionDeadMarkers {
-		if strings.Contains(body, m) {
-			return ErrSessionDead
-		}
+	if isSessionDeadBody(status, body) {
+		return ErrSessionDead
 	}
 	// 11140 的第二种形态（账号风控限制文书）：必须先于 accountFaultMarkers——它不带
 	// "request illegal" 字样，落下去会一路滑到通用 4xx 兜底（ErrClient，只换号不罚号），
@@ -1210,6 +1227,11 @@ type Client struct {
 
 	// CliVersion 出站 UA 中 `CLI/<ver>` 段版本。空 = 内置默认（CN / GL 分发包内置 CLI 都是 2.185.0）。
 	CliVersion string
+
+	// ClientPlatform 出站客户端平台身份（实验，upstream.client_platform）："linux" =
+	// 按官方 Linux 桌面端出站（仅 CN 号，见 headers.go linuxClientFor）；空 = Windows 桌面端。
+	// 仅装配期写入（改后需重启），请求路径只读。
+	ClientPlatform string
 
 	// ClientName 用量归属头取值（X-Product / X-IDE-Name / X-IDE-Type / X-IDE-Version）。
 	// 空 = 旧行为：X-Product="SaaS"，不设 X-IDE-*（向后兼容，不突变归因）。
@@ -1930,20 +1952,20 @@ func (c *Client) refresh(a *auth.Auth, within time.Duration, force bool) error {
 	if c.renewed == nil {
 		c.renewed = make(map[string]*refreshResult)
 	}
-	if !force {
-		// 60s 宽限只服务于「按需刷新」：请求路径/旧快照在并发窗口内复用结果。
-		// 强制刷新（keepalive）必须真正问一次上游——它同时承担 12153 连续失败
-		// 计数；若强制调用也吃宽限，上游不换 RT 时会把后续真失败掩盖成成功。
-		if r, ok := c.renewed[key]; ok && time.Since(r.at) < refreshGrace {
-			c.refreshMu.Unlock()
-			log.Printf("refresh %s: reuse result within %s", logfmt.Label(a.UID, a.Nickname), refreshGrace)
-			return c.applyRefresh(a, r, atBefore, rtSnapshot)
-		}
-	}
 	if call, ok := c.refreshing[key]; ok {
 		c.refreshMu.Unlock()
 		<-call.done
 		return c.applyRefresh(a, call.res, atBefore, rtSnapshot)
+	}
+	if r, ok := c.renewed[key]; ok && time.Since(r.at) < refreshGrace {
+		// 旧快照携带的 RT 已经轮换时，强制求证也不能再次消费它。
+		// RT 未轮换则继续向上游求证，不能用缓存成功掩盖后续的 12153。
+		rotated := r.refreshToken != "" && r.refreshToken != rtSnapshot
+		if !force || rotated {
+			c.refreshMu.Unlock()
+			log.Printf("refresh %s: reuse result within %s", logfmt.Label(a.UID, a.NicknameValue()), refreshGrace)
+			return c.applyRefresh(a, r, atBefore, rtSnapshot)
+		}
 	}
 	call := &refreshCall{done: make(chan struct{})}
 	c.refreshing[key] = call
@@ -1982,14 +2004,15 @@ func (c *Client) refresh(a *auth.Auth, within time.Duration, force bool) error {
 		a.Unlock()
 		res = c.doRefresh(a, rtSnapshot)
 	}
-	finish(res)
-	if err := c.applyRefresh(a, res, atBefore, rtSnapshot); err != nil {
-		return err
-	}
-	if res != nil && res.err == nil && a.AccessTokenValue() == res.accessToken {
+	// 先写回共享账号（含落盘），再移除在途记录并唤醒等待者（上游 PR #454）：
+	// 等待方醒来后若立刻拿新状态发起下一次刷新或读 RT，不会看到「leader 已 finish
+	// 但共享账号还没写回」的空窗，从而重复使用已轮换的旧刷新凭据。写回期间不持有 refreshMu。
+	err := c.applyRefresh(a, res, atBefore, rtSnapshot)
+	if err == nil && res != nil && res.err == nil && a.AccessTokenValue() == res.accessToken {
 		c.persistRefreshed(a, res)
 	}
-	return nil
+	finish(res)
+	return err
 }
 
 // persistRefreshed 刷新成功拿到新令牌后立即原子落盘（对照 yreidev 10dc388）：
@@ -2304,101 +2327,117 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 	}
 	sendOnce := func(path string, outBody []byte, gzipped bool) (io.ReadCloser, int, []byte, error) {
 		endpoint := c.chatBase(a) + path
-		req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(outBody))
-		if err != nil {
-			return nil, 0, nil, err
-		}
-		c.ChatHeaders(req, a, clientIP, meta)
-		if gzipped {
-			req.Header.Set("Content-Encoding", "gzip")
-		} else {
-			req.Header.Del("Content-Encoding")
-		}
-		// 从调用方 ctx 派生：保留取消传播（父 ctx 取消 → 本 ctx 取消），
-		// 同时 monitorBody.Close 仍能独立 cancel 本分支（空闲掐流）。
-		reqCtx, cancel := context.WithCancel(ctx)
-		req = req.WithContext(reqCtx)
-		doStart := time.Now()
-		// 按模型的首字节上限：Transport 的 ResponseHeaderTimeout 已置 0（见 main.go），
-		// 由这里的请求级定时器裁决，才能做到「慢模型 600s、快模型 240s」而不是一刀切。
-		hdrTimeout := c.HeaderTimeoutFor(meta.Model)
-		var hdrFired atomic.Bool
-		hdrTimer := time.AfterFunc(hdrTimeout, func() {
-			hdrFired.Store(true)
-			cancel()
-		})
-		resp, err := c.do(req, a, true)
-		// 先停表再判：Do 返回与 Stop 之间定时器可能刚好触发，此时 body 已被 cancel，
-		// 即使拿到了「成功」响应也不能交给下游（会得到一条立即断掉的流）。
-		if !hdrTimer.Stop() && hdrFired.Load() {
-			if resp != nil && resp.Body != nil {
-				_ = resp.Body.Close()
+		// 最多 2 次尝试：attempt=0 若复用了服务端已半闭的空闲连接并在未收首字节前失败，
+		// 清池后用全新连接透明重拨一次（借鉴 yreidev 2d2190e，#44）。第 2 次无论成败均返回。
+		for attempt := 0; attempt < 2; attempt++ {
+			req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(outBody))
+			if err != nil {
+				return nil, 0, nil, err
 			}
-			cancel()
+			c.ChatHeaders(req, a, clientIP, meta)
+			if gzipped {
+				req.Header.Set("Content-Encoding", "gzip")
+			} else {
+				req.Header.Del("Content-Encoding")
+			}
+			// 从调用方 ctx 派生：保留取消传播（父 ctx 取消 → 本 ctx 取消），
+			// 同时 monitorBody.Close 仍能独立 cancel 本分支（空闲掐流）。
+			reqCtx, cancel := context.WithCancel(ctx)
+			var reused, wroteOK, gotFirstByte atomic.Bool
+			trace := &httptrace.ClientTrace{
+				GotConn: func(info httptrace.GotConnInfo) { reused.Store(info.Reused) },
+				WroteRequest: func(info httptrace.WroteRequestInfo) {
+					if info.Err == nil {
+						wroteOK.Store(true)
+					}
+				},
+				GotFirstResponseByte: func() { gotFirstByte.Store(true) },
+			}
+			req = req.WithContext(httptrace.WithClientTrace(reqCtx, trace))
+			doStart := time.Now()
+			// 按模型的首字节上限：Transport 的 ResponseHeaderTimeout 已置 0（见 main.go），
+			// 由这里的请求级定时器裁决，才能做到「慢模型 600s、快模型 240s」而不是一刀切。
+			hdrTimeout := c.HeaderTimeoutFor(meta.Model)
+			var hdrFired atomic.Bool
+			hdrTimer := time.AfterFunc(hdrTimeout, func() {
+				hdrFired.Store(true)
+				cancel()
+			})
+			resp, err := c.do(req, a, true)
+			// 先停表再判：Do 返回与 Stop 之间定时器可能刚好触发，此时 body 已被 cancel，
+			// 即使拿到了「成功」响应也不能交给下游（会得到一条立即断掉的流）。
+			if !hdrTimer.Stop() && hdrFired.Load() {
+				if resp != nil && resp.Body != nil {
+					_ = resp.Body.Close()
+				}
+				cancel()
+				if timing != nil {
+					timing.Do += max(time.Since(doStart), time.Nanosecond)
+				}
+				herr := fmt.Errorf("header timeout after %s (model=%s)", hdrTimeout, meta.Model)
+				log.Printf("ERR: [upstream] chat_stream acct=%s: %v", logfmt.Label(a.UID, a.NicknameValue()), herr)
+				roundTripCloseIdle(c.chatHTTP().Transport)
+				c.CloseIdleFor(a)
+				return nil, 0, nil, herr
+			}
 			if timing != nil {
 				timing.Do += max(time.Since(doStart), time.Nanosecond)
 			}
-			herr := fmt.Errorf("header timeout after %s (model=%s)", hdrTimeout, meta.Model)
-			log.Printf("ERR: [upstream] chat_stream acct=%s: %v", logfmt.Label(a.UID, a.NicknameValue()), herr)
-			roundTripCloseIdle(c.chatHTTP().Transport)
-			return nil, 0, nil, herr
-		}
-		if timing != nil {
-			timing.Do += max(time.Since(doStart), time.Nanosecond)
-		}
-		if err != nil {
-			cancel()
-			log.Printf("ERR: [upstream] chat_stream acct=%s: transport error: %v", logfmt.Label(a.UID, a.Nickname), err)
-			// 传输层失败 → 清空共享连接池的空闲连接（连接层加固）：失败连接可能仍
-			// 留在空闲池里，下一个请求会继续捡到它——仅靠 IdleConnTimeout 等过期
-			// 不够，主动清池才断根。
-			roundTripCloseIdle(c.chatHTTP().Transport)
-			return nil, 0, nil, err
-		}
-		if resp.StatusCode >= 400 {
-			raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-			resp.Body.Close()
-			cancel()
-			// body 读失败（掐流/截断）→ 传输层错误：半截 raw 不交回调用方进 Classify，
-			// 否则 handler 侧 applyErrorPolicy 会按误判分类罚号。
-			if rerr != nil {
-				log.Printf("ERR: [upstream] chat_stream acct=%s: read body: %v", logfmt.Label(a.UID, a.Nickname), rerr)
-				return nil, 0, nil, fmt.Errorf("read body: %w", rerr)
-			}
-			kind := Classify(resp.StatusCode, string(raw))
-			// 这一行是排查「上游到底回了什么」的唯一入口，截断长度不能太短：
-			// 200 字符时连 `retry_policy:{retry:true,retry_af…` 都截在值前面（#188
-			// 实案），运维据此判断不了 retry_after 是秒还是毫秒。1024 能把业务码、
-			// 文案、retry_policy 与 requestId 一起带出来，也覆盖带嵌套 data/error
-			// 对象的较长信封，又不至于把日志冲成一片。
-			// Error.Msg 仍按 200 截断——那条会透传给客户端，不跟着放大。
-			log.Printf("WARN: [upstream] chat_stream acct=%s: upstream %d %s body=%s",
-				logfmt.Label(a.UID, a.Nickname), resp.StatusCode, kind, truncate(string(raw), 1024))
-			// ≥400 直接返回（#119 后 global 单路径 /v2，chat 层无 fallback 链）。
-			// 分类一次、随 Kind 信封返回（含 Retry-After 头解析）：
-			// ErrNone 是防御分支（≥400 不应产生 None），返回原文让 handler 兜底。
-			if kind == ErrNone {
-				return nil, resp.StatusCode, raw, nil
-			}
-			ue := &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200),
-				Bare500: kind == ErrServer && resp.StatusCode == http.StatusInternalServerError && !HasAnyBusinessCode(string(raw))}
-			if d, ok := ParseRetryAfter(resp.Header); ok {
-				ue.RetryAfter = d
-			} else if kind == ErrUpstreamBusy {
-				// 6020 排队信封的等待口径在 body（data.retry_after），不在头
-				//（见 parseQueueRetryAfter 注释）。头解析拿不到时从 body 抽，
-				// 供 handler 末端 Retry-After 上报使用。
-				if d, ok := parseQueueRetryAfter(raw); ok {
-					ue.RetryAfter = d
+			if err != nil {
+				elapsed := time.Since(doStart)
+				cancel()
+				// 传输层失败 → 清空闲连接池：既清基座池，也回收当前账号凭据池（按号隔池开启时
+				// 只清基座池清不到真正出问题的池）。CloseIdleFor 只影响该账号不连累他人。
+				roundTripCloseIdle(c.chatHTTP().Transport)
+				c.CloseIdleFor(a)
+				if cerr := ctx.Err(); cerr != nil {
+					log.Printf("WARN: [upstream] chat_stream acct=%s: request canceled by caller: %v", logfmt.Label(a.UID, a.NicknameValue()), err)
+					return nil, 0, nil, err
 				}
+				if attempt == 0 && !hdrFired.Load() && shouldRetryStaleReusedConn(err, reused.Load(), wroteOK.Load(), gotFirstByte.Load(), elapsed) {
+					log.Printf("WARN: [upstream] chat_stream acct=%s: 复用空闲连接写/读失败（reused 陈旧连接），清池换新连接原地重拨一次", logfmt.Label(a.UID, a.NicknameValue()))
+					continue
+				}
+				log.Printf("ERR: [upstream] chat_stream acct=%s: transport error: %v", logfmt.Label(a.UID, a.NicknameValue()), err)
+				return nil, 0, nil, err
 			}
-			return nil, resp.StatusCode, raw, ue
+			if resp.StatusCode >= 400 {
+				raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+				resp.Body.Close()
+				cancel()
+				// body 读失败（掐流/截断）→ 传输层错误：半截 raw 不交回调用方进 Classify，
+				// 否则 handler 侧 applyErrorPolicy 会按误判分类罚号。
+				if rerr != nil {
+					log.Printf("ERR: [upstream] chat_stream acct=%s: read body: %v", logfmt.Label(a.UID, a.NicknameValue()), rerr)
+					return nil, 0, nil, fmt.Errorf("read body: %w", rerr)
+				}
+				kind := Classify(resp.StatusCode, string(raw))
+				// 这一行是排查「上游到底回了什么」的唯一入口，截断长度不能太短：
+				// 1024 能把业务码、文案、retry_policy 与 requestId 一起带出来，又不至于把日志冲成一片。
+				// Error.Msg 仍按 200 截断——那条会透传给客户端，不跟着放大。
+				log.Printf("WARN: [upstream] chat_stream acct=%s: upstream %d %s body=%s",
+					logfmt.Label(a.UID, a.NicknameValue()), resp.StatusCode, kind, truncate(string(raw), 1024))
+				if kind == ErrNone {
+					return nil, resp.StatusCode, raw, nil
+				}
+				ue := &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200),
+					Bare500: kind == ErrServer && resp.StatusCode == http.StatusInternalServerError && !HasAnyBusinessCode(string(raw))}
+				if d, ok := ParseRetryAfter(resp.Header); ok {
+					ue.RetryAfter = d
+				} else if kind == ErrUpstreamBusy {
+					if d, ok := parseQueueRetryAfter(raw); ok {
+						ue.RetryAfter = d
+					}
+				}
+				return nil, resp.StatusCode, raw, ue
+			}
+			// 成功分支：cancel 所有权交给 monitorBody（其 Close 会 cancel）；
+			// IdleTimeout<=0 时 monitorBody 原样返回底流、无人调 cancel——可接受：
+			// 取消传播由 http.Transport 在 body Close / 父 ctx 取消时处理，连接正常清理。
+			body := c.dumpUpstream(monitorBody(resp.Body, c.IdleTimeoutFor(meta.Model, effort), cancel), prepared, a)
+			return body, resp.StatusCode, nil, nil
 		}
-		// 成功分支：cancel 所有权交给 monitorBody（其 Close 会 cancel）；
-		// IdleTimeout<=0 时 monitorBody 原样返回底流、无人调 cancel——可接受：
-		// 取消传播由 http.Transport 在 body Close / 父 ctx 取消时处理，连接正常清理。
-		body := c.dumpUpstream(monitorBody(resp.Body, c.IdleTimeoutFor(meta.Model, effort), cancel), prepared, a)
-		return body, resp.StatusCode, nil, nil
+		return nil, 0, nil, errors.New("chat_stream: stale connection retry exhausted")
 	}
 
 	for _, path := range c.chatPaths(a) {
@@ -3575,6 +3614,38 @@ func (c *Client) CreditPackages(a *auth.Auth) ([]CreditPackage, int64, int64, er
 	// 面额降序：大包一眼可见，正是差异最可能出现的地方。
 	sort.SliceStable(out, func(i, j int) bool { return out[i].Size > out[j].Size })
 	return out, sumRemain, sumSize, nil
+}
+
+// ExpiryBucketsFromPackages 把积分包列表聚合成按自然日（UTC+8）的到期桶：
+// 口径与 UserResourceSnapshot 的 CN 分桶段一致（跳过 remain<=0、无到期、已过期），
+// 供 /panel/api/packages 拿到上游权威包列表后回写池内到期快照（issue #450）。
+func ExpiryBucketsFromPackages(packs []CreditPackage, now time.Time) []ExpiryBucket {
+	byDate := make(map[string]*ExpiryBucket)
+	for _, pk := range packs {
+		if pk.Remain <= 0 || pk.ExpiresAt <= 0 {
+			continue
+		}
+		end := time.UnixMilli(pk.ExpiresAt).In(softRateResetLoc)
+		if !end.After(now) {
+			continue
+		}
+		day := end.Format("2006-01-02")
+		b, seen := byDate[day]
+		if !seen {
+			byDate[day] = &ExpiryBucket{Date: day, ExpireAt: end, Remain: pk.Remain}
+			continue
+		}
+		if end.Before(b.ExpireAt) {
+			b.ExpireAt = end
+		}
+		b.Remain += pk.Remain
+	}
+	out := make([]ExpiryBucket, 0, len(byDate))
+	for _, b := range byDate {
+		out = append(out, *b)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Date < out[j].Date })
+	return out
 }
 
 func (c *Client) UserResource(a *auth.Auth) (remain, total int64, err error) {

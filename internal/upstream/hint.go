@@ -238,6 +238,10 @@ func FrameKind(payload string) ErrKind {
 	}
 	if f.Error.Code != nil {
 		code := strings.TrimSpace(fmt.Sprint(f.Error.Code))
+		// 会话失效帧的 code 在 error.code 上，message 未必含 "12153" 数字或完整短语（借鉴 bbdc326）。
+		if code == "12153" {
+			return ErrSessionDead
+		}
 		for _, c := range frameRequestCodes {
 			if code == c.code {
 				return c.kind

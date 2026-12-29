@@ -2850,9 +2850,10 @@ process.stdout.write(JSON.stringify({
 }
 
 // TestAppJSExpiryThreeTiers 到期提醒分三档：可用（顶部）/ 已暂停（中间）/ 已禁用（底部）。
-// - 已暂停：余额仍在刷新、恢复选号后积分能用，到期日是真实压力 → 计入「该日到期」合计与日均，
-//   只加标签，不弱化。
-// - 已禁用：数据停在最后一次成功刷新、积分花不出去 → 不进合计、日均需耗留 —。
+//   - 已暂停：余额仍在刷新、恢复选号后积分能用，到期日是真实压力 → 计入「该日到期」合计与日均，
+//     只加标签，不弱化。
+//   - 已禁用：数据停在最后一次成功刷新、积分花不出去 → 不进合计、日均需耗留 —。
+//
 // 同时断言两档分组各自独立收起（不与「其余账号」共用状态）、顺序为可用→暂停→禁用，
 // 以及只有禁用号时可用组给出明确占位而不是整表宣称「暂无」。
 func TestAppJSExpiryThreeTiers(t *testing.T) {
@@ -3155,7 +3156,7 @@ const a = { requests: 1, errors: 0, prompt_tokens: 1, completion_tokens: 1, tota
 const out = {};
 for (const dim of ['account', 'model', 'realm']) {
   const m = ctx.US_DIMS[dim];
-  const row = ctx.usRow('x', '', a, dim === 'account' ? '<td class=\"num\">cn</td>' : '', m.withPerf, '');
+  const row = ctx.usRow('x', '', a, dim === 'account' ? '<td class=\"num\">cn</td>' : '', m.withPerf, '', dim === 'model' ? '<td class=\"num\">¥1</td>' : '');
   out[dim] = { head: count(ctx.usDimHead(dim)), row: count(row), span: m.span };
 }
 process.stdout.write(JSON.stringify(out));`
@@ -3172,7 +3173,7 @@ process.stdout.write(JSON.stringify(out));`
 		t.Fatalf("usage dim column test failed: %v\n%s", err, out)
 	}
 	got := strings.TrimSpace(string(out))
-	const want = `{"account":{"head":11,"row":11,"span":11},"model":{"head":8,"row":8,"span":8},"realm":{"head":8,"row":8,"span":8}}`
+	const want = `{"account":{"head":11,"row":11,"span":11},"model":{"head":9,"row":9,"span":9},"realm":{"head":8,"row":8,"span":8}}`
 	if got != want {
 		t.Fatalf("usage dim counts=%s want %s", got, want)
 	}
@@ -3707,7 +3708,6 @@ const btn = act => ({ target: { closest: sel => (sel === 'button[data-sact]' ? {
 		t.Fatalf("acc batch 缺少数为零时的拦截提示: %s", got)
 	}
 }
-
 
 // 回归验证：补回 btnTokenUnit 后，app.js 顶层加载不得因缺少 tokenUnitStyle 抛 ReferenceError，
 // 且切换到中文单位制时 zhTokenUnits 必须已声明并正常格式化（账号表 formatTokenCount 与用量页 fmtTok 一致）。

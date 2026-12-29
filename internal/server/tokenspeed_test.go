@@ -83,6 +83,7 @@ func TestTokensPerSecondBurstGuard(t *testing.T) {
 		want      float64
 		tolerance float64
 	}{
+		// issue #445 实测样本：TTFB 34.005s、总 34.256s、1554 token → 退回端到端 45.36。
 		{"issue #445 实测（34s TTFB + 251ms 窗口）→ 退回端到端", 1554, 34256 * time.Millisecond, 34005 * time.Millisecond, 45.36, 0.05},
 		{"速率超 600 上限（854 tok/s）→ 退回端到端", 347, 3881 * time.Millisecond, 3475 * time.Millisecond, 89.41, 0.05},
 		{"TTFB 超窗口 20 倍（速率仅 45）→ 退回端到端", 10, 6400 * time.Millisecond, 6180 * time.Millisecond, 1.56, 0.05},

@@ -326,7 +326,7 @@ type Handler struct {
 	hold401 hold401Gate
 	// holdCfg 两道域级连坐闸的开关与时长（面板可改、保存后热生效，原子读）。
 	// 用 atomic 而非 livecfg 快照：消费点只有这几个状态机，且 SetHolds 是唯一写入口。
-	holdCfg holdSettings
+	holdCfg     holdSettings
 	taskMu      sync.Mutex
 	taskRunning map[string]bool
 	// videos 视频任务台账：上游任务只对提交它的账号可见，查询必须回到同一账号；
@@ -773,11 +773,18 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 		// quota     = 可用号的总额度。三者分开写，避免读者猜。
 		"credits": func() map[string]any {
 			available, snapshot, quota, byRealm := h.creditsSummary("")
+			// today_used 今日（本地自然日 00:00 起）实测扣费积分合计，来自
+			// usage.Recorder 的逐请求 usage.credit（与 /panel/api/usage 同口径）。
+			// 与余额趋势表的「今日消耗*」不同：后者靠 30 分钟采样净变化估算，只是
+			// 下界；这里是上游末帧 usage.credit 的实测累计（未观测到 credit 的请求不计）。
+			todayUsed, todayByRealm := h.todayCreditsUsed()
 			return map[string]any{
-				"available": available,
-				"snapshot":  snapshot,
-				"quota":     quota,
-				"by_realm":  byRealm,
+				"available":           available,
+				"snapshot":            snapshot,
+				"quota":               quota,
+				"by_realm":            byRealm,
+				"today_used":          todayUsed,
+				"today_used_by_realm": todayByRealm,
 			}
 		}(),
 		"redis_mode": redisMode,
@@ -878,6 +885,25 @@ func (h *Handler) creditsSummary(realm string) (available, snapshot, quota int64
 		agg["quota"] += st.CreditsTotal
 	}
 	return
+}
+
+// todayCreditsUsed 今日（本地自然日 00:00 起）实测扣费积分合计及分域值。
+// 数据源：usage.Recorder 的逐请求 usage.credit 累计（与 /panel/api/usage 同口径）。
+// 与余额趋势表的「今日消耗*」不同：后者靠 30 分钟采样净变化估算，只 是下界；
+// 这里是上游末帧 usage.credit 的实测累计（未 观测到 credit 的请求不计）。
+func (h *Handler) todayCreditsUsed() (float64, map[string]float64) {
+	byRealm := map[string]float64{}
+	if h.cfg.Usage == nil {
+		return 0, byRealm
+	}
+	now := time.Now()
+	y, m, d := now.Date()
+	start := time.Date(y, m, d, 0, 0, 0, 0, now.Location())
+	snap := h.cfg.Usage.SnapshotWindow(usage.Window{From: start, To: now}, nil, nil)
+	for _, row := range snap.ByRealm {
+		byRealm[row.Key] = row.Credits
+	}
+	return snap.Totals.Credits, byRealm
 }
 
 // dynamicModelsCache 动态模型缓存。
@@ -1983,17 +2009,25 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		stickyModel = "global:" + bareModel
 	}
 	stickyUID := ""
-	// 到期积分优先清仓（硬路由，窗口含今日及未来 N-1 天）：仅当本次确实存在窗口内
-	// 到期候选、选号会走硬路由时才绕过会话粘性；窗口内无候选时会回退普通加权/策略
-	// 路由，粘性照常解析/生效（不再因为开关开启就全程禁用粘性）。请求成功仍照常
-	// Bind（粘性跟随最终成功号），硬路由结束后可直接接回最近暖号。
-	if stickAllowed && h.cfg.Session != nil && bindKey != "" && !h.cfg.Pool.HasExpiringFirstCandidate(curModel, realm) {
+	// 到期积分优先清仓（硬路由，窗口含今日及未来 N-1 天）：
+	//   - bypass=true 且存在硬路由候选：所有请求（含已绑定会话）都绕过粘性；
+	//   - bypass=false 且存在硬路由候选：只有**没有绑定记录的新会话**绕过粘性，
+	//     旧会话继续走原绑定号（保护前缀缓存）；
+	//   - 无硬路由候选：粘性正常解析/生效。
+	// 请求成功仍照常 Bind（粘性跟随最终成功号）。
+	hasExpiringFirst := h.cfg.Pool.HasExpiringFirstCandidate(curModel, realm)
+	bypassExpiringSticky := hasExpiringFirst && h.cfg.Pool.ExpiringFirstBypassSticky()
+	if stickAllowed && h.cfg.Session != nil && bindKey != "" && !bypassExpiringSticky {
 		// 按模型解析：绑定号在**当前模型**被 6004 限额时视为不可用 → 重新分配，
 		// 而不是钉在限额号上反复失败（"限额后换不动号"的正解）。
 		// 用 routeModel 而非 peek.Model（issue #30）：映射后必须按真实模型的
 		// 可用性口径判绑定，别名名不在任何账本里。
-		if uid, ok := h.cfg.Session.ResolveForModel(bindKey, stickyModel); ok {
-			stickyUID = uid
+		// bypass=false + 硬路由存在：没有 binding 的新会话不在这里分配，留给 pickCost
+		// 第一层硬路由选锁定的目标；已有 binding 的旧会话照常解析/保留粘性。
+		if !hasExpiringFirst || h.cfg.Session.HasBindingForModel(bindKey, stickyModel) {
+			if uid, ok := h.cfg.Session.ResolveForModel(bindKey, stickyModel); ok {
+				stickyUID = uid
+			}
 		}
 	}
 	// 降级换模型后按新模型重解析粘性（issue #407，上游 b973708）：全池原模型 6004 时
@@ -2014,12 +2048,17 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		stickyUID = ""
-		// 降级换模型后按新模型判断硬路由候选：新模型上有窗口内到期候选时仍走硬路由，
-		// 不解析粘性；没有时按新模型正常解析粘性（#407）。
-		if h.cfg.Pool.HasExpiringFirstCandidate(curModel, realm) {
+		// 降级换模型后按新模型判断硬路由候选：bypass=true 且有候选时仍走硬路由；
+		// bypass=false 时只有没有 binding 的新会话留给硬路由，旧会话照常解析粘性（#407）。
+		hasExpiring := h.cfg.Pool.HasExpiringFirstCandidate(curModel, realm)
+		if hasExpiring && h.cfg.Pool.ExpiringFirstBypassSticky() {
 			return
 		}
-		if uid, ok := h.cfg.Session.ResolveForModel(bindKey, stickyModelFor(curModel)); ok {
+		sm := stickyModelFor(curModel)
+		if hasExpiring && !h.cfg.Session.HasBindingForModel(bindKey, sm) {
+			return
+		}
+		if uid, ok := h.cfg.Session.ResolveForModel(bindKey, sm); ok {
 			stickyUID = uid
 		}
 	}
@@ -4251,6 +4290,7 @@ func tokensPerSecond(completionTokens int64, total, ttfb time.Duration) (float64
 	gen := total
 	if g := total - ttfb; g >= minGenWindow {
 		rate := float64(completionTokens) / g.Seconds()
+		// 可信度守卫（issue #445）：速率或 TTFB/生成窗口比超出合理范围 → 窗口不可测。
 		if ttfb <= maxTTFBGenRatio*g && rate <= maxPlausibleTPS {
 			gen = g
 		}
@@ -4264,8 +4304,13 @@ func tokensPerSecond(completionTokens int64, total, ttfb time.Duration) (float64
 // 爆发）被如实报告。
 const minGenWindow = 200 * time.Millisecond
 
-// 生成窗口可信度上限（上游 PR #446 / issue #445）：实测正常样本峰顶约 500 tok/s，
-// 攒批回吐伪速率多在 850+；TTFB 与生成窗口比值超过 20 说明首帧等太久、剩余窗口不代表真实生成段。
+// 生成窗口可信度上限（上游 PR #446 / issue #445）。
+//
+// maxPlausibleTPS：单次响应能报出的合理速率上限（tok/s）。实测正常样本峰顶约 500 tok/s
+// （12-26 18:39，4503ms 生成 2268 token）；攒批回吐伪速率多在 850+，600 给真实提速留了余量。
+//
+// maxTTFBGenRatio：TTFB 超过生成窗口的这个倍数时，说明首帧等了太久、剩下那截窗口不代表
+// 真实生成段（攒批样本多为 10~200 倍）；20 倍以内不动（如短回答比值 12.9 保留原读数）。
 const (
 	maxPlausibleTPS = 600.0
 	maxTTFBGenRatio = 20
@@ -4527,69 +4572,55 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		}
 		h.cfg.Pool.CooldownSoftRate(uid, jitterDur(wafCooldownBase), time.Time{}, "waf 403 block")
 	case upstream.ErrSessionDead:
-		// 两种形态同属「session 已死，只能重登」，但成因不同、处置强度也不同：
-		//   - 业务码 12153（refresh 端点/应用层明说 offline session 失效）→ 一次即禁。
-		//   - 网关 401 invalid_token（APISIX HTML 页，无业务信封）→ **连续阈值** 才禁。
-		//     理由同 pool.NoteSessionDead 的误杀复盘：边缘节点抖动也会回 401 HTML，
-		//     一次就禁会在上游抖一下时把整池打光（这个坑本项目踩过一次）。死号在阈值
-		//     内仍会被选中重试，但最多 3 次即出池，不再每请求刷 401。
-		if uerr != nil && upstream.IsGatewayUnauthorized(uerr.Status, body) {
-			// 并发在途的多个请求会同时吃到同一个 401（#438）：窗口内只让一个进入
-			// refresh 求证与计数，其余按同一次事件跳过，避免瞬间打满 3 次阈值。
-			if !h.gw401.claim(uid, time.Now()) {
+		// 统一判据（对齐 AGENTS.md「12153 会话失效需连续 3 次才禁用，中间任何一次 refresh 成功即
+		// ClearSessionDead 清零」+ 借鉴 justin0406 bbdc326 分层防误杀）：
+		//   - 明确吊销铁证（revoked / invalid_grant / refresh token expired）→ 直接禁用；
+		//   - 其余（业务码 12153 非铁证文案、并发会话冲突、网关 HTML 401）→ 5s 合并窗后先 refresh 求证：
+		//     Alive 清零 + 软冷却退避、Inconclusive 只软冷却退避不记死、Dead 才计连续阈值（达 3 次才禁用）。
+		lowerBody := strings.ToLower(body)
+		if strings.Contains(lowerBody, "revoked") || strings.Contains(lowerBody, "invalid_grant") ||
+			strings.Contains(lowerBody, "refresh_token_expired") || strings.Contains(lowerBody, "refresh token expired") {
+			h.cfg.Pool.Disable(uid, "上游 12153 明确吊销（refresh token revoked/invalid_grant），需重新登录")
+			return
+		}
+		// 并发在途请求同时吃 401/12153 是同一事件（#438）：窗口内只让一个进入 refresh 求证与计数，
+		// 其余按同一次事件跳过，避免瞬间打满 3 次阈值。
+		if !h.gw401.claim(uid, time.Now()) {
+			return
+		}
+		if acct := h.cfg.Pool.AuthByUID(uid); acct != nil && acct.RefreshTokenValue() != "" && h.cfg.Upstream != nil {
+			switch h.cfg.Upstream.VerifySessionByRefresh(acct) {
+			case upstream.VerifyAlive:
+				// 上游已轮换 RT：必须落盘，否则重启拿旧 RT 刷新 = 账号真死。
+				if serr := acct.SaveAtomicRetry(); serr != nil {
+					log.Printf("ERR: [server] 401/12153 后 refresh 成功但落盘失败: %v", serr)
+				}
+				h.cfg.Pool.ClearSessionDead(uid)
+				// 用 CooldownSoftRate 而非固定 Cooldown：60s 起按 softStreak 翻倍（封顶 soft_rate_max），
+				// 任何一次成功即清零，防降级 token 频繁轮换 RT。
+				h.cfg.Pool.CooldownSoftRate(uid, jitterDur(wafCooldownBase), time.Time{}, "session 401/12153 (refresh ok, transient)")
+				log.Printf("INFO: [server] 账号 %s 401/12153 但 refresh 成功 → 瞬时拦截，不计 session dead", logfmt.Label(uid, ""))
+				return
+			case upstream.VerifyInconclusive:
+				// refresh 未给出明确判词（网络/5xx/429/refresh 端点自身被拦）：
+				// 既不能判活也不能判死，只短退避，不累计 session dead。
+				h.cfg.Pool.CooldownSoftRate(uid, jitterDur(wafCooldownBase), time.Time{}, "session 401/12153 (refresh inconclusive)")
+				log.Printf("INFO: [server] 账号 %s 401/12153，refresh 未给出明确判词 → 不计 session dead", logfmt.Label(uid, ""))
 				return
 			}
-			// 先 refresh 求证再计死：网关 401 有两种成因，响应体完全一样（APISIX/
-			// openresty 的 HTML 页，无业务信封），单看 401 分不出来——
-			//   a) token 真失效 → refresh 被拒 → 该计死；
-			//   b) 网关瞬时拦截（风控/边缘抖动）→ refresh 仍成功 → 不该罚。
-			// 实测（2026-10-24 issue #66）：两号各累计 3 次 401 被禁，revive 后立刻
-			// 全 200，即情形 b。不清零计数，多次瞬时拦截会累积到阈值误杀健康号。
-			// 与 balance_401.go 同一套求证逻辑（那里已验证过）。
-			//
-			// 代价：每个网关 401 多一次 refresh 往返；refresh 轻量且 401 低频，另由下面
-			// 的软冷却兜住「同一账号每请求都来问一次」。
-			if acct := h.cfg.Pool.AuthByUID(uid); acct != nil && h.cfg.Upstream != nil {
-				switch h.cfg.Upstream.VerifySessionByRefresh(acct) {
-				case upstream.VerifyAlive:
-					// 上游已轮换 RT：必须落盘，否则重启拿旧 RT 刷新 = 账号真死。
-					if serr := acct.SaveAtomicRetry(); serr != nil {
-						log.Printf("ERR: [server] 网关 401 后 refresh 成功但落盘失败: %v", serr)
-					}
-					h.cfg.Pool.ClearSessionDead(uid)
-					// 用 CooldownSoftRate 而非固定 Cooldown：60s 起按 softStreak 翻倍
-					// （封顶 soft_rate_max），任何一次成功即清零。防「chat 恒 401 但
-					// refresh 恒成功」的降级 token 每 60s 轮换一次 RT（1440 次/天）。
-					h.cfg.Pool.CooldownSoftRate(uid, jitterDur(wafCooldownBase), time.Time{}, "gateway 401 (refresh ok, transient)")
-					log.Printf("INFO: [server] 账号 %s 网关 401 但 refresh 成功 → 瞬时拦截，不计 session dead",
-						logfmt.Label(uid, ""))
-					return
-				case upstream.VerifyInconclusive:
-					// refresh 未给出明确判词（网络/5xx/429/refresh 端点自身被拦）：
-					// 既不能判活也不能判死，只短退避。判死会在同一层再误杀一次。
-					h.cfg.Pool.CooldownSoftRate(uid, jitterDur(wafCooldownBase), time.Time{}, "gateway 401 (refresh inconclusive)")
-					log.Printf("INFO: [server] 账号 %s 网关 401，refresh 未给出明确判词 → 不计 session dead",
-						logfmt.Label(uid, ""))
-					return
-				}
-				// 失效潮连坐（hold401.go）：token 已被 refresh 求证为真失效。按域记一次——
-				// 首个死号即暂停该域派发 1h，池的选号闸（SetRealmHold）随后会让本请求的
-				// 下一次换号直接拿不到号而终止，不再把其余号一个个送进 401。
-				// 总开关关闭时只累计 session dead、不暂停整域。
-				if authHold, _, _ := h.holdsEnabled(); authHold {
-					h.hold401.note(acct.Realm(), uid, h.realmHealthy(acct.Realm()))
-				}
-				// reason 带上「次数 + 已 refresh 验证」两个事实：面板只显示这一行，
-				// 运维要能一眼判断是「刚发生」还是「反复出现」，以及「是否已排除网关抖动」。
-				if h.cfg.Pool.NoteSessionDeadWith(uid, fmt.Sprintf(
-					"网关 401 × %d 且 refresh 验证失败（token 已确认失效）", pool.SessionDeadThreshold())) {
-					log.Printf("WARN: [server] 账号 %s 连续 %d 次网关 401 且 refresh 失败（token 确实失效）→ 禁用，需重新登录",
-						logfmt.Label(uid, ""), pool.SessionDeadThreshold())
-				}
-				return
+			// VerifyDead：token 已被 refresh 求证真失效，才触发 401 失效潮连坐（仅记 session dead
+			// 阈值计数，不再把其余号挨个送进 401；本仓可用号 ≤1 不触发整域暂停）。
+			if authHold, _, _ := h.holdsEnabled(); authHold {
+				h.hold401.note(acct.Realm(), uid, h.realmHealthy(acct.Realm()))
 			}
 		}
-		h.cfg.Pool.Disable(uid, "上游 12153 session dead（业务码明说登录态失效，需重新登录）")
+		// refresh 判死（VerifyDead）或无 RT 可求证：按连续阈值计数（NoteSessionDeadWith 内部只在
+		// 达到 SessionDeadThreshold 时执行 disableLocked，不碰其它状态字段）。
+		if h.cfg.Pool.NoteSessionDeadWith(uid, fmt.Sprintf(
+			"上游 401/12153 × %d 且 refresh 验证失败（token 已确认失效）", pool.SessionDeadThreshold())) {
+			log.Printf("WARN: [server] 账号 %s 连续 %d 次 401/12153 且 refresh 失败 → 禁用，需重新登录",
+				logfmt.Label(uid, ""), pool.SessionDeadThreshold())
+		}
 	case upstream.ErrNotFound:
 		// 404 短冷却（软冷却），防雪崩。固定 notFoundCooldown，不随 soft_rate 退避：
 		// 偶发路径缺失不是限流信号，不该按限流惩罚升级。

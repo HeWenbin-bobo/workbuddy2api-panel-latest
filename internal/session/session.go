@@ -96,15 +96,15 @@ type Config struct {
 
 // Router 会话粘性路由器。
 type Router struct {
-	mu            sync.RWMutex
-	entries       map[string]entry
-	cfg           Config
-	stop          chan struct{}
-	persistTimer  *time.Timer // 复用的去抖/节流定时器（见 persist.go）
-	persistWrite  sync.Mutex  // persistWriteMu：写盘串行锁，锁序 persistWriteMu → r.mu
-	lastPersistAt time.Time
+	mu             sync.RWMutex
+	entries        map[string]entry
+	cfg            Config
+	stop           chan struct{}
+	persistTimer   *time.Timer // 复用的去抖/节流定时器（见 persist.go）
+	persistWrite   sync.Mutex  // persistWriteMu：写盘串行锁，锁序 persistWriteMu → r.mu
+	lastPersistAt  time.Time
 	persistDirtyAt time.Time
-	closed        bool // StopGC 已调用：不再排新落盘
+	closed         bool // StopGC 已调用：不再排新落盘
 }
 
 // New 构建路由器。若 cfg.Store 为 nil 则用 Noop（纯内存）；cfg.Available 为 nil 视为空池。
@@ -339,6 +339,21 @@ func (r *Router) ResolveForModel(key, model string) (string, bool) {
 	r.schedulePersistLocked()
 	r.cfg.Store.SetBind(key, uid, ttl)
 	return uid, true
+}
+
+// HasBindingForModel 报告会话当前是否存在（未过期的）绑定记录，不分配、不写状态。
+// 仅供需要区分「已有会话」与「首次出现的新会话」的调用方使用（如硬路由默认不抢旧会话
+// 粘性，但允许新会话走硬路由）；没有 binding 时不要调用 ResolveForModel，否则会提前
+// 把新会话哈希绑定到某个号上，绕过选号层。
+func (r *Router) HasBindingForModel(key, model string) bool {
+	now := time.Now()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	e, found := r.entries[key]
+	if !found {
+		return false
+	}
+	return !expired(e, now, r.ttlForModel(model))
 }
 
 // promote 把 uid 移到列表首位（MRU 语义），其余顺序保持不变。

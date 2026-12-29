@@ -1109,6 +1109,7 @@ func (p *Pool) List() []Status {
 	}
 	return out
 }
+
 func (p *Pool) statusOf(uid string, e *entry) Status {
 	now := time.Now()
 	// 快照透出的到期桶与派生字段同样按 now 清洗（issue #450）：精确时刻已过、但日期
@@ -1145,7 +1146,7 @@ func (p *Pool) statusOf(uid string, e *entry) Status {
 		CreditsEarliestExpiry:    earliestAt,
 		CreditsEarliestRemaining: earliestRem,
 		// 拷贝一份：List 返回后 JSON 序列化在锁外进行，不能与 NoteModelCost 的
-		// 原地扣减共享底层数组（数据竞争）。
+		// 原地扣减共享底层数组（数据竞争）；buckets 已由 sanitizeExpiryBuckets 剔除精确过期桶。
 		CreditsExpiryBuckets: buckets,
 		CreditsUpdatedAt:     e.creditsUpdatedAt,
 		Priority:             p.priorityOf(uid),

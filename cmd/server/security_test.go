@@ -108,9 +108,9 @@ func TestInsecureKeyWarningBlocksStartup(t *testing.T) {
 		{":7863", "test_key", true}, // 空 host = 所有网卡
 	}
 	for _, c := range cases {
-		got := insecureKeyWarning(c.listen, c.key) != ""
+		got := insecureKeyError(c.listen, c.key) != nil
 		if got != c.wantWarn {
-			t.Errorf("insecureKeyWarning(%q,%q)=%v want %v", c.listen, c.key, got, c.wantWarn)
+			t.Errorf("insecureKeyError(%q,%q)=%v want %v", c.listen, c.key, got, c.wantWarn)
 		}
 	}
 }

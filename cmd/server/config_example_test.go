@@ -198,6 +198,16 @@ func TestConfigExampleIsValid(t *testing.T) {
 	if c.Upstream.DeviceTokenMaxLen != 131072 {
 		t.Errorf("device_token_max_len 示例应为默认 131072（128 KiB），实得 %d", c.Upstream.DeviceTokenMaxLen)
 	}
+	if c.Upstream.ClientPlatform != "" {
+		t.Errorf("client_platform 示例应为默认空（Windows），实得 %q", c.Upstream.ClientPlatform)
+	}
+	if c.Pool.ExpiringFirstDays != 7 || c.Pool.ExpiringFirstMinTotal != 100 || c.Pool.ExpiringFirstBypassSticky {
+		t.Errorf("到期硬路由示例默认应为 days=7/min_total=100/bypass_sticky=false，实得 %d/%v/%v",
+			c.Pool.ExpiringFirstDays, c.Pool.ExpiringFirstMinTotal, c.Pool.ExpiringFirstBypassSticky)
+	}
+	if c.Pool.ExpiringSoon != "720h" {
+		t.Errorf("expiring_soon 示例应与代码默认 720h 一致，实得 %q", c.Pool.ExpiringSoon)
+	}
 }
 
 // TestConfigExampleCoversAllConfigKeys 示例必须把 Config 默认序列化出的每个键都写出来

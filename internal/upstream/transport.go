@@ -10,10 +10,14 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"strings"
+	"syscall"
 	"time"
 
+	"github.com/misakano7545/workbuddy2api-panel/internal/proxypool"
 	utls "github.com/refraction-networking/utls"
 )
 
@@ -31,10 +35,16 @@ const (
 	// 层兜底（ResponseHeaderTimeout 只在请求写完后才计时），只能干等到
 	// HTTP.Client.Timeout(120s)。
 	tlsHandshakeTimeout = 10 * time.Second
-	// idleConnTimeout 空闲连接池保留时长。从 90s 收到 30s：WAF 风暴后上游
-	// NGI 常态性掐闲置连接，90s 池里的连接多半已死（kongjianguan 同款取值）；
-	// 复用侧仍有 15s keepalive 兜底识别。
-	idleConnTimeout = 30 * time.Second
+	// idleConnTimeout 空闲连接池保留时长：从 30s 再收到 10s（借鉴 yreidev 2d2190e，#44 实测）。
+	// 国际版边缘 www.workbuddy.ai 约 10~15s 主动关闭空闲 HTTP/1.1 keep-alive 连接，而 Go net/http
+	// 不解析服务端 Keep-Alive: timeout 头——保留 30s 会在 12~30s 间隔请求时复用到已半闭连接，
+	// 大正文 POST 写中途触发 use of closed network connection。收紧到 10s 主动避开边缘断连死区，
+	// 同时由 ChatStreamContext 的复用陈旧连接单次重拨兜底残余竞态。
+	idleConnTimeout = 10 * time.Second
+	// staleConnReadRetryWindow 复用空闲连接已写出后在极短窗口内读到对端先前关闭
+	// （EOF / ECONNRESET / server closed idle connection）才允许重拨的窗口（2s）：
+	// 超过该窗口才断流说明服务端可能已受理并开始推理，绝不重试以防重复扣费。
+	staleConnReadRetryWindow = 2 * time.Second
 	// responseHeaderTimeout 聊天 SSE 首字节前（响应头）硬上限。从 120s 收到
 	// 60s：kongjianguan 笔记实录成功请求 TTFB 曾到 16s（慢模型冷启动），
 	// 60s ≈ 3.75× 观测最坏健康首包，留足慢冷启动余量；同时把半死连接场景的
@@ -298,4 +308,43 @@ func roundTripCloseIdle(rt http.RoundTripper) {
 	if ci, ok := rt.(closeIdler); ok {
 		ci.CloseIdleConnections()
 	}
+}
+
+// shouldRetryStaleReusedConn 判定一次传输层失败是否属于「复用了服务端已半闭的 HTTP/1.1
+// 空闲连接」导致的假失败（Go 标准库对非幂等 POST 在已写出部分字节后拒绝自动重试）：
+// 借鉴 yreidev 2d2190e（#44 国际版 12~30s 间隔请求间歇 503），按本仓代理错误类型适配：
+//   - 必须是复用的空闲连接（reused=true），新建连接失败绝不重试；
+//   - 尚未收到服务端任何响应首字节（gotFirstByte=false）；
+//   - 排除调用方取消、网络超时与代理路由/拨号错误；
+//   - 请求尚未完整写出（!wroteOK）且为写阶段或已知陈旧连接错误：带 Content-Length 的 POST
+//     未写完，服务端不可能受理，重拨零重复扣费风险；
+//   - 已写出后在极短窗口（< staleConnReadRetryWindow）内读到对端先前关闭：允许清池重拨一次。
+func shouldRetryStaleReusedConn(err error, reused, wroteOK, gotFirstByte bool, elapsed time.Duration) bool {
+	if err == nil || !reused || gotFirstByte || proxypool.IsError(err) {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return false
+	}
+	var opErr *net.OpError
+	isWriteOp := errors.As(err, &opErr) && opErr != nil && opErr.Op == "write"
+	isStaleErr := errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		strings.Contains(err.Error(), "server closed idle connection") ||
+		strings.Contains(err.Error(), "use of closed network connection")
+	if !wroteOK {
+		return isWriteOp || isStaleErr
+	}
+	if isWriteOp || errors.Is(err, net.ErrClosed) || errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	return elapsed < staleConnReadRetryWindow && isStaleErr
 }

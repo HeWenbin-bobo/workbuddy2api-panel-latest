@@ -148,32 +148,7 @@ func restoreRedactedInMap(merged map[string]any, cfg *Config) {
 	}
 }
 
-// insecureKeyWarning 空 api_key = 完全不鉴权（httpauth.VerifyBearer 对空 key 恒放
-// 行），样例占位符 test_key = 人尽皆知的弱密钥；叠加非回环监听（显式配成
-// "0.0.0.0:7863" 或 ":7863"）等于把网关与面板 API 暴露给整个内网/公网。返回非空告警文本供启动日志
-// 打印，安全状态返回空串。首启自动生成的随机 key 不会命中——这是给「照抄样例 /
-// 显式清空」的最后提醒，不阻塞启动。
-func insecureKeyWarning(listen, apiKey string) string {
-	if apiKey != "" && apiKey != "test_key" {
-		return ""
-	}
-	host, _, err := net.SplitHostPort(listen)
-	if err != nil {
-		host = listen // 非 host:port 形态：按具名地址保守处理（继续告警）
-	}
-	switch {
-	case host == "", host == "0.0.0.0", host == "::":
-		// 空 host = 所有网卡，维持告警
-	case host == "127.0.0.1", host == "::1", strings.EqualFold(host, "localhost"):
-		return "" // 只听回环：暴露面有限，不打扰
-	}
-	what := "为空（网关与面板完全不鉴权）"
-	if apiKey != "" {
-		what = "为样例占位符 test_key"
-	}
-	return fmt.Sprintf("api_key %s，且监听 %s 非回环地址——对外无有效鉴权，请尽快修改配置里的 api_key", what, listen)
-}
-
+// insecureKeyError 唯一定义在 config.go（Load / saveConfig / 启动兜底共用同一判据，issue #458）。
 // usagePathFor 由 state 文件路径推出用量文件路径：同目录、文件名 usage.json。
 // 这样 config 里改 state_file 时用量数据跟着走，不需要额外配置项。
 func usagePathFor(stateFile string) string { return stateSibling(stateFile, "usage.json") }
@@ -286,6 +261,7 @@ func main() {
 	p.SetReserveCreditsByUID(cfg.Pool.ReserveCreditsByUID) // 账号级覆盖（#68）：空表 = 不启用
 	p.SetPreferExpiring(cfg.Pool.PreferExpiring, cfg.ExpiringSoonDur)
 	p.SetExpiringFirst(cfg.Pool.ExpiringTodayFirst, cfg.Pool.ExpiringFirstDays)
+	p.SetExpiringFirstPolicy(cfg.Pool.ExpiringFirstMinTotal, cfg.Pool.ExpiringFirstBypassSticky)
 	p.SetAccountPriority(cfg.Pool.AccountPriority) // 账号优先级/占比（issue #62）：空表 = 不启用
 	p.SetAccountShare(cfg.Pool.AccountShare)
 	// 选号策略（pool.selection_strategy）：weighted 缺省 / round_robin / sequential。
@@ -452,6 +428,7 @@ func main() {
 	up.UserAgent = cfg.Upstream.UserAgent
 	up.ClientVersion = cfg.Upstream.ClientVersion
 	up.CliVersion = cfg.Upstream.CliVersion
+	up.ClientPlatform = cfg.Upstream.ClientPlatform
 	up.ClientName = cfg.Upstream.ClientName
 	up.SetDeviceTokenConfig(cfg.Upstream.DeviceToken, cfg.Upstream.DeviceTokenFile, cfg.Upstream.DeviceTokenIntl)
 	up.SetDeviceTokenMaxLen(cfg.Upstream.DeviceTokenMaxLen)
@@ -1020,7 +997,7 @@ func main() {
 	// 由上面的 ticker 调 RepairSwitches 迁走账号。
 	go proxies.RunSubscriptions(proxyCtx)
 	updateManager.SetRestart(stop)
-	go updateManager.Run(ctx)	// 账号目录热重载（issue #199）：外部同步进来的 auths/*.json 不必重启进程即可入池，
+	go updateManager.Run(ctx) // 账号目录热重载（issue #199）：外部同步进来的 auths/*.json 不必重启进程即可入池，
 	// 删文件也会在连续 N 次扫描确认后出池。面板「刷新」按钮之外还提供
 	// POST /panel/api/accounts/reload 给脚本用；间隔 0s 时只保留手动接口。
 	pn.SetReloadConfig(cfg.ReloadIntervalDur, cfg.Accounts.ReloadDeleteConfirm)
@@ -1134,20 +1111,15 @@ func main() {
 		}
 	}()
 
-	if warn := insecureKeyWarning(cfg.Listen, cfg.APIKey); warn != "" {
-		// 不再只打 WARN 继续跑：示例配置（api_key=test_key）+ 官方 compose
-		// （WB2A_LISTEN=0.0.0.0:7863）叠加，就是「照文档部署 → 任意人能登录面板 →
-		// 导出整池 refresh token / 改配置 / 装更新」的现成接管路径。
-		// 想在内网这么跑，显式设 WB2A_ALLOW_INSECURE_LISTEN=1 自担风险。
-		if os.Getenv("WB2A_ALLOW_INSECURE_LISTEN") == "1" {
-			log.Printf("WARN: %s（已由 WB2A_ALLOW_INSECURE_LISTEN=1 显式放行）", warn)
-		} else {
-			p.Flush()
-			log.Fatalf("拒绝启动：%s\n"+
-				"  修法二选一：① 配置里设一个随机 api_key（或删掉该键让程序首次启动自动生成）；\n"+
-				"              ② 把 listen 改回 127.0.0.1:7863，只在反代后面暴露。\n"+
-				"  确需如此部署：设环境变量 WB2A_ALLOW_INSECURE_LISTEN=1。", warn)
-		}
+	// Load 已调 insecureKeyError 拦截非回环弱 key（issue #458）；这里再兜一层防御
+	// （覆盖 main 内后续覆盖 Listen/APIKey 的极端路径与 WB2A_ALLOW_INSECURE_LISTEN=1 显式放行提示）。
+	if err := insecureKeyError(cfg.Listen, cfg.APIKey); err != nil {
+		p.Flush()
+		log.Fatalf("拒绝启动：%v\n"+
+			"  修法：配置里设一个随机 api_key（或设环境变量 WB2A_API_KEY），或把 listen 改回 127.0.0.1:7863。\n"+
+			"  确需如此部署：设环境变量 WB2A_ALLOW_INSECURE_LISTEN=1。", err)
+	} else if os.Getenv("WB2A_ALLOW_INSECURE_LISTEN") == "1" && (cfg.APIKey == "" || cfg.APIKey == "test_key") {
+		log.Printf("WARN: api_key 为空或 test_key 且监听 %s 非回环地址（已由 WB2A_ALLOW_INSECURE_LISTEN=1 显式放行）", cfg.Listen)
 	}
 	log.Print(listenBanner(cfg.Listen, loadedFrom, cfg.APIKey, cfg.Panel.Path))
 	panelURL := "http://127.0.0.1" + panelListenPath(cfg.Listen) + cfg.Panel.Path + "/"
@@ -1440,6 +1412,10 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	if err := newCfg.normalize(); err != nil {
 		return nil, err
 	}
+	// 面板也能把 listen 改成非回环 / 把 api_key 清空：保存时就挡住（issue #458）。
+	if err := insecureKeyError(newCfg.Listen, newCfg.APIKey); err != nil {
+		return nil, err
+	}
 
 	// 3) 落盘（原子替换）。
 	out, err := json.MarshalIndent(merged, "", "  ")
@@ -1561,6 +1537,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	p.SetWeights(newCfg.Pool.IdleWeightPerHour, newCfg.Pool.IdleWeightMax)
 	p.SetPreferExpiring(newCfg.Pool.PreferExpiring, newCfg.ExpiringSoonDur)
 	p.SetExpiringFirst(newCfg.Pool.ExpiringTodayFirst, newCfg.Pool.ExpiringFirstDays)
+	p.SetExpiringFirstPolicy(newCfg.Pool.ExpiringFirstMinTotal, newCfg.Pool.ExpiringFirstBypassSticky)
 	sch.SetExpiringSoonWindow(newCfg.ExpiringSoonDur)
 	sch.SetKeepaliveRefreshWindow(newCfg.KeepaliveRefreshWindowDur)
 	p.SetModelQuotaSkipPercent(newCfg.Pool.ModelQuotaSkipPercent) // 窗口百分比阈值热生效（0 = 关闭）
@@ -1665,6 +1642,7 @@ func restartRequiredFields(current, next *Config) []string {
 	changed("upstream.user_agent", current.Upstream.UserAgent, next.Upstream.UserAgent)
 	changed("upstream.client_version", current.Upstream.ClientVersion, next.Upstream.ClientVersion)
 	changed("upstream.cli_version", current.Upstream.CliVersion, next.Upstream.CliVersion)
+	changed("upstream.client_platform", current.Upstream.ClientPlatform, next.Upstream.ClientPlatform)
 	changed("upstream.client_name", current.Upstream.ClientName, next.Upstream.ClientName)
 	changed("upstream.passthrough_ip", current.Upstream.PassthroughIP, next.Upstream.PassthroughIP)
 	changed("features.three_d_auto_token", current.Features.ThreeDAutoToken, next.Features.ThreeDAutoToken)
@@ -1714,7 +1692,7 @@ func restartRequiredFields(current, next *Config) []string {
 	changed("server.max_payload_bytes", current.Server.MaxPayloadBytes, next.Server.MaxPayloadBytes)
 	changed("server.head_keepalive", current.Server.HeadKeepalive, next.Server.HeadKeepalive)
 	changed("server.pseudo_stream", current.Server.PseudoStream, next.Server.PseudoStream)
-	changed("upstream.restriction_hold_seconds", current.Upstream.RestrictionHoldSeconds, next.Upstream.RestrictionHoldSeconds)
+	// restriction_hold_seconds 保存时已通过 gw.SetHolds 原子热生效，不列重启清单（「保存即热生效」纪律）。
 	if !maps.Equal(current.Upstream.ModelHeaderTimeoutSeconds, next.Upstream.ModelHeaderTimeoutSeconds) {
 		out = append(out, "upstream.model_header_timeout_seconds")
 	}

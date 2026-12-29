@@ -64,6 +64,9 @@ func TestDeviceTokenPushAPI(t *testing.T) {
 	if code, _ := do(http.MethodPut, "/panel/api/device_token", strings.Repeat("x", 140<<10), true); code != http.StatusBadRequest {
 		t.Errorf("oversized body: code=%d want 400", code)
 	}
+	if code, _ := do(http.MethodPut, "/panel/api/device_token", strings.Repeat("x", 20<<10), true); code != http.StatusBadRequest {
+		t.Errorf("malformed (non-JSON) body: code=%d want 400", code)
+	}
 	if code, _ := do(http.MethodPost, "/panel/api/device_token/refresh", "", true); code != http.StatusOK {
 		t.Errorf("refresh: code=%d", code)
 	}
@@ -72,6 +75,60 @@ func TestDeviceTokenPushAPI(t *testing.T) {
 	}
 	if _, st := do(http.MethodDelete, "/panel/api/device_token?all=1", "", true); st["pushed_accounts"] != float64(0) {
 		t.Errorf("delete all: st=%v", st)
+	}
+}
+
+// TestDeviceTokenPushLargeToken issue #441：真令牌尺寸（实测 22–30KB）的推送体必须能
+// 通过 HTTP body 上限——旧版 deviceTokenBodyMax 硬编码 16 KiB，会在令牌长度校验之前
+// 直接 400（issue 标题所述"16 KiB 推送 body 上限"）。body 上限现跟随
+// DeviceTokenMaxLen（本仓默认 128 KiB）动态取值 + 信封余量。
+func TestDeviceTokenPushLargeToken(t *testing.T) {
+	up := &upstream.Client{}
+	p := New(Config{Upstream: up, Pool: pool.New(""), APIKey: "test-key"})
+	do := func(method, path, body string) (int, map[string]any) {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer test-key")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		p.ServeHTTP(rec, req)
+		var out map[string]any
+		_ = json.Unmarshal(rec.Body.Bytes(), &out)
+		return rec.Code, out
+	}
+
+	// 30KB 真长度令牌（v3: 前缀 + 可见 ASCII）：全局与按号推送都应接受。
+	tok := "v3:" + strings.Repeat("a", 30000)
+	body := `{"token":"` + tok + `"}`
+	if code, st := do(http.MethodPut, "/panel/api/device_token", body); code != http.StatusOK {
+		t.Fatalf("push 30KB global: code=%d st=%v", code, st)
+	}
+	if code, st := do(http.MethodPut, "/panel/api/accounts/u-big/device_token", body); code != http.StatusOK {
+		t.Fatalf("push 30KB per-account: code=%d st=%v", code, st)
+	}
+	if _, st := do(http.MethodGet, "/panel/api/device_token", ""); st["token_len"] != float64(len(tok)) {
+		t.Errorf("status token_len=%v want %d", st["token_len"], len(tok))
+	}
+
+	// 本仓默认上限 128 KiB 下 80KB 真令牌同样直接接受（上游默认 64KiB 会拒）：
+	tok80 := "v3:" + strings.Repeat("b", 80000)
+	if code, st := do(http.MethodPut, "/panel/api/device_token", `{"token":"`+tok80+`"}`); code != http.StatusOK {
+		t.Errorf("push 80KB token under default 128KiB limit: code=%d want 200 st=%v", code, st)
+	}
+	// 实例上限热调成 64 KiB 后：推送 body 上限同步降到 64 KiB + 8 KiB，超过上限的 body 与令牌均拒绝。
+	up.SetDeviceTokenMaxLen(64 * 1024)
+	if code, _ := do(http.MethodPut, "/panel/api/device_token", `{"token":"`+tok80+`"}`); code != http.StatusBadRequest {
+		t.Errorf("push 80KB token after SetDeviceTokenMaxLen(64KiB): code=%d want 400", code)
+	}
+	// body 在上限内但令牌自身超限（如 64 KiB 上限下塞 60 KiB 的 JSON 信封 padding 凑满）：单独验证 65 KiB 令牌被拒。
+	tokOver := "v3:" + strings.Repeat("c", 64*1024)
+	if code, _ := do(http.MethodPut, "/panel/api/device_token", `{"token":"`+tokOver+`"}`); code != http.StatusBadRequest {
+		t.Errorf("push token exceeding 64KiB maxLen: code=%d want 400", code)
+	}
+	up.SetDeviceTokenMaxLen(0)
+
+	if _, st := do(http.MethodDelete, "/panel/api/device_token?all=1", ""); st["pushed_accounts"] != float64(0) {
+		t.Errorf("cleanup: st=%v", st)
 	}
 }
 

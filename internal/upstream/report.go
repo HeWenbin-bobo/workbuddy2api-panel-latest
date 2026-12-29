@@ -18,6 +18,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"regexp"
 	"strings"
 	"time"
 
@@ -184,13 +185,43 @@ func isBillingProcessingErr(err error) bool {
 // 上游「请稍后重试」这种需要分钟级沉降的形态）。
 func IsTransientBilling(err error) bool { return isTransientBillingErr(err) }
 
+// checkinSecurityBlockedRe 签到专属安全风控拦截文案（借鉴 justin0406 f256e9f / Ka9e12 4968542）。
+// 签到接口命中服务端风控时回 "This check-in was blocked for security reasons"，有时还包在
+// HTTP 500/503 + code 10000/10001 或 code 11140 通用信封里。官方客户端同样会撞这条风控——
+// 它不是瞬时抖动，2s/4s 内联重试或 10m/40m 补签只会反复撞枪口。
+var checkinSecurityBlockedRe = regexp.MustCompile(
+	`(?i)blocked\s+for\s+security|security\s+reasons|安全原因.{0,10}拦截|签到.{0,10}风控拦截`,
+)
+
+// IsCheckinSecurityBlockedMsg 文案是否命中签到安全风控拦截。
+func IsCheckinSecurityBlockedMsg(text string) bool {
+	return text != "" && checkinSecurityBlockedRe.MatchString(text)
+}
+
+// IsCheckinSecurityBlocked 判断签到/计费返回的 error 是否为签到安全风控拦截。
+func IsCheckinSecurityBlocked(err error) bool {
+	if err == nil {
+		return false
+	}
+	var ue *Error
+	if errors.As(err, &ue) && ue != nil && IsCheckinSecurityBlockedMsg(ue.Msg) {
+		return true
+	}
+	return IsCheckinSecurityBlockedMsg(err.Error())
+}
+
 // isTransientBillingErr 报告 err 是否值得对计费维护类调用做有界重试：
 // 上游 5xx（ErrServer，实测偶发 "code 10000 / API request failed with status
 // code: 500"）、网络层错误（非 *Error 的传输失败），以及 429「请求处理中」
 // （临时状态）。业务错误（code!=0 的已签到/参数错、其余 4xx、真·限流）不重试
-// ——重试只会原样再失败一次。
+// ——重试只会原样再失败一次。签到安全风控拦截例外：即使套 5xx 外壳也绝不重试，
+// 本函数是内联重试（retryBillingTransient）与排程补签（runCheckin / checkinRetryLoop
+// 共三处消费点）共用的唯一判据，改这里即全链路同口径。
 func isTransientBillingErr(err error) bool {
 	if err == nil {
+		return false
+	}
+	if IsCheckinSecurityBlocked(err) {
 		return false
 	}
 	if isBillingProcessingErr(err) {
@@ -248,33 +279,33 @@ func (c *Client) retryBillingTransient(fn func() error) error {
 //     （真机桌面端走内置 CLI，两个字段都是 cli/main）。
 //   - traceId 不再留空：真机有值（32 hex，与当轮 X-Trace-ID 同源）。
 type chatRequestEvent struct {
-	EventCode             string   `json:"eventCode"`
-	Mode                  string   `json:"mode"`
-	ConversationID        string   `json:"conversationId"`
-	RequestID             string   `json:"requestId"`
-	InputLength           int      `json:"inputLength"`
-	RequestModelID        string   `json:"requestModelId"`
-	RequestModelName      string   `json:"requestModelName"`
-	IsPlan                bool     `json:"isPlan"`
-	IsAutoExecuteTerminal bool     `json:"isAutoExecuteTerminal"`
-	IsAutoModify          bool     `json:"isAutoModify"`
-	CodebaseEnable        bool     `json:"codebaseEnable"`
-	IsMaxMode             bool     `json:"isMaxMode"`
-	Source                string   `json:"source"`
-	MentionContexts       []any    `json:"mentionContexts"`
-	KnowledgeID           []any    `json:"knowledgeId"`
-	KnowledgeName         []any    `json:"knowledgeName"`
-	CodebaseID            string   `json:"codebaseId"`
-	MentionContextCount   int      `json:"mentionContextCount"`
-	Command               string   `json:"command"`
-	InputAttemptID        string   `json:"inputAttemptId"`
-	RecommendID           string   `json:"recommendId"`
-	SkillID               string   `json:"skillId"`
-	TraceID               string   `json:"traceId"`
-	RootRequestID         string   `json:"rootRequestId"`
-	ParentConversationID  string   `json:"parentConversationId"`
-	AgentName             string   `json:"agentName"`
-	AgentType             string   `json:"agentType"`
+	EventCode             string `json:"eventCode"`
+	Mode                  string `json:"mode"`
+	ConversationID        string `json:"conversationId"`
+	RequestID             string `json:"requestId"`
+	InputLength           int    `json:"inputLength"`
+	RequestModelID        string `json:"requestModelId"`
+	RequestModelName      string `json:"requestModelName"`
+	IsPlan                bool   `json:"isPlan"`
+	IsAutoExecuteTerminal bool   `json:"isAutoExecuteTerminal"`
+	IsAutoModify          bool   `json:"isAutoModify"`
+	CodebaseEnable        bool   `json:"codebaseEnable"`
+	IsMaxMode             bool   `json:"isMaxMode"`
+	Source                string `json:"source"`
+	MentionContexts       []any  `json:"mentionContexts"`
+	KnowledgeID           []any  `json:"knowledgeId"`
+	KnowledgeName         []any  `json:"knowledgeName"`
+	CodebaseID            string `json:"codebaseId"`
+	MentionContextCount   int    `json:"mentionContextCount"`
+	Command               string `json:"command"`
+	InputAttemptID        string `json:"inputAttemptId"`
+	RecommendID           string `json:"recommendId"`
+	SkillID               string `json:"skillId"`
+	TraceID               string `json:"traceId"`
+	RootRequestID         string `json:"rootRequestId"`
+	ParentConversationID  string `json:"parentConversationId"`
+	AgentName             string `json:"agentName"`
+	AgentType             string `json:"agentType"`
 }
 
 // reportChatEventMap 把 chat 专属字段与设备/包指纹拼成一条完整事件（真机键集）。

@@ -25,6 +25,7 @@ func TestLoginTokenHeadersDeviceToken(t *testing.T) {
 	if got := loginTokenHeaders(intl)["X-Device-Token"]; got != "v3:tok-cn" {
 		t.Errorf("intl token header (intl=true) = %q want v3:tok-cn", got)
 	}
+	// #441：上限默认 128 KiB；按默认上限构造超长令牌，验证拒绝路径仍生效。
 	t.Setenv("CODEBUDDY_LOGIN_DEVICE_TOKEN", "v3:"+strings.Repeat("a", upstream.DeviceTokenMaxLen))
 	if got := loginTokenHeaders(cn)["X-Device-Token"]; got != "" {
 		t.Errorf("oversized token should be ignored, got len=%d", len(got))

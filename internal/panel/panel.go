@@ -2295,7 +2295,7 @@ func (p *Panel) collectPackages(accts []pool.Status) []packageRow {
 			}
 			// 已经拿到上游真实包列表（与 UserResourceSnapshot 同一端点同一 body），
 			// 顺手把池内到期桶纠回，不再让用户为「积分到期提醒」多跑一轮 balance_all
-			//（上游 issue #450）。守卫：仅普通 CN 个人号写回——企业/API Key 端点不同，
+			//（上游 issue #450 / PR 8ace50c）。守卫：仅普通 CN 个人号写回——企业/API Key 端点不同，
 			// global 号走 CN 分页 body 会解出空 Accounts，误写会清空桶。失败号不动旧快照。
 			if s.Realm != "global" && !a.UsesEnterpriseBilling() {
 				buckets := creditPackageExpiryBuckets(packs, time.Now())

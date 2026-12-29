@@ -1432,10 +1432,15 @@ func TestChatAllUnavailableReturns503(t *testing.T) {
 }
 
 func TestChatSessionDeadDisables(t *testing.T) {
+	// 会话真死（chat 12153 且 refresh 同样 401 判死）达连续阈值后禁用。
+	// 阈值口径对齐 AGENTS.md「12153 会话失效需连续 3 次才禁用」（原测试一击即禁
+	// 与本仓网关 401 求证计数及 AGENTS.md 边界不一致，12-29 融合轮一并校准）。
 	up := newFakeUpstream(t, func(authz string) (int, string, bool) {
 		return 401, `{"code":12153,"msg":"Offline user session not found"}`, false
 	})
-	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", ExpiresAt: 9999999999})
+	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at1", RefreshToken: "rt1", ExpiresAt: 9999999999})
+	p.NoteSessionDeadWith("u1", "历史第 1 次")
+	p.NoteSessionDeadWith("u1", "历史第 2 次")
 	h := NewHandler(Config{Pool: p, Upstream: up})
 	req := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"glm-5.2","messages":[]}`))
 	rec := httptest.NewRecorder()
@@ -1445,7 +1450,7 @@ func TestChatSessionDeadDisables(t *testing.T) {
 	}
 	st, _ := p.Status("u1")
 	if !st.Disabled {
-		t.Errorf("account should be disabled: %+v", st)
+		t.Errorf("account should be disabled after threshold: %+v", st)
 	}
 }
 
@@ -1950,6 +1955,43 @@ func TestStatusEndpoint(t *testing.T) {
 	}
 	if statusBody["redis_mode"] != "noop" {
 		t.Errorf("redis_mode=%v want noop", statusBody["redis_mode"])
+	}
+}
+
+// TestStatusCreditsTodayUsed /status 的 credits.today_used 来自 usage.Recorder 的实测
+// 扣费积分（今日 00:00 起，本地自然日），并给 by_realm(today_used_by_realm)；昨日不计。
+func TestStatusCreditsTodayUsed(t *testing.T) {
+	p := testPoolWith(&auth.Auth{UID: "u1", AccessToken: "at", ExpiresAt: 9999999999})
+	p.SetCredits("u1", 42, 0)
+	rec := usage.New("")
+	now := time.Now()
+	rec.Add(now, "cn", "u1", "glm-5.2", usage.Delta{Credit: 12.5, HasCredit: true}, true)
+	rec.Add(now, "global", "u2", "glm-5.2", usage.Delta{Credit: 2.5, HasCredit: true}, true)
+	rec.Add(now.AddDate(0, 0, -1), "cn", "u1", "glm-5.2", usage.Delta{Credit: 100, HasCredit: true}, true)
+	h := NewHandler(Config{Pool: p, Upstream: upstream.New(), Usage: rec})
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequest("GET", "/status", nil))
+	if w.Code != 200 {
+		t.Fatalf("code=%d body=%s", w.Code, w.Body)
+	}
+	var body struct {
+		Credits struct {
+			Available        int64              `json:"available"`
+			TodayUsed        float64            `json:"today_used"`
+			TodayUsedByRealm map[string]float64 `json:"today_used_by_realm"`
+		} `json:"credits"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatalf("status not json: %v", err)
+	}
+	if body.Credits.Available != 42 {
+		t.Errorf("available=%d want 42", body.Credits.Available)
+	}
+	if body.Credits.TodayUsed != 15 {
+		t.Errorf("today_used=%v want 15（昨日 100 不计）", body.Credits.TodayUsed)
+	}
+	if body.Credits.TodayUsedByRealm["cn"] != 12.5 || body.Credits.TodayUsedByRealm["global"] != 2.5 {
+		t.Errorf("today_used_by_realm=%v want cn=12.5 global=2.5", body.Credits.TodayUsedByRealm)
 	}
 }
 

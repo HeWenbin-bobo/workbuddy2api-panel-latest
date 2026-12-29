@@ -121,3 +121,123 @@ new Promise(r => setTimeout(r, 10)).then(() => realClickBtn()).then(() => {
 		t.Fatalf("unexpected output: %s", out)
 	}
 }
+
+// TestAppJSModelTestPickerAsyncRace 「测」浮层异步竞态回归：
+// 当 lastAccountsList 为空（用户未经账号池页直接进模型页）需要 await api('overview') 时：
+//  1. 连续点两次「测」：旧实现两次回调都在 await 后才查 prevBox，会叠出 2 个浮层；
+//  2. 一次慢请求点击在途时，先发生一次新的点击并已被外部点击关闭，慢请求迟到返回不得再幽灵弹出浮层。
+func TestAppJSModelTestPickerAsyncRace(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; model test picker race test skipped")
+	}
+	script := `const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const start = src.indexOf("// 行内「测」（issue #334）");
+const end = src.indexOf('function resetModelFilter');
+assert(start >= 0 && end > start, 'model test picker block not found');
+
+function makeWorld() {
+  function node(tag) {
+    const n = { tag, children: [], parentNode: null, style: {}, dataset: {}, listeners: {}, attrs: {}, _html: '',
+      setAttribute(k, v) { this.attrs[k] = String(v); },
+      getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; },
+      addEventListener(t, fn) { (this.listeners[t] = this.listeners[t] || []).push(fn); },
+      contains(el) { let cur = el; while (cur) { if (cur === this) return true; cur = cur.parentNode; } return false; },
+      getBoundingClientRect() { return { left: 800, right: 860, top: 120, bottom: 148 }; },
+      querySelector(sel) {
+        if (sel === 'select') return n.sel;
+        if (sel === '[data-cancel]') return n.cancel;
+        if (sel === '[data-go]') return n.go;
+        return null;
+      },
+      get innerHTML() { return this._html; }, set innerHTML(v) { this._html = v; },
+      appendChild(c) { c.parentNode = this; this.children.push(c); return c; },
+      remove() { if (this.parentNode) { const cs = this.parentNode.children; const i = cs.indexOf(this); if (i >= 0) cs.splice(i, 1); this.parentNode = null; } },
+    };
+    return n;
+  }
+  const td = node('td'), wrap = node('div'); wrap.appendChild(td);
+  const body = node('body');
+  const docListeners = {}, winListeners = {}, els = {};
+  const doc = {
+    body, activeElement: null,
+    createElement: () => { const b = node('div'); b.sel = node('select'); b.sel.selectedOptions = [{ textContent: '甲' }]; b.sel.value = 'u1'; b.cancel = node('button'); b.go = node('button'); return b; },
+    querySelector: sel => (sel === '[data-test-pick]' ? (body.children.find(c => c.getAttribute('data-test-pick') !== null) || null) : null),
+    addEventListener: (t, fn) => { (docListeners[t] = docListeners[t] || []).push(fn); },
+    removeEventListener: (t, fn) => { docListeners[t] = (docListeners[t] || []).filter(f => f !== fn); },
+  };
+  const pendingOverview = [];
+  const ctx = {
+    document: doc,
+    window: { innerWidth: 1000, innerHeight: 800,
+      addEventListener: (t, fn) => { (winListeners[t] = winListeners[t] || []).push(fn); },
+      removeEventListener: (t, fn) => { winListeners[t] = (winListeners[t] || []).filter(f => f !== fn); } },
+    setTimeout, clearTimeout,
+    $: id => (els[id] = els[id] || { addEventListener(t, fn) { (this.listeners = this.listeners || {})[t] = fn; } }),
+    lastAccountsList: [], // 空：强制走 await api('overview')
+    overviewData: null,
+    esc: s => String(s), remarkText: (u, n) => n, toast: () => {},
+    api: (p) => { if (p === 'overview') return new Promise(res => pendingOverview.push(() => res({ accounts: [{ uid: 'u1', nickname: '甲', realm: 'cn' }] }))); return Promise.resolve({}); },
+    mdTestResults: {}, renderModels: () => {}, fmtLocalDateTime: x => x,
+  };
+  vm.createContext(ctx);
+  vm.runInContext("'use strict';\n" + src.slice(start, end), ctx);
+  const handler = els.mdBody.listeners.click;
+  const click = () => handler({ target: { closest: sel => (sel === 'button[data-test-id]' ? (ctx.__btn || (ctx.__btn = { ...node('button'), dataset: { testId: 'cn:glm-5.3' }, contains: function(e) { return e === this; } })) : null) } });
+  const flush = () => new Promise(r => setTimeout(r, 20));
+  const countBoxes = () => body.children.filter(c => c.getAttribute('data-test-pick') !== null).length;
+  return { click, pendingOverview, docListeners, countBoxes, flush };
+}
+
+(async () => {
+  // 场景 1：冷启动连续点两次「测」，两个 overview 都返回后只能有 1 个浮层。
+  {
+    const w = makeWorld();
+    w.click();
+    w.click();
+    assert.strictEqual(w.pendingOverview.length, 2, '两次点击应各发出一次 overview 请求');
+    w.pendingOverview[1](); // 故意乱序：后发的先返回
+    w.pendingOverview[0](); // 先发的后返回
+    await w.flush();
+    assert.strictEqual(w.countBoxes(), 1, '连续两次点击最终只能保留 1 个浮层，实得 ' + w.countBoxes());
+  }
+  // 场景 2：慢点击 A 在途 → 快速点击 B（已弹浮层）→ 用户点外部关闭 → 慢回调 A 迟到 resolve 不得复活浮层。
+  {
+    const w = makeWorld();
+    w.click(); // A：慢
+    const pSlow = w.pendingOverview[0];
+    w.click(); // B：快
+    const pFast = w.pendingOverview[1];
+    pFast(); // B 先完成，浮层出现
+    await w.flush();
+    assert.strictEqual(w.countBoxes(), 1, 'B 完成应打开浮层');
+    // 用户点外部区域关闭浮层
+    for (const fn of (w.docListeners.pointerdown || []).slice()) fn({ target: { tagName: 'DIV', contains: () => false } });
+    await w.flush();
+    assert.strictEqual(w.countBoxes(), 0, '点外部后浮层应关闭');
+    // A 迟到返回：旧代码会在这里把新浮层幽灵弹出来！
+    pSlow();
+    await w.flush();
+    assert.strictEqual(w.countBoxes(), 0, '迟到回调不得在关闭后重新弹出浮层');
+  }
+  console.log('model test picker async race OK');
+})().catch(e => { console.error(e && e.stack || e); process.exit(1); });`
+	f, err := os.CreateTemp(t.TempDir(), "model-test-picker-race-*.cjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(script); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	out, err := exec.Command(node, f.Name(), "app.js").CombinedOutput()
+	if err != nil {
+		t.Fatalf("model test picker race test failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "model test picker async race OK") {
+		t.Fatalf("unexpected output: %s", out)
+	}
+}

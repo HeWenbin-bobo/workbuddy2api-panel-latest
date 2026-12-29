@@ -67,7 +67,7 @@ func TestWinePath(t *testing.T) {
 	}
 }
 
-// TestFetchDeviceTokenViaSDKArgs 验证传给辅助脚本的参数 / 环境与长令牌解析（真机 v3 约 1.2KB）。
+// TestFetchDeviceTokenViaSDKArgs 验证传给辅助脚本的参数 / 环境与长令牌解析（真机 v3 令牌 1.2–30KB 随软件清单而变，此处取 1.2KB 下限样本）。
 func TestFetchDeviceTokenViaSDKArgs(t *testing.T) {
 	work := t.TempDir()
 	tok := "v3:" + strings.Repeat("a", 1200)
@@ -267,5 +267,33 @@ func TestDeviceTokenFeederDisabled(t *testing.T) {
 	c.deviceTokenFeederTick(context.Background(), time.Now())
 	if st := c.DeviceTokenStatus(); st.Auto != nil {
 		t.Errorf("cleared feeder should report nil auto: %+v", st.Auto)
+	}
+}
+
+// TestDeviceTokenFeederPushTTLFiveMinuteCap 钉住内置供给器槽位 TTL = 官方令牌约 5 分钟硬寿命
+// （DingTom23 e9fd35a 对照官方 DEFAULT_REFRESH_INTERVAL_MS=300000）：过期后绝不再发送旧令牌。
+func TestDeviceTokenFeederPushTTLFiveMinuteCap(t *testing.T) {
+	if deviceTokenFeederPushTTL != 5*time.Minute {
+		t.Fatalf("deviceTokenFeederPushTTL = %v, want 5m（官方令牌约 5m 硬寿命，不能标 15m 发过期令牌）", deviceTokenFeederPushTTL)
+	}
+	work := t.TempDir()
+	resp := writeJSONFile(t, work, "resp-ttl.json", `{"ok":true,"token":"v3:ttl-token-123"}`)
+	logPath := filepath.Join(work, "args-ttl.log")
+	t.Setenv("FAKE_DT_FILE", resp)
+	t.Setenv("FAKE_DT_LOG", logPath)
+	node := fakeNode(t, logPath)
+	sdk := fakeSDKDir(t, false)
+
+	c := &Client{}
+	c.ConfigureDeviceTokenFeeder(sdk, node)
+	c.deviceTokenFeederTick(context.Background(), time.Now())
+	a := &auth.Auth{UID: "u-ttl", Domain: "www.workbuddy.cn"}
+	if got := c.resolveDeviceToken(a); got != "v3:ttl-token-123" {
+		t.Fatalf("fresh feeder token not active: %q", got)
+	}
+	// 快进到第 5 分钟零 5 秒（越过 5m 硬寿命，但仍在旧 15m TTL 内）：槽位必须已自动失效，绝不发过期令牌。
+	snap := c.snapshotPushed("u-ttl", time.Now().Add(5*time.Minute+5*time.Second))
+	if snap.global != "" {
+		t.Fatalf("expired feeder token still served at 5m5s（供给器 TTL 超过官方寿命）：%q", snap.global)
 	}
 }

@@ -153,13 +153,19 @@ func TestRestartRequiredIncludesAllAssemblyFields(t *testing.T) {
 		t.Fatal(err)
 	}
 	fields := restartRequiredFields(current, next)
-	for _, want := range []string{"features.three_d_auto_token", "global.enabled", "prompt.mode", "upstream.user_agent", "session_sticky.enabled", "server.read_timeout", "upstash.url", "upstash.token", "server.max_payload_bytes", "server.head_keepalive", "server.pseudo_stream", "upstream.restriction_hold_seconds", "upstream.model_header_timeout_seconds", "schedule.window_probe_enabled", "panel.path"} {
+	for _, want := range []string{"features.three_d_auto_token", "global.enabled", "prompt.mode", "upstream.user_agent", "session_sticky.enabled", "server.read_timeout", "upstash.url", "upstash.token", "server.max_payload_bytes", "server.head_keepalive", "server.pseudo_stream", "upstream.model_header_timeout_seconds", "schedule.window_probe_enabled", "panel.path"} {
 		found := false
 		for _, field := range fields {
 			found = found || field == want
 		}
 		if !found {
 			t.Fatalf("missing %s in %v", want, fields)
+		}
+	}
+	// restriction_hold_seconds 保存时已通过 gw.SetHolds 热生效，不得误列重启清单。
+	for _, field := range fields {
+		if field == "upstream.restriction_hold_seconds" {
+			t.Fatalf("restriction_hold_seconds 已热生效，不应出现在 restartRequiredFields: %v", fields)
 		}
 	}
 }

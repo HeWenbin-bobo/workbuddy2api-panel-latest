@@ -35,9 +35,11 @@ const (
 	deviceTokenFeederRetry = time.Minute
 	// deviceTokenFeederTimeout 子进程硬超时。
 	deviceTokenFeederTimeout = 25 * time.Second
-	// deviceTokenFeederPushTTL 写入全局推送槽位的 TTL：供给器停止后 15 分钟自动失效，
-	// 不会让过期令牌无限期留在内存里。
-	deviceTokenFeederPushTTL = 15 * time.Minute
+	// deviceTokenFeederPushTTL 写入全局推送槽位的 TTL：对齐官方令牌硬寿命上限 5 分钟
+	// （官方 DEFAULT_REFRESH_INTERVAL_MS=300000，借鉴 DingTom23 e9fd35a 的 4m 刷新 / 5m 硬顶口径）。
+	// 旧值 15 分钟会在供给器停掉或连续失败后，于第 5~15 分钟继续向 CN 号发送上游已过期的令牌；
+	// 收紧为 5 分钟后：正常 4m 刷新续期，异常停供最迟 5m 自动失效（过期绝不发送）。
+	deviceTokenFeederPushTTL = 5 * time.Minute
 
 	deviceTokenFeederChannel         = 109144
 	deviceTokenFeederProduct         = "WorkBuddy"
@@ -236,6 +238,19 @@ func fetchDeviceTokenViaSDK(ctx context.Context, nodeExe, sdkDir, version string
 	args = append(args, scriptArg, sdkArg,
 		strconv.Itoa(deviceTokenFeederChannel), deviceTokenFeederProduct, version)
 
+	isWinBinary := runtime.GOOS == "windows" || (runtime.GOOS != "windows" && strings.HasSuffix(strings.ToLower(exe), ".exe"))
+	underWine := runtime.GOOS != "windows" && isWinBinary
+	// 官方 SDK 的异步完成回调挂在宿主消息队列上：macOS 要推 CFRunLoop，
+	// Windows 要推 Win32 消息循环。按需编译极小的 N-API 泵；没有编译器则直连 SDK。
+	pump := compileDeviceTokenPump(tmpDir, isWinBinary)
+	tokenOutPath := filepath.Join(tmpDir, "token.json")
+	timeoutMs := 15000
+	if deadline, ok := ctx.Deadline(); ok {
+		if ms := int(time.Until(deadline) / time.Millisecond); ms >= 2000 {
+			timeoutMs = ms
+		}
+	}
+
 	// stdout/stderr 落到文件而不是管道：wineserver 可能继承管道写端导致 Wait 永久卡死。
 	outPath := filepath.Join(tmpDir, "stdout.txt")
 	errPath := filepath.Join(tmpDir, "stderr.txt")
@@ -249,17 +264,55 @@ func fetchDeviceTokenViaSDK(ctx context.Context, nodeExe, sdkDir, version string
 		return "", fmt.Errorf("创建错误输出文件失败: %w", err)
 	}
 
-	cmd := exec.CommandContext(ctx, runExe, args...)
+	// Wine 下 CRT 析构可能在令牌写出后异常退出；令牌文件一旦落地就 harvest 并结束子进程。
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stopPoll := make(chan struct{})
+	defer close(stopPoll)
+	go func() {
+		t := time.NewTicker(80 * time.Millisecond)
+		defer t.Stop()
+		for {
+			select {
+			case <-stopPoll:
+				return
+			case <-t.C:
+				data, err := os.ReadFile(tokenOutPath)
+				if err != nil {
+					continue
+				}
+				if p, err := parseDeviceTokenHelperOutput(data); err == nil && p.OK && p.Token != "" {
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+
+	cmd := exec.CommandContext(runCtx, runExe, args...)
 	cmd.Stdout = outFile
 	cmd.Stderr = errFile
 	cmd.Stdin = nil
 	cmd.WaitDelay = 3 * time.Second
 	cmd.SysProcAttr = deviceTokenSysProcAttr()
-	cmd.Env = append(os.Environ(),
+	baseEnv := os.Environ()
+	if runtime.GOOS == "windows" && !underWine {
+		baseEnv = deviceTokenMinimalWindowsEnv()
+	}
+	cmd.Env = append(baseEnv,
 		"ELECTRON_RUN_AS_NODE=1",
 		"ELECTRON_NO_ATTACH_CONSOLE=1",
 		"WB_TURING_NATIVE_DIR="+nativeDir,
+		"TURING_OUT_FILE="+deviceTokenGuestPath(tokenOutPath, underWine),
+		"TURING_TIMEOUT_MS="+strconv.Itoa(timeoutMs),
+		"TURING_KEYCHAIN_STORAGE=0",
+		"TURING_CHANNEL_ID="+strconv.Itoa(deviceTokenFeederChannel),
+		"TURING_PRODUCT_NAME="+deviceTokenFeederProduct,
+		"TURING_PRODUCT_VERSION="+version,
 	)
+	if pump != "" {
+		cmd.Env = append(cmd.Env, "TURING_PUMP_PATH="+deviceTokenGuestPath(pump, underWine))
+	}
 	runErr := cmd.Run()
 	outFile.Close()
 	errFile.Close()
@@ -267,6 +320,11 @@ func fetchDeviceTokenViaSDK(ctx context.Context, nodeExe, sdkDir, version string
 	stdout, _ := os.ReadFile(outPath)
 	stderr, _ := os.ReadFile(errPath)
 	payload, parseErr := parseDeviceTokenHelperOutput(stdout)
+	if data, err := os.ReadFile(tokenOutPath); err == nil {
+		if p, err := parseDeviceTokenHelperOutput(data); err == nil && p.OK && p.Token != "" {
+			payload, parseErr = p, nil
+		}
+	}
 	if parseErr != nil {
 		if detail := conciseText(string(stderr), 300); detail != "" {
 			return "", fmt.Errorf("%v (exit=%v; stderr: %s)", parseErr, runErr, detail)
@@ -369,11 +427,30 @@ const deviceTokenHelperScript = `'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
 const [, , moduleDir, channelId, productName, productVersion] = process.argv;
+const outFile = (process.env.TURING_OUT_FILE || '').trim();
+const pumpPath = (process.env.TURING_PUMP_PATH || '').trim();
+const timeoutMs = Math.max(2000, Number.parseInt(process.env.TURING_TIMEOUT_MS || '', 10) || 15000);
+let done = false;
 
 function finish(payload) {
-  try { process.stdout.write(JSON.stringify(payload)); } catch {}
+  if (done) return;
+  done = true;
+  const line = JSON.stringify(payload);
+  if (outFile) {
+    try {
+      const tmp = outFile + '.tmp';
+      fs.writeFileSync(tmp, line, { encoding: 'utf8', mode: 0o600 });
+      fs.renameSync(tmp, outFile);
+    } catch {}
+  }
+  try { process.stdout.write(line); } catch {}
   process.exit(0);
 }
+
+const watchdog = setTimeout(() => {
+  finish({ ok: false, error: 'timeout' });
+}, timeoutMs);
+if (typeof watchdog.unref === 'function') watchdog.unref();
 
 function loadBinding() {
   const shim = path.join(moduleDir, 'index.cjs');
@@ -394,13 +471,25 @@ function loadBinding() {
       finish({ ok: false, error: 'turing-sdk: configure/fetchDeviceToken missing' });
       return;
     }
-    binding.configure(Number(channelId), productName, productVersion);
-    const token = await binding.fetchDeviceToken({
+    // 第四个参数关掉 SDK 的系统钥匙串写入，避免代理进程改动桌面端凭据。
+    binding.configure(Number(channelId), productName, productVersion, false);
+    let request = Promise.resolve().then(() => binding.fetchDeviceToken({
       usingCachedMessage: true,
-      includesOutdatedMessage: false,
+      includesOutdatedMessage: true,
       includesDeviceInfo: true,
-      timeoutMs: 10000,
-    });
+      timeoutMs: Math.max(1000, timeoutMs - 2000),
+    }));
+    // TuringShield 的异步完成回调挂在宿主 UI 循环上，libuv 不会自动推动它。
+    if (pumpPath) {
+      let pump = null;
+      try { pump = require(pumpPath).pump; } catch {}
+      if (typeof pump === 'function') {
+        const timer = setInterval(() => { try { pump(); } catch {} }, 15);
+        if (typeof timer.unref === 'function') timer.unref();
+        request = request.finally(() => clearInterval(timer));
+      }
+    }
+    const token = await request;
     if (typeof token !== 'string' || token.trim() === '') {
       finish({ ok: false, error: 'empty token' });
       return;

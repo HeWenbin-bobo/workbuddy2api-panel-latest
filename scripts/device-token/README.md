@@ -1,11 +1,11 @@
 # X-Device-Token 供给与接入（内置供给器 / 外部供给器）
 
 WorkBuddy 5.13.x 桌面端在登录、刷新、对话等第一方请求都带 `X-Device-Token`（`v3:...`，
-1.2–1.3 KB）。本仓库**不下载、不分发**官方 `native/turing-sdk` / Node / Wine，
+尺寸随软件清单增长：干净机器实测约 1.2KB，软件多的机器 22–30KB）。本仓库**不下载、不分发**官方 `native/turing-sdk` / Node / Wine，
 也不伪造令牌：令牌必须由官方 SDK 生成（SDK 目录由用户自备），再交给网关。
 
 > 仅用于个人自用、本人合法授权的账号。令牌是设备凭据：不要提交、截图或贴到公开 issue。
-> 干净机器 `v3:` 基础令牌约 1.2 KB，官方 5.13.2 Windows 完整特征块实测可达 **28–38 KB**。
+> 干净机器 `v3:` 基础令牌约 1.2 KB，官方 5.13.2 Windows 完整特征块实测可达 **28–38 KB**（issue #441）。
 > 网关单令牌上限由 `upstream.device_token_max_len` 决定（默认 **131072 字节 = 128 KiB**，合法 1024..1048576，保存即热生效），
 > HTTP 推送 body 上限同步跟随（令牌上限 + 8 KiB 信封余量）。脚本侧默认上限同为 131072（可用环境变量 `DEVICE_TOKEN_MAX_LEN` 覆盖）。
 > 只接受单行可见 ASCII（0x21–0x7e）。
@@ -16,7 +16,7 @@ WorkBuddy 5.13.x 桌面端在登录、刷新、对话等第一方请求都带 `X
 
 在 `config.json` 的 `upstream` 里配 `device_token_sdk_dir`（+ 可选 `device_token_node`），
 网关进程自己每 **4 分钟**（失败后 1 分钟重试）拉起官方 SDK 取一枚令牌，写入内存全局
-推送槽位（TTL 15 分钟，供给器停掉后自动失效）。保存配置即热生效，无需重启，也不用再
+推送槽位（TTL 5 分钟，对齐官方令牌约 5 分钟寿命上限；供给器停掉或持续失败后最迟 5 分钟自动失效，不发过期令牌）。保存配置即热生效，无需重启，也不用再
 单独装 Node 或配定时任务。
 
 ```json
@@ -57,7 +57,7 @@ node scripts/device-token/generate.cjs --sdk <sdk> --out <file> \
 ```
 
 参数：`--channel 109144`（CN 默认）、`--product WorkBuddy`、`--version 5.13.2`、
-`--timeout-ms 15000`。也可以用环境变量 `WB_TURING_SDK_DIR` 等。脚本只打印令牌长度，不打印正文。
+`--timeout-ms 15000`。也可以用环境变量 `WB_TURING_SDK_DIR` 等。脚本只打印令牌长度，不打印正文。 内置供给器调官方 SDK 时已传第 4 参 `false` / `TURING_KEYCHAIN_STORAGE=0` 关闭系统钥匙串写入，不会改写桌面端本机凭据（上游 PR #459）；在存在 `turing-sdk-variant.json` 目录标记时会先校验 `variant == "domestic"` 再加载 SDK。
 
 #### Windows
 
@@ -91,6 +91,26 @@ node scripts/device-token/generate.cjs --sdk <sdk> --out <file> \
    ```
    `wb-device-token.timer`：`OnBootSec=15s`、`OnUnitActiveSec=180s`、`Unit=wb-device-token.service`。
 
+#### macOS（官方 WorkBuddy.app 运行中，Inspector 免 Wine）
+
+macOS 上 SDK 动态库为 arm64/x86_64 Mach-O，Linux Wine 不适用。若本机已运行官方 `WorkBuddy.app`，
+可用外部脚本经回环 `127.0.0.1:9229` 的 Node Inspector 调用官方主进程已加载的 `turing-sdk` 模块
+（上游 PR #455 示例，源自社区非 Wine 原生路线实测）：
+
+```bash
+# 仅写文件
+node scripts/device-token/generate-macos-inspector.cjs \
+  --out /tmp/wb-device-token/device-token.txt
+
+# 写文件同时按号推送到面板（需 Node 22+，脚本永不打印令牌正文）
+node scripts/device-token/generate-macos-inspector.cjs \
+  --out /tmp/wb-device-token/device-token.txt \
+  --push http://127.0.0.1:7863 --api-key <面板 api_key> --uid <uid> --ttl 600
+```
+
+脚本在 9229 未开 Inspector 时向官方 WorkBuddy 主进程发 `SIGUSR1` 打开回环调试端口（仅监听 127.0.0.1）。
+开启调试端口后建议不要在不可信网络环境长时间暴露本机回环；配合 cron/launchd 每 3–4 分钟执行即可。
+
 #### Docker / NAS（外部供给器写文件时）
 
 挂载**目录**而不是单文件（宿主机 `mv` 原子替换会让单文件 bind mount 脱钩）：
@@ -108,7 +128,7 @@ node scripts/device-token/generate.cjs --sdk <sdk> --out <file> \
 4. 账号凭证文件里的 `device_token`
 5. **`upstream.device_token`** 静态全局兜底（启用按号推送且无全局推送时，未推送的 uid 不回退本项）
 
-`upstream.device_token_file` / `device_token` / `device_token_intl` 面板保存配置即热生效，无需重启。
+`upstream.device_token_file` / `device_token` / `device_token_intl` / `device_token_max_len` 面板保存配置即热生效，无需重启（最后一项默认 131072 字节 = 128 KiB，环境变量 `WB2A_DEVICE_TOKEN_MAX_LEN`；背景见 issue #441）。
 
 ### 面板推送 API（Bearer 面板 `api_key`）
 

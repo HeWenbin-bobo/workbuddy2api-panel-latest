@@ -36,7 +36,7 @@ const deviceTokenFileTTL = 5 * time.Second
 // DefaultDeviceTokenMaxLen 默认令牌最大字节数：128 KiB（131072）。
 // 对齐 hub v2.9.2（PR #268，实测官方 5.13.2 Windows 完整 v3 令牌 28–38 KB，留足膨胀余量）；
 // 可由 upstream.device_token_max_len / WB2A_DEVICE_TOKEN_MAX_LEN 覆盖，保存即热生效。
-// DeviceTokenMaxLen 保留为默认上限别名（命令行登录工具等独立进程只按默认上限校验）。
+// DeviceTokenMaxLen 保留为默认上限常量别名（命令行登录工具等独立进程只按默认上限校验）。
 const (
 	DefaultDeviceTokenMaxLen = 128 * 1024
 	DeviceTokenMaxLen        = DefaultDeviceTokenMaxLen
@@ -324,6 +324,9 @@ func (c *Client) resolveDeviceTokenDetail(a *auth.Auth) (tok, source, reason str
 	if c == nil {
 		return "", "none", "上游客户端未装配"
 	}
+	if c.linuxClientFor(a) {
+		return "", "linux_platform", "出站客户端平台为 Linux 实验身份（upstream.client_platform=linux）：官方 Linux 客户端无 turing-sdk，不发 X-Device-Token、改发 X-Device-Token-Error"
+	}
 	cfgTok, cfgFile, intl := c.deviceTokenConfig()
 	if a != nil && a.IsGlobal() && !intl {
 		return "", "intl_disabled", "国际版（global）默认不发送 X-Device-Token（upstream.device_token_intl=false，防多号共用设备令牌被关联）"
@@ -585,8 +588,8 @@ func isDeviceTokenFilename(name string) bool {
 type DeviceTokenAccountInfo struct {
 	UID         string `json:"uid"`
 	Realm       string `json:"realm"`
-	Ready       bool   `json:"ready"` // 本次若立即发请求是否会带 X-Device-Token（严格按当前解析结果）
-	Allowed     bool   `json:"allowed"` // 域是否允许发送（GL 未开 device_token_intl 时 false）
+	Ready       bool   `json:"ready"`   // 本次若立即发请求是否会带 X-Device-Token（严格按当前解析结果）
+	Allowed     bool   `json:"allowed"` // 当前平台与域配置是否允许发送（GL 未开 device_token_intl、或 CN 处于 linux_platform 实验身份时为 false）
 	Source      string `json:"source"`
 	TokenPrefix string `json:"token_prefix,omitempty"`
 	TokenLen    int    `json:"token_len"`
@@ -597,10 +600,10 @@ type DeviceTokenAccountInfo struct {
 func (c *Client) ExplainDeviceToken(a *auth.Auth) DeviceTokenAccountInfo {
 	tok, source, reason := c.resolveDeviceTokenDetail(a)
 	info := DeviceTokenAccountInfo{
-		Source: source,
-		Reason: reason,
-		Ready:  tok != "",
-		Allowed: source != "intl_disabled",
+		Source:  source,
+		Reason:  reason,
+		Ready:   tok != "",
+		Allowed: source != "intl_disabled" && source != "linux_platform",
 	}
 	if a != nil {
 		info.UID = a.UID
