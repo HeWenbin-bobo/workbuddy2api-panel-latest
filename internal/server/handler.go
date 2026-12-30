@@ -1690,13 +1690,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// 白/黑名单过滤不因来源而放松 —— 链上指到禁用模型就当该环不成立，继续走老表，
 		// 而不是把用户硬送到一个不许用的模型上。
 		if tr := h.cfg.ModelLimits; tr != nil {
-			if to := tr.NextChainTarget(realm, bareModel, chainTried); to != "" && to != curModel {
-				// 同 H-4：下游判据（allowedModel / hiddenModel / 冷却键）一律以裸名为准。
-				if _, toBare := resolveModel(to); toBare != "" {
-					to = toBare
-				}
-				if h.allowedModel(realm, to) && !h.hiddenModel(realm, to) {
-					return to
+			if to := tr.NextChainTarget(realm, bareModel, chainTried); to != "" && !explicitCrossRealm(to, realm) {
+				// 同 H-4：下游判据（allowedModel / hiddenModel / 冷却键）一律以裸名为准；
+				// 显式跨域目标按 H-5 不生效（不剥前缀发去原域主机）。
+				if _, toBare := resolveModel(to); toBare != "" && toBare != curModel {
+					if h.allowedModel(realm, toBare) && !h.hiddenModel(realm, toBare) {
+						return toBare
+					}
 				}
 			}
 		}
@@ -1725,12 +1725,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		//     "cn:cn:x"，白名单内的目标被拒、黑名单里的目标被放行；
 		//   - 6004 冷却记在 curModel 名下，而选号侧 healthyForModel 用裸名查，
 		//     带前缀的冷却读不到 → 下一次同类请求再打一次上游。
-		// 解析后只留裸名；跨域目标另行处理（见 setOutboundModel 的 realm 切换）。
-		toRealm, toBare := resolveModel(to)
-		if toBare != "" {
-			to = toBare
-			_ = toRealm // 域见下：仅在 setOutboundModel 里按目标域切换
+		// 解析后只留裸名给白/黑名单、冷却键与去重表（H-4）；显式跨域目标必须在剥前缀
+		// **之前**按 H-5 拒绝——否则剥成裸名后 setOutboundModel 的前缀守卫永远收不到域信息，
+		// 会把 "global:glm" 剥成 "glm" 发到 CN 主机（原 `_ = toRealm` 让 H-5 成死代码）。
+		if to == "" || explicitCrossRealm(to, realm) {
+			return ""
 		}
+		_, to = resolveModel(to)
 		if to == "" || to == curModel || tried[to] || !h.allowedModel(realm, to) || h.hiddenModel(realm, to) {
 			return ""
 		}
@@ -1884,8 +1885,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					Requests: row.Usage.Requests, ResetAt: resetAt, Reason: d.Reason,
 				})
 			}
-			switch d.Action {
-			case ratelimit.ActionHold:
+			writeModelLimitHold := func() {
 				msg := fmt.Sprintf("model %s hit its token/credit quota on realm %s", curModel, realm)
 				if d.Reason != "" {
 					msg = fmt.Sprintf("model %s hit its token/credit quota on realm %s: %s", curModel, realm, d.Reason)
@@ -1907,34 +1907,47 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					"this is a local quota policy, not an upstream rate limit: retrying the same model keeps failing until the window rolls over; pick another model or ask the operator to raise the quota")
 				st.status = http.StatusTooManyRequests
 				st.outcome = reqlog.OutcomeHTTPError
+			}
+			switch d.Action {
+			case ratelimit.ActionHold:
+				writeModelLimitHold()
 				return
 			case ratelimit.ActionDegrade:
-				// 降级目标仍要过白/黑名单：策略链是运维建议，禁用的是运维决定，后者更硬。
+				// 降级目标仍要过白/黑名单与 H-5 同域约束：策略链是运维建议，禁用的是运维决定，后者更硬。
 				//
 				// 允许再降一级：配额是**按模型各算的**，目标模型自己也可能已经吃紧。
-				// 不复查就往下走，等于「明知道目标也会超额还照样发出去」，本地限流就成了
-				// 摆设。每换一次模型都重新判一次，最多降 modelLimitDegradeHops 级；
-				// fallbackTried 保证不会在 A→B→A 之间打转。此处还没选中账号，用空 UID
-				// 的预检查去重表。
+				// 每换一次模型都重新判一次，最多降 modelLimitDegradeHops 级；
+				// activeFallbackTried 保证不会在 A→B→A 之间打转。此处还没选中账号，用空 UID
+				// 的预检查去重表。d.Target 可带 "cn:"/"global:" 前缀（DecisionOf 取 row.Chain[0].Model），
+				// 必须先判 H-5 再剥成裸名做 allowedModel（否则拼出 "cn:cn:x" 误拒白名单）与 tried 判重。
+				// 只有 applyFallback 真成功才打降级日志、记 st.modelEff。
 				//
 				// 这里**不**套 6004 的「全池额度冷却」门控：这条链是运维在面板上写下的
 				// 显式意图（本地配额吃紧就换模型），跟上游有没有 6004 无关；套上去会让
 				// 「本地配额超了但还没人撞过 6004」的部署彻底不降级，等于把这条链关掉。
-				for hop := 0; hop < modelLimitDegradeHops; hop++ {
-					if d.Target == "" || activeFallbackTried[d.Target] ||
-						!h.allowedModel(realm, d.Target) || h.hiddenModel(realm, d.Target) {
+				for hop := 0; hop < modelLimitDegradeHops && d.Action == ratelimit.ActionDegrade; hop++ {
+					_, toBare := resolveModel(d.Target)
+					if toBare == "" || explicitCrossRealm(d.Target, realm) || toBare == curModel ||
+						activeFallbackTried[toBare] || !h.allowedModel(realm, toBare) || h.hiddenModel(realm, toBare) {
 						break
 					}
-					log.Printf("model limit degrade: %s -> %s (realm %s): %s", curModel, d.Target, realm, d.Reason)
-					applyFallback(d.Target)
+					fromModel := curModel
+					if !applyFallback(toBare) {
+						break
+					}
+					log.Printf("model limit degrade: %s -> %s (realm %s): %s", fromModel, toBare, realm, d.Reason)
 					// 记下本轮实际用的模型：请求日志/归档要看到降级后的模型，
 					// 否则日志里会写着原模型，排查时对不上。
 					st.modelEff = curModel
 					d = tr.Decide(realm, curModel)
-					if d.Action != ratelimit.ActionDegrade {
-						break
-					}
 				}
+			}
+			if d.Action != "" {
+				// 降级链被白/黑名单、H-5 跨域、已试过去重或跳数上限截断，或降到的目标本身
+				// on_hit=hold/仍超额：绝不穿透去发已被本地判超额的模型，统一回 429 model_limit_hold
+				// （与 ActionHold 同一 429 写出函数，不重复记 LimitEvent）。
+				writeModelLimitHold()
+				return
 			}
 		}
 	}
@@ -1992,7 +2005,17 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 会话粘性：从请求体提取会话键并解析绑定号（找不到/无效则 stickyUID 为空，走普通轮换）。
 	// ExtractKey 与粘性开关解耦（issue #35 侧）：关闭粘性时会话头族的聚合主键仍按
 	// 会话级（RequestIDForKey(sessKey)），不悄悄退化成轮级——提取本身与粘性无关。
-	sessKey := session.ExtractKeyWithHeader(body, r.Header.Get(session.SessionHeader))
+	sessHint := r.Header.Get(session.SessionHeader)
+	if strings.TrimSpace(sessHint) == "" {
+		// issue #474：经 magpie 等中转接入时，会话 ID 常放在 conversation-id / X-Conversation-ID
+		// 头而不是 X-BuddyHub-Session-ID。只作为会话粘性/聚合/缓存槽会话键提示，不改动出站
+		// X-Conversation-ID 的原值透传契约（见 conversation_headers_test.go）。
+		sessHint = r.Header.Get("X-Conversation-ID")
+	}
+	if strings.TrimSpace(sessHint) == "" {
+		sessHint = r.Header.Get("conversation-id")
+	}
+	sessKey := session.ExtractKeyWithHeader(body, sessHint)
 	// 缓存槽会话段：sessKey 优先；sessKey 为空（典型是只发 user_id 的客户端，见
 	// session.ExtractKey 的 anti-monopoly 闸）时用内容派生键——否则这些客户端的
 	// prompt_cache_key 退化成每账号一个常量槽，同账号上多段对话互相覆盖前缀缓存

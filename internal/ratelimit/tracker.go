@@ -546,7 +546,9 @@ func (t *Tracker) RowOf(realm, model string) (Row, bool) {
 func (t *Tracker) NextChainTarget(realm, model string, tried map[string]bool) string {
 	steps, _ := t.ChainOf(realm, model)
 	for _, s := range steps {
-		if tried[s.Model] || sameModel(s.Model, model) {
+		// 跨域目标按 H-5 跳过继续看链上下一个同域目标；tried 同时按原写法与裸名查，
+		// 兼容链写 "cn:m2" 而 activeFallbackTried 记的是裸名 "m2"。
+		if crossRealmStep(s.Model, realm) || tried[s.Model] || tried[bareFor(s.Model, realm)] || sameModel(s.Model, model) {
 			continue
 		}
 		return s.Model

@@ -68,16 +68,31 @@ func manualChain(l ModelLimit, realm, model string, rates map[string]string) []S
 		return nil
 	}
 	out := make([]Step, 0, len(l.Chain))
+	seen := make(map[string]bool, len(l.Chain))
 	for _, name := range l.Chain {
-		if sameModel(name, model) {
-			continue // 自己不能当自己的降级目标，否则 6004 会原地打转
+		name = strings.TrimSpace(name)
+		if name == "" || sameModel(name, model) {
+			continue // 空项跳过；自己不能当自己的降级目标，否则 6004 会原地打转
 		}
+		// 同域内 "cn:m2" 与裸名 "m2" 是同一目标：去重避免重复项挤占 maxChainSteps 槽位。
+		key := strings.ToLower(bareFor(name, realm))
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
 		out = append(out, makeStep(name, realm, rates, "手动指定"))
 		if len(out) >= maxChainSteps {
 			break
 		}
 	}
 	return out
+}
+
+// crossRealmStep 报告链上目标是否带显式域前缀且与请求域不同（跨域降级按 H-5 不在请求路径生效，
+// 页面 ChainOf 仍原样展示配置以便运维看出配置写错了域）。
+func crossRealmStep(name, realm string) bool {
+	r, _, ok := splitModel(name)
+	return ok && realm != "" && !strings.EqualFold(r, realm)
 }
 
 // fallbackChain 读 pool.model_fallback 表。注意 ChainMode=off 依然认这张表：
@@ -168,7 +183,8 @@ func makeStep(name, realm string, rates map[string]string, reason string) Step {
 	return Step{Model: name, Rate: rate, RateValue: v, HasRate: v >= 0, ZeroRate: v == 0, Reason: reason}
 }
 
-// bareFor 剥掉与目标域一致的域前缀；跨域目标保留全名（页面据此提示跨域降级）。
+// bareFor 剥掉与目标域一致的域前缀；跨域目标保留全名（页面据此原样展示配置里的跨域写法，
+// 请求路径按 H-5 跨域降级不生效跳过该环，见 crossRealmStep）。
 func bareFor(name, realm string) string {
 	if r, bare, ok := splitModel(name); ok && (realm == "" || strings.EqualFold(r, realm)) {
 		return bare

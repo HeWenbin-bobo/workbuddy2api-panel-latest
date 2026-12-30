@@ -213,6 +213,12 @@ ctx.render([{ model: 'x', realm: 'global', state: 'partial', servable: 1, total:
   unlock_at: '0001-01-01T00:00:00Z', fully_unlock_at: '0001-01-01T00:00:00Z', reason: '' }]);
 assert.ok(host.mlBody.innerHTML.includes('部分限流') && host.mlBody.innerHTML.includes('—'), host.mlBody.innerHTML);
 assert.ok(!host.mlBody.innerHTML.includes('0001'), '零值时间不得直接显示');
+// ④ H-5 同源：跨域前缀 fallback 目标网关不会改道 → 不显示「已路由至」；同域 cn: 前缀目标正常显示裸目标。
+ctx.overviewData.model_fallback = { 'cn:m-cross': 'global:m-other', 'cn:m-local': 'cn:m-target' };
+ctx.render([{ model: 'm-cross', realm: 'cn', state: 'locked', servable: 0, total: 2, locked: 2 }]);
+assert.ok(!host.mlBody.innerHTML.includes('已路由至'), '跨域目标不得显示已路由至: ' + host.mlBody.innerHTML);
+ctx.render([{ model: 'm-local', realm: 'cn', state: 'locked', servable: 0, total: 2, locked: 2 }]);
+assert.ok(host.mlBody.innerHTML.includes('⤳ 已路由至 cn:m-target'), '同域 cn: 前缀目标应正常显示: ' + host.mlBody.innerHTML);
 console.log('model lock render passed');`
 	path := filepath.Join(t.TempDir(), "mlrender.cjs")
 	if err := os.WriteFile(path, []byte(script), 0600); err != nil {

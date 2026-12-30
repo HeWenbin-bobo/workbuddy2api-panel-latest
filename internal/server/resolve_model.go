@@ -44,3 +44,13 @@ func attemptModel(cur, requested, incoming string) string {
 
 // ResolveModel 是 resolveModel 的导出面（跨包调用）。
 func ResolveModel(model string) (realm, bare string) { return resolveModel(model) }
+
+// explicitCrossRealm 报告 model 是否带显式 cn:/global: 前缀且与当前请求域不同。
+// 裸名不算跨域（「本域通用」写法），与 setOutboundModel 的 H-5 判据同口径。
+func explicitCrossRealm(model, curRealm string) bool {
+	if !strings.HasPrefix(model, "cn:") && !strings.HasPrefix(model, "global:") {
+		return false
+	}
+	r, bare := resolveModel(model)
+	return bare != "" && r != curRealm
+}

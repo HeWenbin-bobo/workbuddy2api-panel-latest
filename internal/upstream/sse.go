@@ -161,7 +161,23 @@ func AggregateWithSession(r io.Reader, sess *RedactSession) (map[string]any, err
 			extraFields = map[string]any{}
 		}
 		for k, v := range m {
-			extraFields[k] = v // 一层深合并（官方客户端 mergeExtraFields 口径）
+			// 对齐官方 mergeExtraFields：顶层合并，子值为普通对象时再浅合并一层（新 map，
+			// 不改写帧内 map），数组/标量/null 整体替换——否则先到 chunk 的
+			// reasoning_detail.content_signature 会被尾块只带 text 的 reasoning_detail 抹掉。
+			if cur, ok1 := extraFields[k].(map[string]any); ok1 {
+				if nv, ok2 := v.(map[string]any); ok2 {
+					merged := make(map[string]any, len(cur)+len(nv))
+					for mk, mv := range cur {
+						merged[mk] = mv
+					}
+					for mk, mv := range nv {
+						merged[mk] = mv
+					}
+					extraFields[k] = merged
+					continue
+				}
+			}
+			extraFields[k] = v
 		}
 	}
 	// mergeToolCallsChunk 把一段 tool_calls 数组按 index 合并进累计表。

@@ -1,10 +1,10 @@
 # AGENTS 参考资料：踩过的坑（Bug 教训，勿重蹈）
 
-> 本文件从 `AGENTS.md` 拆出（2026-12-24）。**排查 / 回写历史缺陷教训时读这里**；编号是历史交叉引用的稳定标识，不因整理而重排，新增从最大编号 +1 开始（当前下一条为 65）。
+> 本文件从 `AGENTS.md` 拆出（2026-12-24）。**排查 / 回写历史缺陷教训时读这里**；编号是历史交叉引用的稳定标识，不因整理而重排，新增从最大编号 +1 开始（当前下一条为 68）。
 
 ## 踩过的坑（Bug 教训，勿重蹈）
 
-> 编号是历史交叉引用的稳定标识，不因整理而重排。新增教训从当前最大编号 +1 开始（当前下一条为 65）。按函数名、提交号或错误文本全文检索。
+> 编号是历史交叉引用的稳定标识，不因整理而重排。新增教训从当前最大编号 +1 开始（当前下一条为 68）。按函数名、提交号或错误文本全文检索。
 >
 > **分段索引**（按编号查主题）：
 >
@@ -199,3 +199,12 @@
 - **64. 探活只查余额 200 就报「已解封」是假绿；`message` 快照不是 `delta` 分片，不能套单一 latch 或 append**（2026-12-31）：
   - ① `probe_ban` 原注释断言「11140 会在余额查询原样返回」，上游 #467 真机实测直接证伪（7 个 11140 号余额全 200，revive 后 chat 2 秒内再次全 11140）。**教训**：探活结论的适用范围必须与探测端点一致——查余额只能回答「余额/登录态是否被拦」，回答「业务封禁是否解除」必须发最小业务探活；`UserResource` 200 改判 `billing_ok` 并在 UI 提供用户确认后的 `?deep=1` 真实业务探活。
   - ② `choices[].message` 是完整快照：对 `Aggregate` 用「`!gotAnyContent` 才并」会丢掉正文之后的 `message.tool_calls` 或拼出 `"思考中思考中"` / 非法 `arguments`；改成「字段只消费一次 latch」又会丢连续递增快照（`"Hello"` → `"Hello world"`）的后半段——**聚合按字段非空覆盖、流式透传做前缀差分转 `delta`** 才是三种形态（单帧、累计快照、独立分片/混发 delta）都正确的解。且流式里必须**先转 `delta` 再跑工具名归一与脱敏还原**，否则快照里的 `tool_calls` 永远绕开 id/type/name 契约。
+
+- **65. 改键粒度时漏改依赖同一 map 的计数/汇总口径（`futurePerCode` 把批次当周期，单周期多批借用兜底被误关）**（2026-12-31，上游 PR #472 / 本仓 RED 复现）：
+  - 12-31 上轮修 #471「同码同到期不同批次被压成一条」时，把 `merged` 的键从 `(PackageCode, end)` 扩成 `(code, end, created)`（粒度由**周期**变成**批次**），却漏了后面还有一处 `futurePerCode` 是 `for k := range merged { futurePerCode[k.code]++ }` 在数「这个码有几个未来周期」、并决定「明细自报 0 时能否借用 summary 余额」。结果同一个周期有 2 批时 `futurePerCode[code]=2`，借用兜底被当成「多周期防串味」关掉；若放开又会对同周期多批各借一次 summary。**教训**：改任何 map 的 key 粒度后，必须 grep 所有遍历该 map 的下游（计数、去重、分组、求和、分页大小）逐个确认它要的是新粒度还是旧粒度；周期口径的计数与兜底要先按 `(code, end)` 合回 `cycles`（剩余相加、end 取最早、estimate 取或）再算，别把批次行当周期数。
+- **66. 会话粘性「键的优先级表」与「快路径字段白名单」是两份清单，漏一项就只在特定字段组合下静默丢粘性；Anthropic `metadata.user_id` 的 `_session_` 段是 session 级不是 user 级**（2026-12-31，上游 issue #474 + 变异验证 S5/S6 逼出）：
+  - ① Claude Code 走 Anthropic `/v1/messages` 时把会话 UUID 编码在 `metadata.user_id = "user_<hash>_account_<uuid>_session_<uuid>"` 里，而 `messages.go` 转换只把 `user_id` 写到 OpenAI `user` 字段并丢掉 `metadata` 对象；`ExtractKey` 既不看 `user`/`user_id` 的 `_session_` 段也不认 `session_id`/`thread_id`，纯 `user_id` 又被 anti-monopoly 判空 → 退回 `DeriveCacheKey(system + 首条 user)`，Claude Code 动态 system/首条 user 一变就漂到新号。**修法分层**：区分「纯用户 ID（anti-monopoly 仍返回 `""`）」与「用户 ID 尾部显式 `_session_<seg>` 会话段（合法字符 `[A-Za-z0-9_-]`、≤128 字符、`us-` 前缀，认作会话键）」，并补齐 `session_id`/`thread_id`；`X-BuddyHub-Session-ID` 头仍最高优先，空时回落 `X-Conversation-ID`/`conversation-id` 头作会话键提示（不动出站头透传与 `ids.go`）。切勿图省事放开纯 `user_id` 粘性（会把同一用户所有并行对话全钉死一个号）。
+  - ② 为省 100~500KB 反序列化写的 `jsonscan` 快路径 `explicitSessionKey` 若 `NestedKeys` 漏了某键，且 `hasUser` 为 true 时提前 `return ""` 跳过整树兜底，就会与 `extractKeyExplicitFromMap` 结果不一致——单纯少列 `NestedKeys` 在无 `user_id` 时会被后续 unmarshal 兜底掩盖（等价变异假象），只有「`metadata.user_id` + `metadata.session_id` 且无顶层同名键」组合才暴露（S6 变异验证当场证明旧等价向量集没盖住这个组合）。**教训**：双实现（快路径/整树 map）等价测试必须覆盖「显式键与 `user_id` 同嵌套块共存」「键间优先级两两组合」并补脱离快路径的直接函数断言；另外等价变异（如 `hasUser=false` 只少一次短路、map 兜底仍判回 `""`）不要硬改成 RED，跑整包测试确认全绿后如实归类为等价变异。
+- **67. 先剥 `cn:`/`global:` 前缀再判跨域，会让 H-5 跨域守卫永远收不到信号成死代码；本地配额降级循环 break 后不做终态检查会把超额模型发出去**（2026-12-31，对照 `haohaomin` `b0984e3e2a` 核实本仓源码与 RED）：
+  - ① `handler.go` `fallbackTo` 原先 `_, toBare := resolveModel(to); to = toBare` 先把 `global:glm-5.3` 剥成裸名 `glm-5.3`，下游 `setOutboundModel` 靠 `strings.HasPrefix(to, "global:")` 判 H-5 跨域——永远为 false，结果拿 CN 账号把 `glm-5.3` 发到 CN 主机（RED 实测 `up seen=[deepseek-v4.1-flash glm-5.3] status=200`），注释里 `_ = toRealm // 域见下` 更是自欺。**任何「先规范化/剥前缀、再按原始标记判权限/域」的写法都是把下游守卫变死代码**，必须在剥前缀之前判 `explicitCrossRealm`，同域判据（`allowedModel`/`hiddenModel`/去重）再统一用裸名。
+  - ② 本地配额 `case ActionDegrade` 循环里目标被白名单拒绝直接 `break`、或降到目标 B 后 `d.Action` 变成 B 的 `ActionHold` 后 `break`，循环外**没有终态判断**就继续往选号走（一旦池侧本地配额过滤未拦或口径差异就会把超额模型发出去）；且 `applyFallback` 返回值没检查、未成功先打 `model limit degrade` 假日志。**降级/重试链路的循环出口必须统一检查终态 `d.Action`**：仍非空就回与 `ActionHold` 同一实现（`writeModelLimitHold` 闭包）的 429 `model_limit_hold` + `Retry-After`，副作用日志严格放在动作成功之后。

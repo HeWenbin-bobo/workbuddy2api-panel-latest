@@ -2,6 +2,7 @@ package session
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -14,21 +15,7 @@ func refExtractKey(body []byte) string {
 	if err := json.Unmarshal(body, &obj); err != nil {
 		return ""
 	}
-	if meta, ok := obj["metadata"].(map[string]any); ok {
-		if v := strOrEmpty(meta["conversation_id"]); v != "" {
-			return v
-		}
-		if v := strOrEmpty(meta["conversationId"]); v != "" {
-			return v
-		}
-	}
-	if v := strOrEmpty(obj["conversation_id"]); v != "" {
-		return v
-	}
-	if v := strOrEmpty(obj["conversationId"]); v != "" {
-		return v
-	}
-	if v := strOrEmpty(obj["prompt_cache_key"]); v != "" {
+	if v := extractKeyExplicitFromMap(obj); v != "" {
 		return v
 	}
 	if hasUserIDKey(obj) {
@@ -79,6 +66,20 @@ func TestExtractKeyFastPathEquivalence(t *testing.T) {
 		// user_id 闸
 		`{"conversation_id":"","metadata":{"user_id":"u1"},"messages":[{"role":"system","content":"s"},{"role":"user","content":"u"}]}`,
 		`{"user_id":"u1","messages":[{"role":"system","content":"s"},{"role":"user","content":"u"}]}`,
+		`{"metadata":{"user_id":"user_a_account_b_session_9c0dca10-1110-4bd0-9bc0-9dc9f3440631"}}`,
+		`{"user":"user_a_session_abc-123","messages":[{"role":"user","content":"m"}]}`,
+		`{"user_id":"u_session_` + strings.Repeat("x", 129) + `","session_id":"s-after-long-seg"}`,
+		`{"user_id":"u_session_` + strings.Repeat("x", 129) + `"}`,
+		`{"user_id":"u_session_a_session_b"}`,
+		`{"user_id":"u_session_mid session_tail","session_id":"s-fallback"}`,
+		`{"metadata":{"user_id":"u1","session_id":"s-meta-only"}}`,
+		`{"metadata":{"user_id":"u1","thread_id":"t-meta-only"}}`,
+		`{"metadata":{"user_id":"u1"},"thread_id":"t-top","prompt_cache_key":"pk"}`,
+`{"user_id":"u_session_xyz","session_id":"s","prompt_cache_key":"p"}`,
+`{"metadata":{"user_id":"bad_session_has space!"},"session_id":"s2"}`,
+`{"metadata":{"session_id":"ms","thread_id":"mt"},"session_id":"ts","conversationId":"c"}`,
+`{"thread_id":"t1","prompt_cache_key":"pk"}`,
+`{"metadata":{"user_id":"u_plain"},"user":"u_session_z","messages":[]}`,
 		// 派生键
 		`{"messages":[{"role":"system","content":"sys"},{"role":"user","content":"first"}]}`,
 		`{"messages":[{"role":"user","content":"only-user"}]}`,

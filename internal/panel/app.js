@@ -1024,7 +1024,14 @@ function fallbackTargetFor(model, realm) {
   if (!model) return '';
   const bare = String(model).replace(/^[a-z]+:/, '');
   const t = (overviewData && overviewData.model_fallback) || {};
-  return (realm ? t[realm + ':' + bare] : '') || t[model] || t[bare] || '';
+  const alt = (realm ? t[realm + ':' + bare] : '') || t[model] || t[bare] || '';
+  // H-5 同源：显式跨域前缀目标网关不会改道（跨域降级未实现），面板也不能谎报「已路由至」。
+  if (realm && alt) {
+    const ci = alt.indexOf(':');
+    const pfx = ci > 0 ? alt.slice(0, ci) : '';
+    if ((pfx === 'cn' || pfx === 'global') && pfx !== realm) return '';
+  }
+  return alt;
 }
 function renderModelLocks(rows) {
   const tb = $('mlBody');

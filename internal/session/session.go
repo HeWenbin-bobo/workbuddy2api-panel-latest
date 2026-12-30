@@ -719,15 +719,14 @@ func ExtractKey(body []byte) string {
 	if len(body) == 0 {
 		return ""
 	}
-	// 快路径：单遍扫描读显式会话键（线上这条占 chat 请求 CPU 的 ~10%——此前
-	// 为了读 1~2 个短字符串，要把整个 100~500KB body 解析成 map）。
+	// 快路径：单遍扫描读显式会话键（含 user/user_id 里的 _session_ 会话段）。
 	// 未命中时只有派生键一条路，那需要读消息内容，回落整树解析。
 	if key, hasUser, ok := explicitSessionKey(body); ok {
 		if key != "" {
 			return key
 		}
 		if hasUser {
-			// user 维度标识存在 → 不派生（anti-monopoly 契约），不必再看消息内容。
+			// 只有纯用户维度标识（无 _session_ 会话段）→ 不派生（anti-monopoly 契约）。
 			return ""
 		}
 	}
@@ -736,13 +735,34 @@ func ExtractKey(body []byte) string {
 	if err := json.Unmarshal(body, &obj); err != nil {
 		return ""
 	}
-	if meta, ok := obj["metadata"].(map[string]any); ok {
-		if v := strOrEmpty(meta["conversation_id"]); v != "" {
-			return v
-		}
-		if v := strOrEmpty(meta["conversationId"]); v != "" {
-			return v
-		}
+	if v := extractKeyExplicitFromMap(obj); v != "" {
+		return v
+	}
+	if hasUserIDKey(obj) {
+		return ""
+	}
+	return deriveKey(obj)
+}
+
+// userSessionKeyPrefix 从 user/user_id 中 _session_ 段提取的会话键命名空间前缀，
+// 与显式 conversation_id 原值、内容派生键（d-）、请求头派生键（h-）互不碰撞。
+const userSessionKeyPrefix = "us-"
+
+// extractKeyExplicitFromMap 与 explicitSessionKey 严格同序的整树显式会话键判据。
+// 顺序：metadata/top conversation_id(snake,camel) → session_id → thread_id →
+// user/user_id/user 字段中的 _session_ 会话段（Claude Code Anthropic user_id 编码：
+// user_<hash>_account_<uuid>_session_<uuid>，或 /v1/messages 转换写入 OpenAI user 字段）→ prompt_cache_key。
+func extractKeyExplicitFromMap(obj map[string]any) string {
+	var meta map[string]any
+	if m, ok := obj["metadata"].(map[string]any); ok {
+		meta = m
+	}
+	getM := func(k string) string { return strOrEmpty(meta[k]) }
+	if v := getM("conversation_id"); v != "" {
+		return v
+	}
+	if v := getM("conversationId"); v != "" {
+		return v
 	}
 	if v := strOrEmpty(obj["conversation_id"]); v != "" {
 		return v
@@ -750,27 +770,37 @@ func ExtractKey(body []byte) string {
 	if v := strOrEmpty(obj["conversationId"]); v != "" {
 		return v
 	}
-	// 5. prompt_cache_key：OpenAI 系的会话级前缀缓存键，语义就是"同一会话复用同一
-	//    前缀"，与粘性诉求同源。放显式会话键之后、派生键之前，不抢占优先级。
+	if v := getM("session_id"); v != "" {
+		return v
+	}
+	if v := strOrEmpty(obj["session_id"]); v != "" {
+		return v
+	}
+	if v := getM("thread_id"); v != "" {
+		return v
+	}
+	if v := strOrEmpty(obj["thread_id"]); v != "" {
+		return v
+	}
+	for _, raw := range []string{getM("user_id"), strOrEmpty(obj["user_id"]), strOrEmpty(obj["user"])} {
+		if seg := sessionSegmentFromUserID(raw); seg != "" {
+			return userSessionKeyPrefix + seg
+		}
+	}
 	if v := strOrEmpty(obj["prompt_cache_key"]); v != "" {
 		return v
 	}
-	// 派生回退闸：带 user 维度标识的请求不派生（契约见上）。
-	if hasUserIDKey(obj) {
-		return ""
-	}
-	return deriveKey(obj)
+	return ""
 }
 
-// explicitSessionKey 单遍扫描读 5 个显式会话键（顺序与 ExtractKey 一致：
-// metadata 优先、snake 优先于 camel，prompt_cache_key 最后）。
+// explicitSessionKey 单遍扫描读显式会话键（顺序与 extractKeyExplicitFromMap 逐项一致）。
 // ok=false 表示扫描器走不通，调用方必须回落整树解析。
-// 顺带读出 user_id 是否存在——派生回退闸要它，省掉一次整树解析。
+// hasUser 仅统计真正的 user_id（不含 OpenAI user 字段）：保持原 anti-monopoly 闸对 user 字段零影响。
 func explicitSessionKey(body []byte) (key string, hasUser bool, ok bool) {
 	res := jsonscan.Lookup(body, jsonscan.Query{
-		Top:        []string{"conversation_id", "conversationId", "prompt_cache_key", "user_id"},
+		Top:        []string{"conversation_id", "conversationId", "session_id", "thread_id", "user", "prompt_cache_key", "user_id"},
 		Nested:     "metadata",
-		NestedKeys: []string{"conversation_id", "conversationId", "user_id"},
+		NestedKeys: []string{"conversation_id", "conversationId", "session_id", "thread_id", "user_id"},
 	})
 	if !res.Ok {
 		return "", false, false
@@ -785,10 +815,46 @@ func explicitSessionKey(body []byte) (key string, hasUser bool, ok bool) {
 		return res.Get("conversation_id"), hasUser, true
 	case res.Get("conversationId") != "":
 		return res.Get("conversationId"), hasUser, true
-	case res.Get("prompt_cache_key") != "":
+	case res.GetNested("session_id") != "":
+		return res.GetNested("session_id"), hasUser, true
+	case res.Get("session_id") != "":
+		return res.Get("session_id"), hasUser, true
+	case res.GetNested("thread_id") != "":
+		return res.GetNested("thread_id"), hasUser, true
+	case res.Get("thread_id") != "":
+		return res.Get("thread_id"), hasUser, true
+	}
+	for _, raw := range []string{res.GetNested("user_id"), res.Get("user_id"), res.Get("user")} {
+		if seg := sessionSegmentFromUserID(raw); seg != "" {
+			return userSessionKeyPrefix + seg, hasUser, true
+		}
+	}
+	if res.Get("prompt_cache_key") != "" {
 		return res.Get("prompt_cache_key"), hasUser, true
 	}
 	return "", hasUser, true
+}
+
+// sessionSegmentFromUserID 提取 user/user_id 字符串中最后一个 "_session_" 后的合法会话段。
+// 仅接受非空、长度 ≤128 且仅含 [A-Za-z0-9_-] 的段，避免把自由文本尾部误当会话 ID。
+func sessionSegmentFromUserID(s string) string {
+	if s == "" {
+		return ""
+	}
+	i := strings.LastIndex(s, "_session_")
+	if i < 0 {
+		return ""
+	}
+	seg := strings.TrimSpace(s[i+len("_session_"):])
+	if seg == "" || len(seg) > 128 {
+		return ""
+	}
+	for _, r := range seg {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_') {
+			return ""
+		}
+	}
+	return seg
 }
 
 // hasUserIDKey 报告已解析 body 是否携带 user 维度标识（metadata.user_id 或顶层

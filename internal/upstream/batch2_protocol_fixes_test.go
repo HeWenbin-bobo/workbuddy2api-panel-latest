@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -206,6 +207,17 @@ func TestNoThinkModelsTranslation(t *testing.T) {
 	c := &Client{}
 	p := (&EffortPolicy{Enabled: true, DefaultEffort: "high", ClientPriority: true}).Normalized()
 	c.SetEffortPolicy(&p)
+	// 必须注入非空模型档位表：空 efforts 会让 normalizeReasoningEffort 首行直接 return，
+	// 掩盖掉后续档位归一化把 no_think 覆盖成 high 的真实线上缺陷（对照上游 PR #473 风险）。
+	c.storeEfforts("cn", map[string][]string{
+		"hy4flash":             {"low", "high"},
+		"hy4flash-free":        {"low", "high"},
+		"deepseek-v4.1-flash":  {"low", "high", "max"},
+	}, map[string]string{
+		"hy4flash":            "high",
+		"hy4flash-free":       "high",
+		"deepseek-v4.1-flash": "high",
+	})
 
 	// 清单内 hy4flash：客户端 off → 出站 reasoning_effort=no_think（不能被删成空或只写 thinking.disabled）。
 	for _, offVal := range []string{"off", "none", "no_think"} {
@@ -264,5 +276,51 @@ func TestExtraFieldsPassthroughStreamAndAggregate(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), `"content_signature":"sig-xyz"`) {
 		t.Fatalf("StreamHint 应透传非空 delta.extra_fields，实际 %s", rec.Body.String())
+	}
+}
+
+// TestExtraFieldsNestedShallowMergeAggregate 对齐官方 mergeExtraFields：
+// 非流式/伪流式聚合跨 chunk 时，reasoning_detail / _meta 这类普通对象子值要再浅合并一层，
+// 不能让尾块只带 text 的 reasoning_detail 抹掉先到的 content_signature；数组/null 仍整体替换。
+// 同时确认流式 StreamHint 保持逐帧原样透传（不替客户端合并帧）。
+func TestExtraFieldsNestedShallowMergeAggregate(t *testing.T) {
+	f1 := `{"reasoning_detail":{"content_signature":"sig-1","text":"p1"},"_meta":{"a":1,"b":2},"tags":["x"],"replace_me":{"old":1}}`
+	f2 := `{"reasoning_detail":{"text":"p2"},"_meta":{"b":3,"c":4},"tags":["y"],"replace_me":null}`
+	s := "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"p1\",\"extra_fields\":" + f1 + "}}]}\n\n" +
+		"data: {\"choices\":[{\"delta\":{\"content\":\"ok\",\"extra_fields\":" + f2 + "}}]}\n\n" +
+		"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+
+	resp, err := Aggregate(strings.NewReader(s))
+	if err != nil {
+		t.Fatalf("Aggregate: %v", err)
+	}
+	msg := resp["choices"].([]any)[0].(map[string]any)["message"].(map[string]any)
+	ef, _ := msg["extra_fields"].(map[string]any)
+	if ef == nil {
+		t.Fatalf("聚合结果应含 extra_fields：%v", msg)
+	}
+	rd, _ := ef["reasoning_detail"].(map[string]any)
+	if rd == nil || rd["content_signature"] != "sig-1" || rd["text"] != "p2" {
+		t.Fatalf("reasoning_detail 应保留 content_signature=sig-1 且 text 更新为 p2，实际 %v", ef["reasoning_detail"])
+	}
+	meta, _ := ef["_meta"].(map[string]any)
+	if meta == nil || fmt.Sprint(meta["a"]) != "1" || fmt.Sprint(meta["b"]) != "3" || fmt.Sprint(meta["c"]) != "4" || len(meta) != 3 {
+		t.Fatalf("_meta 应浅合并为 {a:1,b:3,c:4}，实际 %v", ef["_meta"])
+	}
+	if tags, ok := ef["tags"].([]any); !ok || len(tags) != 1 || tags[0] != "y" {
+		t.Fatalf("数组 tags 应整体替换为 [y]，实际 %v", ef["tags"])
+	}
+	if v, present := ef["replace_me"]; !present || v != nil {
+		t.Fatalf("null 子值应整体替换（replace_me 存在且为 nil），实际 present=%v v=%v", present, v)
+	}
+
+	// 流式逐帧透传不应被聚合合并污染：第二帧仍只含本帧的 reasoning_detail 子键。
+	rec := httptest.NewRecorder()
+	if err := StreamHint(rec, strings.NewReader(s), nil); err != nil {
+		t.Fatalf("StreamHint: %v", err)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, `"content_signature":"sig-1"`) || strings.Count(body, `"content_signature"`) != 1 {
+		t.Fatalf("StreamHint 应逐帧原样透传 extra_fields（content_signature 仅出现在第 1 帧），实际 %s", body)
 	}
 }

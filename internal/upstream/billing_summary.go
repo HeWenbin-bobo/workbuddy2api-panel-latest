@@ -252,17 +252,43 @@ func (c *Client) globalUserResource(a *auth.Auth, soon time.Duration) (remain, t
 		log.Printf("WARN: [billing] %d 个积分类的到期日只能按计量周期（CycleEndTime）推算，非真实扣费截止（acct=%s）",
 			cycleFallback, logfmt.Label(a.UID, a.Nickname))
 	}
-	// 每个码有多少个未来周期：只有一个时，「借用 summary 余额」不会跨周期串味，
-	// 保留给「明细自报 0 而 summary 有数」的套餐型包（历史行为）；多个时一律不借，
-	// 否则又回到把新周期余额挂到所有周期上的老问题。
-	futurePerCode := make(map[string]int, len(merged))
-	for k := range merged {
-		futurePerCode[k.code]++
+	// merged 的粒度是**批次**（键里带 CreateTime），而借用兜底与「有几个未来周期」
+	// 都是**周期**口径：先把同一 (码, end) 的多批合回周期（剩余相加、end 取最早、任一推算则周期推算），
+	// 否则同码同到期多批时借用会按批次重复借 summary，且批次数 >1 会把借用兜底误关（上游 PR #472）。
+	type codeCycle struct {
+		code string
+		end  int64
+	}
+	type cyclePick struct {
+		remain   float64
+		end      time.Time
+		estimate bool
+	}
+	cycles := make(map[codeCycle]*cyclePick, len(merged))
+	for k, p := range merged {
+		cc := codeCycle{k.code, k.end}
+		cur, seen := cycles[cc]
+		if !seen {
+			cur = &cyclePick{end: p.end}
+			cycles[cc] = cur
+		}
+		cur.remain += p.d.balanceRemain()
+		if p.end.Before(cur.end) {
+			cur.end = p.end
+		}
+		if p.estimate {
+			cur.estimate = true
+		}
+	}
+	// 每个码有多少个未来**周期**（按 (码, end) 去重，不是批次条数）：只有一个时借用 summary
+	// 余额不会跨周期串味；多个时一律不借，避免把当前周期余额挂到所有周期上。
+	futurePerCode := make(map[string]int, len(cycles))
+	for cc := range cycles {
+		futurePerCode[cc.code]++
 	}
 	byDate := make(map[string]*ExpiryBucket)
-	for k, p := range merged {
-		d := p.d
-		r := int64(d.balanceRemain())
+	for k, p := range cycles {
+		r := int64(p.remain)
 		if r <= 0 && futurePerCode[k.code] == 1 {
 			if sr, ok := remainByCode[k.code]; ok {
 				r = sr

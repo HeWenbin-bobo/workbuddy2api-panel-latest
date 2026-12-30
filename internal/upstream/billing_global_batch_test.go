@@ -147,3 +147,39 @@ func TestUpstreamMediaErrorCarriesRawBody(t *testing.T) {
 	// JSON 合法性自检（夹具本身有效）
 	_ = json.Valid([]byte(rawBody))
 }
+
+// PR #472（上游官方修复）抓出的周期口径边界：归并键加 CreateTime 后 merged 是批次粒度，
+// 「单周期码借用 summary 余额」必须按 (码, end) 周期数判定而非批次条数——否则单周期一天发多批时
+// 批次数 >1 把借用兜底误关，自报 0 的套餐周期桶直接变空。
+func TestGlobalExpirySingleCycleManyBatchesStillBorrowsSummary(t *testing.T) {
+	end := dayAt(10)
+	endMs := end.UnixMilli()
+	rows := []globalBatchRow{
+		{code: "PKG-SUB", endMs: endMs, remain: 0, total: 500, created: endMs - 2*86400000},
+		{code: "PKG-SUB", endMs: endMs, remain: 0, total: 500, created: endMs - 1*86400000},
+	}
+	// summary 该码当前周期剩余 45（明细自报 0、summary 有数，借用兜底应触发且只借一次 45）。
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/get-user-resource-summary"):
+			_, _ = w.Write([]byte(`{"code":0,"msg":"OK","data":{"Packages":[{"PackageCode":"PKG-SUB","CycleTotalCapacity":"1000","CycleRemainCapacity":"45"}]}}`))
+		case strings.HasSuffix(r.URL.Path, "/get-user-resource-free-packages"):
+			parts := make([]string, 0, len(rows))
+			for _, rr := range rows {
+				parts = append(parts, fmt.Sprintf(`{"PackageCode":%q,"Status":0,"CapacityRemain":0,"CycleCapacityRemain":0,"DeductionEndTime":%d,"CreateTime":%d}`, rr.code, rr.endMs, rr.created))
+			}
+			_, _ = w.Write([]byte(`{"code":0,"msg":"OK","data":{"Accounts":[` + strings.Join(parts, ",") + `],"TotalCount":2}}`))
+		default:
+			_, _ = w.Write([]byte(`{"code":0,"data":{"Accounts":[],"TotalCount":0}}`))
+		}
+	}))
+	defer srv.Close()
+	c := &Client{HTTP: srv.Client(), BillingBaseGlobal: srv.URL, GlobalEnabled: true}
+	_, _, _, _, _, buckets, err := c.UserResourceSnapshot(globalAuth(), 0)
+	if err != nil {
+		t.Fatalf("UserResourceSnapshot err: %v", err)
+	}
+	if len(buckets) != 1 || buckets[0].Remain != 45 {
+		t.Fatalf("单周期多批明细自报 0 时应借一次 summary 余额 45，实际 %+v（周期口径被批次数误关）", buckets)
+	}
+}
