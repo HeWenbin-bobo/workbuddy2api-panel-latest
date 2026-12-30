@@ -393,6 +393,16 @@ type Config struct {
 		// 累计 session dead，不暂停整域派发。见 internal/server/hold401.go。
 		// *bool：JSON 缺键 = 默认开启。面板可改，保存后热生效。
 		AuthHoldEnabled *bool `json:"auth_hold_enabled"`
+		// MioraMediaEnabled miora 媒体通道（/miora/v1 图像与视频）总开关，默认 true，保存即热生效。
+		// *bool：JSON 缺键 = 开启。关闭后 /v1/images、/v1/videos 全部回到旧 /v2/images、/v2/videos 通道。
+		MioraMediaEnabled *bool `json:"miora_media_enabled"`
+		// MioraDefaultImageModel 缺省 miora 图像模型覆盖（默认 "" = 用各账号 capabilities 的 default_model）。
+		MioraDefaultImageModel string `json:"miora_default_image_model"`
+		// MioraDefaultVideoModel 缺省 miora 视频模型覆盖（默认 "" = 用各账号 capabilities 的 default_model）。
+		MioraDefaultVideoModel string `json:"miora_default_video_model"`
+		// MioraImageTimeoutSeconds miora 单次出图总预算上限（秒，0=默认 180，范围 0 或 30..600，禁止 1..29 防掐断同步出图），保存即热生效。
+		// 真机默认模型同步约 16s、免费模型同步约 61s，180s 留足余量；超时后网关尽力取消任务且绝不重提。
+		MioraImageTimeoutSeconds int `json:"miora_image_timeout_seconds"`
 	} `json:"upstream"`
 
 	Features struct {
@@ -1977,6 +1987,13 @@ func (c *Config) normalize() error {
 	if c.Upstream.AuthHoldEnabled == nil {
 		v := true
 		c.Upstream.AuthHoldEnabled = &v
+	}
+	if c.Upstream.MioraMediaEnabled == nil {
+		v := true
+		c.Upstream.MioraMediaEnabled = &v
+	}
+	if c.Upstream.MioraImageTimeoutSeconds < 0 || (c.Upstream.MioraImageTimeoutSeconds > 0 && c.Upstream.MioraImageTimeoutSeconds < int(upstream.MioraImageTimeoutMin/time.Second)) || c.Upstream.MioraImageTimeoutSeconds > 600 {
+		return fmt.Errorf("upstream.miora_image_timeout_seconds: 须为 0（默认 180 秒）或 %d..600 秒之间（过小会掐断同步出图），当前 %d", int(upstream.MioraImageTimeoutMin/time.Second), c.Upstream.MioraImageTimeoutSeconds)
 	}
 	if c.SoftRateDur, err = time.ParseDuration(c.Cooldown.SoftRate); err != nil {
 		return fmt.Errorf("cooldown.soft_rate: %w", err)

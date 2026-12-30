@@ -60,6 +60,7 @@ func imagePool() *pool.Pool {
 func TestImagesGenerations(t *testing.T) {
 	f := &imageFake{status: 200, body: imageOK}
 	h := NewHandler(Config{Pool: imagePool(), Upstream: f.client()})
+	h.SetMioraMedia(false, "", "", 0) // 专测 legacy /v2/images 缺省模型；miora 默认路由见 miora 专项测试
 
 	post := func(body string) *httptest.ResponseRecorder {
 		rec := httptest.NewRecorder()

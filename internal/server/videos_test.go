@@ -204,6 +204,7 @@ func TestVideosSubmitAsync(t *testing.T) {
 		return 404, `{"code":404,"msg":"unexpected"}`
 	}}
 	h := NewHandler(Config{Pool: imagePool(), Upstream: f.client()})
+	h.SetMioraMedia(false, "", "", 0) // 专测 legacy 提交调用次数
 
 	rec := postVideo(t, h, `{"prompt":"一只猫在草地上奔跑","seconds":4,"aspect_ratio":"16:9","wait":false}`)
 	if rec.Code != 200 {
@@ -262,6 +263,7 @@ func TestVideosSubmitDefaultsToAsync(t *testing.T) {
 		return 404, `{"code":404,"msg":"unexpected"}`
 	}}
 	h := NewHandler(Config{Pool: imagePool(), Upstream: f.client()})
+	h.SetMioraMedia(false, "", "", 0) // 专测 legacy 异步提交与调用次数
 
 	for _, body := range []string{
 		`{"prompt":"一只猫在草地上奔跑","seconds":4}`,

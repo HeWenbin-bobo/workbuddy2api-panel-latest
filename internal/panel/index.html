@@ -2746,6 +2746,22 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
               <input type="checkbox" name="restriction_hold_enabled"></div>
 
             <div class="hr"></div>
+            <div class="switch"><span class="lb">miora 媒体通道（第一方 /miora/v1 图像与视频，默认跟随各账号 capabilities 的 default_model）</span>
+              <input type="checkbox" name="miora_media_enabled"></div>
+            <div class="hint">开启（默认）时：未指定 <code>model</code> 的出图/出视频请求走 miora 默认模型；显式点名 miora 模型（如 <code>global:hy-image-3.5-official</code>、<code>global:minimax-h3</code>）也走 miora；显式点名旧通道模型（<code>cn:hunyuan-image-alpha</code>、<code>global:hy-image-3.5</code>、<code>cn:minimax-video-h3</code> 等）与带 <code>mask</code> 的改图仍走旧接口。关闭即全部回到旧接口，保存即热生效。</div>
+            <div class="grid2" style="margin-top:8px">
+              <label class="fld"><span class="lb">miora 默认图像模型覆盖（miora_default_image_model）</span>
+                <input name="miora_default_image_model" placeholder="留空 = 跟随各账号 capabilities 的 default_model">
+                <span class="hint">留空用上游下发默认值（国际版真机为 hy-image-3.5-official）；填写须在该账号 image.generate 目录内，保存即热生效</span></label>
+              <label class="fld"><span class="lb">miora 默认视频模型覆盖（miora_default_video_model）</span>
+                <input name="miora_default_video_model" placeholder="留空 = 跟随各账号 capabilities 的 default_model">
+                <span class="hint">留空用上游下发默认值（国际版真机为 minimax-h3）；填写须在该账号 video.generate 目录内，保存即热生效</span></label>
+              <label class="fld"><span class="lb">miora 单次出图超时（秒，miora_image_timeout_seconds）</span>
+                <input name="miora_image_timeout_seconds" type="number" min="0" max="600" step="1" placeholder="180">
+                <span class="hint">范围 0 或 30..600，填 0 恢复默认 180 秒（留空表示不修改当前值；小于 30 秒会被拒防掐断同步出图）；超时网关尽力取消任务且绝不自动重提</span></label>
+            </div>
+
+            <div class="hr"></div>
             <div class="grid2">
               <label class="fld"><span class="lb">设备令牌文件 / 按号目录（device_token_file）</span>
                 <input name="device_token_file" placeholder="留空 = 不读文件；可填单文件路径或按号目录路径">

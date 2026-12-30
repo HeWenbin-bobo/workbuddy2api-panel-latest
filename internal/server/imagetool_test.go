@@ -64,7 +64,9 @@ func imageToolCallStream() string {
 
 func newImageToolHandler(f *imageToolFake) *Handler {
 	p := testPoolWith(&auth.Auth{UID: "c1", AccessToken: "at", ExpiresAt: 9999999999, Domain: "www.codebuddy.cn"})
-	return NewHandler(Config{Pool: p, Upstream: f.client()})
+	h := NewHandler(Config{Pool: p, Upstream: f.client()})
+	h.SetMioraMedia(false, "", "", 0) // 专测 legacy 托管出图工具管道
+	return h
 }
 
 func imageToolCDN(t *testing.T) (string, []byte) {

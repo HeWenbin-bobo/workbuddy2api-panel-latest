@@ -97,6 +97,16 @@ func TestConfigExampleIsValid(t *testing.T) {
 	if c.Upstream.RestrictionHoldEnabled == nil || !*c.Upstream.RestrictionHoldEnabled {
 		t.Error("upstream.restriction_hold_enabled 示例值应为 true（11140 风控连坐默认开启）")
 	}
+	if c.Upstream.MioraMediaEnabled == nil || !*c.Upstream.MioraMediaEnabled || !strings.Contains(string(raw), `"miora_media_enabled"`) {
+		t.Error("upstream.miora_media_enabled 示例值应为 true（miora 媒体通道默认开启且键必须可见）")
+	}
+	if !strings.Contains(string(raw), `"miora_default_image_model"`) ||
+		!strings.Contains(string(raw), `"miora_default_video_model"`) {
+		t.Error("upstream.miora_default_image_model / miora_default_video_model 示例键必须存在（空串 = 跟随上游 default_model）")
+	}
+	if c.Upstream.MioraImageTimeoutSeconds != 180 {
+		t.Errorf("upstream.miora_image_timeout_seconds 示例值应为 180，得到 %d", c.Upstream.MioraImageTimeoutSeconds)
+	}
 	if c.Upstream.RestrictionHoldSeconds != 1800 {
 		t.Errorf("upstream.restriction_hold_seconds 示例值应为 1800，得到 %d", c.Upstream.RestrictionHoldSeconds)
 	}

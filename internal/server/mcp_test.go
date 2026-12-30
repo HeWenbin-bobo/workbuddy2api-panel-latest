@@ -158,6 +158,7 @@ func TestMCPGetNotAllowed(t *testing.T) {
 func TestMCPGenerateImage(t *testing.T) {
 	f := &imageFake{status: 200, body: imageOK}
 	h := NewHandler(Config{Pool: imagePool(), Upstream: f.client()})
+	h.SetMioraMedia(false, "", "", 0) // 专测 MCP generate_image 落到 legacy /v2/images
 
 	_, out := mcpCall(t, h, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"generate_image",`+
 		`"arguments":{"prompt":"一只猫","size":"1024x1024"}}}`)

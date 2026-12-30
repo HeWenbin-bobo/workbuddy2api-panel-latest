@@ -50,7 +50,10 @@ const (
 // 只收上游产物域（腾讯云 COS）。放开任意主机等于给网关加一个 SSRF 入口——这个端点
 // 是「裁掉我们刚给你的那张图的水印」，URL 必然来自本网关自己的回执，不需要外网自由。
 // 自己的图片可以用 data URL 或 multipart 上传。
-var watermarkHostSuffixes = []string{".myqcloud.com"}
+// 产物域名白名单：legacy COS 签名域 *.myqcloud.com，加上 miora 实测出现的精确 COS 域
+// cos.tj-global.qq.com（2026-12-30 国际版真机回执 https://cos.tj-global.qq.com/...）。
+// 精确写 ".cos.tj-global.qq.com" 后缀，不放行整个 ".qq.com"（防任意 QQ 空间/第三方子域绕过 SSRF 收口）。
+var watermarkHostSuffixes = []string{".myqcloud.com", ".cos.tj-global.qq.com"}
 
 // watermarkHTTPClient 回读图片用的客户端（超时兜底，不复用 upstream 的指纹传输层：
 // 那是给 api.codebuddy 的，指向 COS 只会把不该带的头带出去）。

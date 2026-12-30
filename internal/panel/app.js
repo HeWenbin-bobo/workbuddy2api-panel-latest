@@ -2107,7 +2107,7 @@ function mdRowHtml(m, pr) {
     .sort((a, b) => (EFFORT_RANK[b] || 0) - (EFFORT_RANK[a] || 0))[0] || '';
   const gwPicked = gwOpts.includes(m.gateway_effort) ? m.gateway_effort : gwTop;
   let gw;
-  if (m.image_generation || !gwOpts.length) {
+  if (m.image_generation || m.video_generation || !gwOpts.length) {
     gw = '<td class="gw"><span style="color:var(--ink-3)">—</span></td>';
   } else {
     const gwFixed = !!fixedTier && !m.can_disable_thinking;
@@ -2122,14 +2122,22 @@ function mdRowHtml(m, pr) {
   }
   // 下游可见：关掉 = 进 models.hidden（/v1/models 不列、点名调用直接拒绝），
   // 保存即热生效；行整体降透明并把开关留在原列，方便再打开。
+  // 单模型测试（issue #334）：钉在一个指定账号上发一条最小对话。
+  // 出图/出视频模型（含 miora 目录模型）不是对话模型，发对话 Read 探针必失败或误导，
+  // 故只对对话模型渲染「测」按钮，媒体模型给一句去向提示。
+  const isMediaModel = m.image_generation || m.video_generation;
+  const testCell = isMediaModel
+    ? '<div style="margin-top:4px;color:var(--ink-3);font-size:12px" title="' +
+      (m.video_generation ? '视频模型请用 POST /v1/videos/generations 测试' : '出图模型请用 POST /v1/images/generations 测试') +
+      '">' + (m.video_generation ? '视频模型' : '出图模型') + '</div>'
+    : '<div style="margin-top:4px">' + (mdTestResults[m.id] || '') +
+      '<button class="xs ghost" type="button" data-test-id="' + esc(m.id) +
+      '" title="用指定账号发一条最小对话：只看这一次能不能通，不动选号/冷却/权重">测</button></div>';
   const vis = '<td class="vis"><label title="' + (m.hidden
       ? '当前不对下游暴露：客户端列表里看不到且点名调用会被拒绝；打开即恢复'
       : '当前对下游暴露：关闭后 /v1/models 不再列出该模型，点名调用直接拒绝') + '">' +
     '<input type="checkbox" data-model-id="' + esc(m.id) + '"' + (m.hidden ? '' : ' checked') + '>可见</label>' +
-    // 单模型测试（issue #334）：钉在一个指定账号上发一条最小对话。
-    '<div style="margin-top:4px">' + (mdTestResults[m.id] || '') +
-    '<button class="xs ghost" type="button" data-test-id="' + esc(m.id) +
-    '" title="用指定账号发一条最小对话：只看这一次能不能通，不动选号/冷却/权重">测</button></div></td>';
+    testCell + '</td>';
   const copyBtn = '<button class="mid-copy" type="button" data-copy-id="' + esc(m.id) +
     '" title="复制模型 ID" aria-label="复制模型 ID ' + esc(m.id) + '">' +
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">' +
@@ -3075,6 +3083,11 @@ const CFG_MAP = {
   device_token_sdk_dir: ['upstream', 'device_token_sdk_dir'],
   device_token_node: ['upstream', 'device_token_node'],
   device_token_intl: ['upstream', 'device_token_intl'],
+  // miora 第一方媒体通道开关与默认模型覆盖（保存即热生效）。
+  miora_media_enabled: ['upstream', 'miora_media_enabled'],
+  miora_default_image_model: ['upstream', 'miora_default_image_model'],
+  miora_default_video_model: ['upstream', 'miora_default_video_model'],
+  miora_image_timeout_seconds: ['upstream', 'miora_image_timeout_seconds'],
   prompt_mode: ['prompt', 'mode'], prompt_file: ['prompt', 'file'],
   keep_recent_rounds: ['prompt', 'keep_recent_rounds'],
   token_budget: ['prompt', 'token_budget'],
@@ -3117,7 +3130,7 @@ const CFG_MAP = {
  *
  * update_proxy / update_mirror 也是覆盖型（后端空串 = 直连/不设代理，issue #399）。
  */
-const CLEARABLE_CFG = new Set(['user_agent', 'prompt_file', 'cn_chat_base', 'cn_billing_base', 'global_chat_base', 'global_billing_base', 'models_bare_realm', 'client_platform', 'update_proxy', 'update_mirror', 'device_token_file', 'device_token_sdk_dir', 'device_token_node']);
+const CLEARABLE_CFG = new Set(['user_agent', 'prompt_file', 'cn_chat_base', 'cn_billing_base', 'global_chat_base', 'global_billing_base', 'models_bare_realm', 'client_platform', 'update_proxy', 'update_mirror', 'device_token_file', 'device_token_sdk_dir', 'device_token_node', 'miora_default_image_model', 'miora_default_video_model']);
 
 function dig(obj, path) { return path.reduce((o, k) => (o == null ? undefined : o[k]), obj); }
 function put(obj, path, val) {

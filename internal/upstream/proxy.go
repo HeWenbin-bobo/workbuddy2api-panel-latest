@@ -85,3 +85,32 @@ func (c *Client) do(req *http.Request, a *auth.Auth, chat bool) (*http.Response,
 	// 代理池也要按凭据分池：同一节点上两个账号共用一条 TCP 同样是身份泄漏。
 	return c.ProxyPool.Do(client, req, a.UID, a.Realm(), credKey(a))
 }
+
+// doMioraHTTP miora 专用账号 HTTP 出口（/miora/v1/* 与预签名上传 PUT）：
+// 与 do 走完全相同的账号感知策略（BeforeDispatch 节拍、头规范化、clientFor 凭据隔离连接池、
+// ProxyPool.Do 账号代理出口），区别只有两点：
+//   - http.Client.Timeout 置 0，超时完全由调用方 ctx 控制（c.HTTP 默认 120s 会截断同步 60~180s 的 miora 出图）；
+//   - noRedirect 时不跟随 3xx（预签名 PUT 防跳转带走签名头）。
+//
+// 调用方若传业务请求须自行调用 BillingHeaders 设 Authorization；预签名 PUT 绝不调用 BillingHeaders。
+func (c *Client) doMioraHTTP(req *http.Request, a *auth.Auth, noRedirect bool) (*http.Response, error) {
+	if a != nil && c.BeforeDispatch != nil {
+		c.BeforeDispatch(req.Context(), a.UID)
+	}
+	req = normalizeHeaderSpelling(req)
+	applyConnectionHeader(req)
+	base := c.HTTP
+	if base == nil {
+		base = &http.Client{}
+	}
+	hc := *base
+	hc.Timeout = 0
+	if noRedirect {
+		hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	}
+	client := c.clientFor(&hc, a)
+	if c.ProxyPool == nil || a == nil {
+		return client.Do(req)
+	}
+	return c.ProxyPool.Do(client, req, a.UID, a.Realm(), credKey(a))
+}

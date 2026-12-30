@@ -81,11 +81,12 @@ type videoTaskOwner struct {
 	releaseCredit func()
 	// 出片用量快照。上游 usage 只在**第一次**查到 completed 时回一次，之后重复查询没有 usage
 	// （kling 连 size 都不回）；不记住的话，客户端复查时这笔账会凭空消失。
-	Credit   float64
-	Tokens   int64
-	Duration int64
-	Size     string
-	HasUsage bool
+	Credit    float64
+	Tokens    int64
+	Duration  int64
+	Size      string
+	HasUsage  bool
+	HasCredit bool
 	// 最近一次看到的状态快照。终态（completed / failed）之后不再打上游——上游 usage 只在
 	// 第一次回，密集查询还会 429——直接用这份快照回客户端（直链有效期与台账 TTL 都是 12h）。
 	State    upstream.VideoTaskState
@@ -95,14 +96,19 @@ type videoTaskOwner struct {
 	LastQueryAt time.Time
 	// LimitedUntil 上游限流后的冷却截止时刻。
 	LimitedUntil time.Time
+	// Miora 该任务来自 miora /tasks（查询走 batch-get，轮询间隔尊重 next_poll_after_ms）。
+	Miora bool
+	// NextPollMs 最近一次上游建议的下次轮询间隔（毫秒）。
+	NextPollMs int
 }
 
 // videoTaskResult 台账里缓存的出片信息（给重复查询兜底）。
 type videoTaskResult struct {
-	Credit   float64
-	Tokens   int64
-	Duration int64
-	Size     string
+	Credit    float64
+	Tokens    int64
+	Duration  int64
+	Size      string
+	HasCredit bool
 }
 
 // videoTaskStore 进程内的 task → 账号台账（带容量/时长淘汰）。
@@ -217,8 +223,9 @@ func (s *videoTaskStore) noteResult(id string, st upstream.VideoTaskState) {
 	if !ok {
 		return
 	}
-	if st.Credit > 0 || st.Tokens > 0 {
+	if st.Credit > 0 || st.Tokens > 0 || st.HasCredit {
 		o.Credit, o.Tokens, o.Duration, o.HasUsage = st.Credit, st.Tokens, st.Duration, true
+		o.HasCredit = st.HasCredit
 	}
 	if st.Size != "" {
 		o.Size = st.Size
@@ -239,7 +246,7 @@ func (s *videoTaskStore) result(id string) (videoTaskResult, bool) {
 	if !o.HasUsage && o.Size == "" {
 		return videoTaskResult{}, false
 	}
-	return videoTaskResult{Credit: o.Credit, Tokens: o.Tokens, Duration: o.Duration, Size: o.Size}, true
+	return videoTaskResult{Credit: o.Credit, Tokens: o.Tokens, Duration: o.Duration, Size: o.Size, HasCredit: o.HasCredit}, true
 }
 
 // markQuery 记下这次真打上游的时刻（频率护栏用）。
@@ -312,6 +319,67 @@ func (s *videoTaskStore) noteState(id string, st upstream.VideoTaskState) {
 	if fn != nil {
 		fn()
 	}
+}
+
+// markMiora 标记该任务来自 miora 通道，并记录上游建议的下次轮询间隔。
+func (s *videoTaskStore) markMiora(id string, nextPollMs int) {
+	if s == nil || id == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if o, ok := s.m[id]; ok {
+		o.Miora = true
+		if nextPollMs > 0 {
+			o.NextPollMs = nextPollMs
+		}
+	}
+}
+
+// notePollHint 更新 miora 任务的建议轮询间隔（上游 next_poll_after_ms 动态变化）。
+func (s *videoTaskStore) notePollHint(id string, nextPollMs int) {
+	if s == nil || id == "" || nextPollMs <= 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if o, ok := s.m[id]; ok {
+		o.NextPollMs = nextPollMs
+	}
+}
+
+// nextPollDelay 返回下一轮轮询前的等待时长：miora 任务优先用上游 next_poll_after_ms
+// （夹到 [500ms, 15s]）；单测把 videoPollInterval 压到 <500ms 时一律用测试值以便快速跑完。
+func (s *videoTaskStore) nextPollDelay(id string, fallback time.Duration) time.Duration {
+	if s == nil || fallback < 500*time.Millisecond {
+		return fallback
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	o, ok := s.m[id]
+	if !ok || !o.Miora {
+		return fallback
+	}
+	ms := o.NextPollMs
+	if ms <= 0 {
+		return fallback
+	}
+	d := time.Duration(ms) * time.Millisecond
+	if d < 500*time.Millisecond {
+		d = 500 * time.Millisecond
+	}
+	if d > 15*time.Second {
+		d = 15 * time.Second
+	}
+	return d
+}
+
+// snapshotOr 取台账最新快照（用于提交即终态刚记完账后回执带出最新 Credit/Duration 等）。
+func (s *videoTaskStore) snapshotOr(id string, def upstream.VideoTaskState) upstream.VideoTaskState {
+	if st, _, ok := s.cachedState(id); ok {
+		return st
+	}
+	return def
 }
 
 // cachedState 取台账里的状态快照。
@@ -485,7 +553,34 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	model, _ := req["model"].(string)
-	named := strings.TrimSpace(model) != ""
+	mioraUse, mioraRealm, mioraBare := h.mioraVideoRoute(model)
+
+	// 记账与出图同一条管道：请求台账由 ServeHTTP 的 isChatEntry 接管，这里补
+	// 账号/模型/用量/扣费（扣费在出片完成时补记，提交本身不扣钱）。
+	logModel := model
+	if strings.TrimSpace(logModel) == "" {
+		logModel = defaultVideoModel
+	}
+	_, logBare := resolveModel(logModel)
+	st := &chatStat{start: start, model: logBare, mode: "video", toks: -1, budget: h.budget}
+	if tr := requestTraceFrom(r); tr != nil {
+		tr.stat = st
+		st.requestID = tr.id
+		st.clientIP, st.userAgent = tr.clientIP, tr.userAgent
+	}
+	defer st.done()
+
+	// miora 通道优先：白名单/黑名单在 videosMiora 内按「选中账号的真实域 acctRealm + 实际模型」检查；
+	// 若 videosMiora 返回 false（仅缺省模型且全程未向 miora 提交任何任务），落入下方统一 legacy 解析与白名单兜底。
+	if mioraUse {
+		if h.videosMiora(w, r, req, mioraRealm, mioraBare, st, start) {
+			return
+		}
+	}
+
+	// legacy 模型解析与黑白名单预检（legacy 直连与 miora 缺省回退共用同一份判据，绝不绕过 allowedModel）
+	model = strings.TrimSpace(model)
+	named := model != ""
 	if !named {
 		model = defaultVideoModel
 	}
@@ -495,28 +590,42 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
 			if fr, fb, ok := h.firstAllowedGenerationVideo(); ok {
 				realm, bare = fr, fb
 			} else {
+				st.status, st.outcome = http.StatusBadRequest, "http_error"
+				st.model = bare
 				writeOpenAIError(w, http.StatusBadRequest, "model_unavailable",
 					"model is not in the gateway allowlist, try another model")
 				return
 			}
 		} else {
+			st.status, st.outcome = http.StatusBadRequest, "http_error"
+			st.model = bare
 			writeOpenAIError(w, http.StatusBadRequest, "model_unavailable",
 				"model is not in the gateway allowlist, try another model")
 			return
 		}
 	}
 	if h.hiddenModel(realm, bare) {
+		st.model = bare
+		st.status, st.outcome = http.StatusBadRequest, "http_error"
 		writeOpenAIError(w, http.StatusBadRequest, "model_unavailable",
 			"model is hidden by gateway configuration, try another model")
 		return
 	}
-	// 目录已知的模型做一次种类校验：拿生图模型来出视频，上游会回 14407「route config
-	// not found」，那句话对用户毫无信息量——这里直接点明。目录里没有的模型放行给上游。
 	if mi, ok := h.generationModel(realm, bare); ok && mi.GenerationKind != "video" {
+		st.model = bare
+		st.status, st.outcome = http.StatusBadRequest, "http_error"
 		writeOpenAIError(w, http.StatusBadRequest, "model_unavailable",
 			fmt.Sprintf("%s 不是视频模型（kind=%s）；视频模型：cn:minimax-video-h3 / cn:kling-video-v3",
 				bare, mi.GenerationKind))
 		return
+	}
+
+	// 若白名单兜底（firstAllowedGenerationVideo）选出的是 miora 独占视频模型，仍走 miora 通道而非送进 legacy /v2/videos。
+	if h.mioraSettings().enabled && !h.cfg.Upstream.IsLegacyMediaModel(realm, bare, "video") {
+		st.model = bare
+		if h.videosMiora(w, r, req, realm, bare, st, start) {
+			return
+		}
 	}
 
 	syncWait, waitSet := h.videoWait(req)
@@ -530,16 +639,7 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
 		writeOpenAIError(w, http.StatusInternalServerError, "internal_error", err.Error())
 		return
 	}
-
-	// 记账与出图同一条管道：请求台账由 ServeHTTP 的 isChatEntry 接管，这里补
-	// 账号/模型/用量/扣费（扣费在出片完成时补记，提交本身不扣钱）。
-	st := &chatStat{start: start, model: bare, mode: "video", toks: -1, budget: h.budget}
-	if tr := requestTraceFrom(r); tr != nil {
-		tr.stat = st
-		st.requestID = tr.id
-		st.clientIP, st.userAgent = tr.clientIP, tr.userAgent
-	}
-	defer st.done()
+	st.model = bare
 
 	modelRate := ""
 	if h.cfg.Upstream != nil {
@@ -885,13 +985,7 @@ func (h *Handler) awaitVideo(ctx context.Context, a *auth.Auth, taskID string, w
 	for {
 		state, _, _, err := h.videoLedger.pollShared(taskID, func() (upstream.VideoTaskState, string, string, error) {
 			h.videoLedger.markQuery(taskID)
-			data, err := h.cfg.Upstream.VideoTask(a, taskID)
-			if err != nil {
-				return upstream.VideoTaskState{}, a.UID, a.Nickname, err
-			}
-			st := upstream.ParseVideoTask(data)
-			st.ID = taskID
-			return st, a.UID, a.Nickname, nil
+			return h.queryVideoTask(ctx, taskID, a)
 		})
 		if err != nil {
 			return last, err
@@ -901,10 +995,11 @@ func (h *Handler) awaitVideo(ctx context.Context, a *auth.Auth, taskID string, w
 		if last.Done() {
 			return last, nil
 		}
-		if time.Now().Add(videoPollInterval).After(deadline) {
+		pollWait := h.videoLedger.nextPollDelay(taskID, videoPollInterval)
+		if time.Now().Add(pollWait).After(deadline) {
 			return last, nil
 		}
-		t := time.NewTimer(videoPollInterval)
+		t := time.NewTimer(pollWait)
 		select {
 		case <-ctx.Done():
 			t.Stop()
@@ -1063,7 +1158,19 @@ func writeVideoNotFound(w http.ResponseWriter, taskID, hint string) {
 }
 
 // queryVideoTask 问台账里记着的那个账号一次。
-func (h *Handler) queryVideoTask(taskID string, a *auth.Auth) (upstream.VideoTaskState, string, string, error) {
+func (h *Handler) queryVideoTask(ctx context.Context, taskID string, a *auth.Auth) (upstream.VideoTaskState, string, string, error) {
+	owner, known := h.videoLedger.get(taskID)
+	if (known && owner.Miora) || (!known && strings.HasPrefix(taskID, "mmt_")) {
+		st, rawTask, err := h.cfg.Upstream.MioraQueryVideoTask(ctx, a, taskID)
+		if err != nil {
+			return upstream.VideoTaskState{}, a.UID, a.NicknameValue(), err
+		}
+		st.ID = taskID
+		if rawTask.NextPollAfterMs > 0 {
+			h.videoLedger.notePollHint(taskID, rawTask.NextPollAfterMs)
+		}
+		return st, a.UID, a.NicknameValue(), nil
+	}
 	data, err := h.cfg.Upstream.VideoTask(a, taskID)
 	if err != nil {
 		return upstream.VideoTaskState{}, a.UID, a.Nickname, err
@@ -1156,14 +1263,17 @@ func (h *Handler) pollVideoTask(w http.ResponseWriter, r *http.Request, taskID s
 	// 2) 正常查询（并发同一任务只打一次上游）。
 	state, uid, nick, err := h.videoLedger.pollShared(taskID, func() (upstream.VideoTaskState, string, string, error) {
 		h.videoLedger.markQuery(taskID)
-		return h.queryVideoTask(taskID, acct)
+		return h.queryVideoTask(r.Context(), taskID, acct)
 	})
 	if err == nil {
 		st.uid, st.nick, st.model = uid, nick, owner.Model
 		st.status, st.outcome = http.StatusOK, "success"
 		h.videoLedger.noteState(taskID, state)
-		if state.Succeeded() && h.videoLedger.claimCharge(taskID) {
+		if (state.Succeeded() || (state.Done() && state.Credit > 0)) && h.videoLedger.claimCharge(taskID) {
 			h.recordVideoUsage(st, realm, uid, owner.Model, h.modelRate(realm, owner.Model), taskID, state, start)
+			if !state.Succeeded() {
+				st.status, st.outcome = http.StatusOK, "success"
+			}
 		}
 		reply(st, state, requestedModel(owner.Model, realm))
 		return
@@ -1219,14 +1329,20 @@ func (h *Handler) recordVideoUsage(st *chatStat, realm, uid, bare, modelRate, ta
 		st.model = bare
 	}
 	h.videoLedger.noteResult(taskID, state)
-	st.status, st.outcome = http.StatusOK, "success"
+	if state.Succeeded() {
+		st.status, st.outcome = http.StatusOK, "success"
+	}
 	if state.Tokens > 0 {
 		st.totalTokens = state.Tokens
 		st.toks = int(state.Tokens)
 	}
-	if state.Credit > 0 {
+	if state.Credit > 0 || state.HasCredit {
 		st.credit, st.hasCredit = state.Credit, true
-		h.cfg.Pool.NoteModelCost(uid, bare, state.Credit, int(state.Tokens))
+		if state.HasCredit {
+			h.cfg.Pool.NoteMediaCharge(uid, state.Credit)
+		} else if state.Credit > 0 {
+			h.cfg.Pool.NoteModelCost(uid, bare, state.Credit, int(state.Tokens))
+		}
 	}
 	log.Printf("videos %s model=%s: 出片 task=%s %ds credit=%.2f 用时=%s",
 		logfmt.Label(uid, st.nick), bare, taskID, state.Duration, state.Credit,
@@ -1238,7 +1354,7 @@ func (h *Handler) recordVideoUsage(st *chatStat, realm, uid, bare, modelRate, ta
 			LatencyMs:   time.Since(start).Milliseconds(),
 			HasLatency:  true,
 			Credit:      state.Credit,
-			HasCredit:   state.Credit > 0,
+			HasCredit:   state.Credit > 0 || state.HasCredit,
 			ModelRate:   modelRate,
 		}, state.Tokens > 0)
 	}
@@ -1262,8 +1378,9 @@ func videoTaskStateFromSubmit(status string) upstream.VideoTaskState {
 func videoTaskPayload(taskID string, state upstream.VideoTaskState, model string, ledger *videoTaskStore) map[string]any {
 	// 上游只回一次 usage：兜底用台账里记下的数，别让重复查询少一笔账。
 	if res, ok := ledger.result(taskID); ok {
-		if state.Credit <= 0 && res.Credit > 0 {
+		if (state.Credit <= 0 && res.Credit > 0) || (!state.HasCredit && res.HasCredit && state.Credit == 0) {
 			state.Credit, state.Tokens = res.Credit, res.Tokens
+			state.HasCredit = state.HasCredit || res.HasCredit
 			if state.Duration <= 0 {
 				state.Duration = res.Duration
 			}
@@ -1304,7 +1421,7 @@ func videoTaskPayload(taskID string, state upstream.VideoTaskState, model string
 		out["data"] = items
 		out["videos"] = items
 	}
-	if state.Credit > 0 {
+	if state.Credit > 0 || state.HasCredit {
 		out["usage"] = map[string]any{
 			"credit":                   state.Credit,
 			"output_video_tokens":      state.Tokens,
@@ -1314,7 +1431,11 @@ func videoTaskPayload(taskID string, state upstream.VideoTaskState, model string
 	}
 	switch {
 	case state.Succeeded():
-		out["hint"] = "视频地址是签名直链（约 12 小时有效）；需要长期保存请自行落盘，或 GET /v1/videos/" + taskID + "/content 取字节。"
+		ttl := "约 12 小时"
+		if owner, ok := ledger.get(taskID); ok && owner.Miora {
+			ttl = "约 24 小时"
+		}
+		out["hint"] = "视频地址为上游产物直链（" + ttl + "有效）；需要长期保存请自行落盘，或 GET /v1/videos/" + taskID + "/content 取字节。"
 	case state.Done():
 		out["error"] = map[string]any{"code": "video_failed", "message": state.ErrorText}
 	default:
@@ -1343,6 +1464,9 @@ func openAIVideoStatus(s string) string {
 func videoProgress(state upstream.VideoTaskState) int {
 	if state.Succeeded() {
 		return 100
+	}
+	if state.Progress > 0 && state.Progress < 100 {
+		return state.Progress
 	}
 	return 0
 }

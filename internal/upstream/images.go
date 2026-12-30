@@ -98,7 +98,18 @@ func imageChargeKey(realm, model, size, quality string) string {
 // tokens 为 usage.output_image_tokens（CN 侧不回该字段，记 0）。
 // 只在 credit > 0 时调用（上游省略 usage 时不编数）。
 func (c *Client) RecordImageCharge(realm, model, size, quality string, credit float64, tokens int64, coefficient float64) {
-	if c == nil || model == "" || credit <= 0 {
+	c.recordImageCharge(realm, model, size, quality, credit, tokens, coefficient, false)
+}
+
+// RecordImageChargeObserved 记录一次「明确知道实扣积分」的出图样本，允许 credit=0（真 0 积分模型）。
+// 与 RecordImageCharge 区分：老接口缺省 usage 时不带 credit，不该把缺省 0 编造成实扣样本；
+// miora 显式回 billing.actual_credit="0" 是已核实的观测，如实记样本让面板均价看到真实 0 积分。
+func (c *Client) RecordImageChargeObserved(realm, model, size, quality string, credit float64, tokens int64, coefficient float64) {
+	c.recordImageCharge(realm, model, size, quality, credit, tokens, coefficient, true)
+}
+
+func (c *Client) recordImageCharge(realm, model, size, quality string, credit float64, tokens int64, coefficient float64, observedZero bool) {
+	if c == nil || model == "" || credit < 0 || (!observedZero && credit == 0) {
 		return
 	}
 	key := imageChargeKey(realm, model, size, quality)
@@ -320,34 +331,122 @@ func modelGoneKey(realm, model string) string {
 // 与面板以 image_generation / video_generation 标记单列。
 func (c *Client) GenerationModels(realm string) []ModelInfo {
 	c.imageMu.Lock()
-	defer c.imageMu.Unlock()
-	src := c.imageModels[realm]
+	src := append([]ModelInfo(nil), c.imageModels[realm]...)
+	c.imageMu.Unlock()
 	out := make([]ModelInfo, 0, len(src))
+	seen := map[string]bool{} // 键 = generationKind + ":" + modelID（图像与视频同名互不挤占）
 	for _, m := range src {
 		if c.ModelGone(realm, m.ID) {
 			continue
 		}
 		if m.GenerationKind == "video" {
-			// 视频：与图片同一套「只写实测路由」口径（videoRouteRealm/videoDeadModels
-			// 在 videos.go，视频有独立端点 /v1/videos/generations）。
 			if videoDeadModels[m.ID] {
 				continue
 			}
 			if r, known := videoRouteRealm[m.ID]; known && r != realm {
 				continue
 			}
+			seen["video:"+m.ID] = true
 			out = append(out, m)
 			continue
 		}
-		// 已下架的模型不列（见 imageDeadModels）。
 		if imageDeadModels[m.ID] {
 			continue
 		}
-		// 已知在别的域才有路由的模型不列（见 imageRouteRealm）。
 		if r, known := imageRouteRealm[m.ID]; known && r != realm {
 			continue
 		}
+		seen["image:"+m.ID] = true
 		out = append(out, m)
 	}
+	// 合并 miora 能力目录里的模型（各账号 capabilities 拉取后缓存，互不重复；
+	// miora 模型不受 legacy 的 imageRouteRealm 静态路由表限制——它在 miora 有自己的路由）。
+	if c.MioraMediaEnabled() {
+		for _, m := range c.mioraGenerationModels(realm) {
+			key := m.GenerationKind + ":" + m.ID
+			if seen[key] || c.ModelGone(realm, m.ID) {
+				continue
+			}
+			seen[key] = true
+			out = append(out, m)
+		}
+	}
 	return out
+}
+
+func (c *Client) mioraGenerationModels(realm string) []ModelInfo {
+	c.mioraIdxMu.Lock()
+	defer c.mioraIdxMu.Unlock()
+	byID := c.mioraModelsByRealm[realm]
+	if len(byID) == 0 {
+		return nil
+	}
+	defs := c.mioraDefaultByRealm[realm]
+	out := make([]ModelInfo, 0, len(byID))
+	for _, spec := range byID {
+		mi := ModelInfo{ID: spec.ID, Name: spec.Label, IsDefault: spec.IsDefault}
+		if spec.Capability == MioraVideoCapability {
+			mi.GenerationKind = "video"
+		} else {
+			mi.GenerationKind = "image"
+		}
+		if spec.ID == defs[spec.Capability] {
+			mi.IsDefault = true
+		}
+		out = append(out, mi)
+	}
+	// 默认模型排最前（firstAllowedGenerationImage / Video 白名单兜底优先选中上游默认模型）。
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].IsDefault != out[j].IsDefault {
+			return out[i].IsDefault
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
+// IsLegacyMediaModel 报告 bare 是否属于 legacy /v2/images、/v2/videos 通道的模型
+// （显式点名这类模型时默认保持 legacy 通道，避免把已验证便宜路径/旧契约悄悄切走）。
+// kind 传 "image" 或 "video"。
+func (c *Client) IsLegacyMediaModel(realm, bare, kind string) bool {
+	if c == nil || bare == "" {
+		return false
+	}
+	capability := MioraImageCapability
+	if kind == "video" {
+		capability = MioraVideoCapability
+	}
+	if kind == "video" {
+		if _, inMiora := c.MioraModelInRealm(realm, capability, bare); inMiora {
+			return false
+		}
+		switch bare {
+		case "minimax-video-h3", "kling-video-v3":
+			return true
+		}
+		return false
+	}
+	// 图像 legacy 钉死判据（不依赖进程内 miora 索引是否预热，冷启动结果稳定）：
+	//   - hunyuan-image-alpha / alpha-edit / 已下架 legacy 模型始终 legacy（兼容显式 global:hunyuan-image-alpha 由 legacy 回 14401 的旧契约）；
+	//   - hy-image-3.5 只在 global 有 legacy 路由（imageRouteRealm 写明），显式 global:hy-image-3.5 永远走 legacy；
+	//     而 cn:hy-image-3.5 在 legacy CN 本无路由（必 14401），它正是 CN miora 主力模型 → cn 域一律走 miora（冷启动亦生效）。
+	//   - 用户若想在有 legacy 路由的域用 miora 同名模型，可用 miora: 前缀强制走 miora。
+	if _, ok := imageRouteRealm[bare]; ok {
+		if bare == "hy-image-3.5" && realm == "cn" {
+			return false
+		}
+		return true
+	}
+	if imageDeadModels[bare] {
+		return true
+	}
+	c.imageMu.Lock()
+	legacy := append([]ModelInfo(nil), c.imageModels[realm]...)
+	c.imageMu.Unlock()
+	for _, m := range legacy {
+		if m.ID == bare && m.GenerationKind == "image" {
+			return true
+		}
+	}
+	return false
 }

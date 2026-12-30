@@ -109,17 +109,19 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
 			`prompt is required（例：{"model":"`+defaultImageModel+`","prompt":"一只猫"}）`)
 		return
 	}
-	realm, bare, merr := h.imageModel(asString(req["model"]))
-	if merr != nil {
-		writeOpenAIError(w, http.StatusBadRequest, "model_unavailable", merr.Error())
-		return
+	mioraUse, mioraRealm, mioraBare := h.mioraImageRoute(asString(req["model"]), req)
+	var realm, bare string
+	if mioraUse {
+		realm, bare = mioraRealm, mioraBare
+	} else {
+		var merr error
+		realm, bare, merr = h.imageModel(asString(req["model"]))
+		if merr != nil {
+			writeOpenAIError(w, http.StatusBadRequest, "model_unavailable", merr.Error())
+			return
+		}
 	}
 	req["model"] = bare
-	out, err := json.Marshal(req)
-	if err != nil {
-		writeOpenAIError(w, http.StatusInternalServerError, "internal_error", err.Error())
-		return
-	}
 
 	// 记账：与 chat 同一条管道（请求台账归档由 ServeHTTP 的 isChatEntry 接管，
 	// 这里补账号/模型/用量/扣费 → stdout 流水行 + 面板「请求记录」+ 用量与成本账本）。
@@ -130,6 +132,61 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
 		st.clientIP, st.userAgent = tr.clientIP, tr.userAgent
 	}
 	defer st.done()
+
+	if mioraUse {
+		mdata, fb, merr := h.executeMioraImage(r.Context(), req, mioraRealm, mioraBare, st)
+		if !fb {
+			if merr != nil {
+				status := http.StatusBadGateway
+				var ge *mioraGatewayError
+				var ue *upstream.Error
+				if errors.As(merr, &ge) {
+					status = ge.status
+				} else if errors.As(merr, &ue) && ue.Status >= 400 {
+					status = ue.Status
+				}
+				st.status, st.outcome = status, "http_error"
+				mioraWriteError(w, merr)
+				return
+			}
+			if asString(req["response_format"]) == "b64_json" {
+				mdata = b64JSONImages(r.Context(), mdata)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(mdata)
+			return
+		}
+		// miora 缺省模型在本环境不可用（全程未提交任何任务）：回退 legacy 缺省出图模型
+		var merr2 error
+		realm, bare, merr2 = h.imageModel(asString(req["model"]))
+		if merr2 != nil {
+			st.status, st.outcome = http.StatusBadRequest, "http_error"
+			writeOpenAIError(w, http.StatusBadRequest, "model_unavailable", merr2.Error())
+			return
+		}
+		req["model"] = bare
+		st.model = bare
+		// 白名单兜底选出的若是 miora 专属模型（legacy 无路由），仍走 miora 通道（此时已点名模型，不会再次回退）。
+		if h.mioraSettings().enabled && !h.cfg.Upstream.IsLegacyMediaModel(realm, bare, "image") {
+			mdata, _, merr3 := h.executeMioraImage(r.Context(), req, realm, bare, st)
+			if merr3 != nil {
+				mioraWriteError(w, merr3)
+				return
+			}
+			if asString(req["response_format"]) == "b64_json" {
+				mdata = b64JSONImages(r.Context(), mdata)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(mdata)
+			return
+		}
+	}
+
+	out, err := json.Marshal(req)
+	if err != nil {
+		writeOpenAIError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		return
+	}
 
 	modelRate := ""
 	if h.cfg.Upstream != nil {
@@ -253,21 +310,40 @@ func (h *Handler) imageModel(model string) (string, string, error) {
 // 本身的统计对象，归 chatCompletions）。客户端断连后不再起新的出图尝试；已经发出去的
 // 那次不取消——上游多半照扣，取消只会让回执丢失、账本少记。
 func (h *Handler) imageGenerate(ctx context.Context, req map[string]any) ([]byte, error) {
-	realm, bare, err := h.imageModel(asString(req["model"]))
-	if err != nil {
-		return nil, err
+	mioraUse, mioraRealm, mioraBare := h.mioraImageRoute(asString(req["model"]), req)
+	realm, bare := mioraRealm, mioraBare
+	if !mioraUse {
+		var err error
+		realm, bare, err = h.imageModel(asString(req["model"]))
+		if err != nil {
+			return nil, err
+		}
 	}
 	req["model"] = bare
-	out, err := json.Marshal(req)
-	if err != nil {
-		return nil, err
-	}
 	st := newChatStat(time.Now(), bare, false, h.budget)
 	if tr, _ := ctx.Value(requestTraceKey{}).(*requestTrace); tr != nil {
 		st.requestID = tr.id
 		st.clientIP, st.userAgent = tr.clientIP, tr.userAgent
 	}
 	defer st.done()
+	if mioraUse {
+		mdata, fb, merr := h.executeMioraImage(ctx, req, mioraRealm, mioraBare, st)
+		if !fb {
+			return mdata, merr
+		}
+		var ierr error
+		realm, bare, ierr = h.imageModel(asString(req["model"]))
+		if ierr != nil {
+			st.status, st.outcome = http.StatusBadRequest, "http_error"
+			return nil, ierr
+		}
+		req["model"] = bare
+		st.model = bare
+	}
+	out, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
 	modelRate := ""
 	if h.cfg.Upstream != nil {
 		modelRate = h.cfg.Upstream.ModelRate(realm, bare)
@@ -351,7 +427,10 @@ func imageMode(edit bool) string {
 // （CN 每张固定 5.71，global 按输出图像 token 计费），混成单一均值会随用户选画质漂移，
 // 面板必须能按档显示。尺寸/画质优先取上游回执（global 会回 size/quality），回执缺省
 // 时回落请求体同名字段（CN 回执不带，但请求里带了）。
-func recordImageUsage(h *Handler, st *chatStat, realm, uid, bare, modelRate string, data []byte, req map[string]any, start time.Time) {
+func recordImageUsage(h *Handler, st *chatStat, realm, uid, bare, modelRate string, data []byte, req map[string]any, start time.Time, observedCredit ...bool) {
+	// creditObserved[0]=true 表示上游明确回报了积分字段（miora billing.actual_credit，含 "0"）；
+	// legacy 不传此参数，保持原有「u.Credit > 0 才算有扣费」行为。
+	hasObsCredit := len(observedCredit) > 0 && observedCredit[0]
 	st.status = http.StatusOK
 	st.outcome = "success"
 	var env struct {
@@ -373,9 +452,14 @@ func recordImageUsage(h *Handler, st *chatStat, realm, uid, bare, modelRate stri
 	if u.TotalTokens > 0 {
 		st.toks = int(u.TotalTokens)
 	}
-	if u.Credit > 0 {
+	if u.Credit > 0 || hasObsCredit {
 		st.credit, st.hasCredit = u.Credit, true
-		h.cfg.Pool.NoteModelCost(uid, bare, u.Credit, int(u.TotalTokens))
+		if hasObsCredit {
+			// miora 按张/按次计费无 token 口径：只扣余额与记日预算，绝不写 modelCost 单价表（防 CostPer1k=0 污染选号分层）。
+			h.cfg.Pool.NoteMediaCharge(uid, u.Credit)
+		} else {
+			h.cfg.Pool.NoteModelCost(uid, bare, u.Credit, int(u.TotalTokens))
+		}
 		if h.cfg.Upstream != nil {
 			size := env.Size
 			if size == "" {
@@ -385,7 +469,11 @@ func recordImageUsage(h *Handler, st *chatStat, realm, uid, bare, modelRate stri
 			if quality == "" {
 				quality, _ = req["quality"].(string)
 			}
-			h.cfg.Upstream.RecordImageCharge(realm, bare, size, quality, u.Credit, u.ImageTokens, u.Coefficient)
+			if hasObsCredit {
+				h.cfg.Upstream.RecordImageChargeObserved(realm, bare, size, quality, u.Credit, u.ImageTokens, u.Coefficient)
+			} else {
+				h.cfg.Upstream.RecordImageCharge(realm, bare, size, quality, u.Credit, u.ImageTokens, u.Coefficient)
+			}
 		}
 	}
 	imgs := u.ImageCounts
@@ -403,7 +491,7 @@ func recordImageUsage(h *Handler, st *chatStat, realm, uid, bare, modelRate stri
 			LatencyMs:       time.Since(start).Milliseconds(),
 			HasLatency:      true,
 			Credit:          u.Credit,
-			HasCredit:       u.Credit > 0,
+			HasCredit:       u.Credit > 0 || hasObsCredit,
 			ModelRate:       modelRate,
 		}, u.TotalTokens > 0)
 	}

@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
@@ -326,7 +327,10 @@ type Handler struct {
 	hold401 hold401Gate
 	// holdCfg 两道域级连坐闸的开关与时长（面板可改、保存后热生效，原子读）。
 	// 用 atomic 而非 livecfg 快照：消费点只有这几个状态机，且 SetHolds 是唯一写入口。
-	holdCfg     holdSettings
+	holdCfg holdSettings
+	// mioraMedia miora 图像/视频通道的热生效配置（upstream.miora_media_enabled 等，面板保存即生效）。
+	// atomic.Pointer 无锁读；nil（裸 NewHandler 未装配）时 mioraSettings() 给默认开启 + 内置默认模型。
+	mioraMedia  atomic.Pointer[mioraMediaSettings]
 	taskMu      sync.Mutex
 	taskRunning map[string]bool
 	// videos 视频任务台账：上游任务只对提交它的账号可见，查询必须回到同一账号；
@@ -3185,7 +3189,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			}
 			// token 已确认作废且触发域级 401 连坐暂停（revoked 铁证或 refresh 判死）：本请求立即停手，
 			// 绝不继续换号把下一个健康号也送进 401/12153（与 11140 noteRestriction 停手同源）。
-			if (kind == upstream.ErrSessionDead || status == http.StatusUnauthorized) {
+			if kind == upstream.ErrSessionDead || status == http.StatusUnauthorized {
 				authHold, _, _ := h.holdsEnabled()
 				if authHold && h.hold401.remaining(acct.Realm()) > 0 {
 					break

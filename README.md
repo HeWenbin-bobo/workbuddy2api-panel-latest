@@ -86,7 +86,7 @@ IPWO 住宅代理：为全球 API 连接提供灵活的网络支持。
 | 🗑️ **指纹脱敏** | 出站请求体黑名单指纹字段清洗（可关闭），与提示词体系两层叠加 |
 | 📊 **可观测** | 每请求一行表格日志（TTFB / token 速率 / uid）；**运行日志按天落盘**（重启回填、按今日/3 天/7 天导出 ZIP）；**上游劣化滑窗告警**（5 分钟窗内 TTFB≥8s 占比≥30% 或 5xx≥10% 时打一条聚合 WARN——「全 200 但每个请求 20 秒」这种无告警停摆从此可见）；`/healthz` 带 `service` 身份标识可接负载均衡 / 宿主探活 |
 | 💾 **状态持久化** | 池状态本地原子落盘 + Upstash Redis 异步镜像（可选），重启择新恢复 |
-| 🎬 **媒体生成 + MCP** | 生图 / 改图 / 出视频（异步任务，可阻塞等结果）与 `POST /mcp`（MCP 工具：生成图片、改图、生成视频、查任务、列媒体模型）；记账、换号、错误策略与对话走同一条路径。另有**可选**的「裁掉右下角水印」后处理（默认关闭）。3D 生成（`/v1/3d/*` + `generate_3d` / `get_3d_task`）代码已就绪但**默认关闭**，打开后临时云凭证由网关用已登录账号自动签发（默认，无须手工收集；也可手工覆盖，见下） |
+| 🎬 **媒体生成 + MCP** | 生图 / 改图 / 出视频（异步任务，可阻塞等结果）与 `POST /mcp`（MCP 工具：生成图片、改图、生成视频、查任务、列媒体模型）；支持**第一方 miora 媒体通道**（默认开启、可按开关回退旧接口）与旧 `/v2/images`、`/v2/videos` 双通道；记账、换号、错误策略与对话走同一条路径。另有**可选**的「裁掉右下角水印」后处理（默认关闭）。3D 生成（`/v1/3d/*` + `generate_3d` / `get_3d_task`）代码已就绪但**默认关闭**，打开后临时云凭证由网关用已登录账号自动签发（默认，无须手工收集；也可手工覆盖，见下） |
 | 🖥️ **Web 控制台** | 内嵌单页面板（明暗主题），账号运维 / 模型档位查询 / 在线改配置（热生效）/ 运行日志 / 积分任务 |
 
 ### 模型名与域前缀
@@ -180,7 +180,42 @@ deepseek-v4.1-flash=global:deepseek-v4.1-flash
 
 视频回执按 OpenAI Videos 的 Video 资源出（`object:"video"`、`status` 四态、`seconds` 是字符串、`progress` 只有 0/100、`error` 是 `{code,message}` 对象），另带 `data[].url` / `videos[].url` / `usage.credit` 这几个自解释字段。OpenAI 的 Videos API 本身已于 2026-09-24 关停，这里对齐的是它还留在各家 SDK 里的形状。图片侧 `response_format:"b64_json"` 由网关取直链后转 base64（上游无视该参数）；`n>1` 直接回 400 —— 上游一次只出一张，宁可拒绝也不静默少给。
 
-模型名照旧带域前缀：`cn:hunyuan-image-alpha`、`cn:hunyuan-image-alpha-edit`、`cn:minimax-video-h3`、`cn:kling-video-v3`。`/v1/models` 会把媒体模型单列并带 `image_generation` / `video_generation` 标记（`modalities.output` 分别是 `["image"]` / `["video"]`）；没配 `model` 时生图用 `cn:hunyuan-image-alpha`、生视频用 `cn:minimax-video-h3`。
+模型名带域前缀（`cn:` / `global:`）。`/v1/models` 会把媒体模型单列并带 `image_generation` / `video_generation` 标记（`modalities.output` 分别是 `["image"]` / `["video"]`）。面板「模型与档位」里出图/视频模型标「出图模型 / 视频模型」，不显示对话探针的「测」按钮。
+
+#### miora 媒体通道（`upstream.miora_media_enabled`，默认开启，保存即热生效）
+
+网关接入了 WorkBuddy **第一方 miora 媒体能力接口**（`{chatBase}/miora/v1/*`，直接用账号 OAuth token，扣 **WorkBuddy 同一积分池**，走各账号绑定的 `fixed` 出口代理与凭据隔离连接池），与旧 `/v2/images`、`/v2/videos` 并存。路由规则如下（引擎与 README 同一口径）：
+
+| 请求情况 | 走的通道 |
+|---|---|
+| `miora_media_enabled: false` | 全部走旧 `/v2/images`、`/v2/videos`（行为与旧版完全一致） |
+| **未传 `model`**（缺省，且无 `mask`） | 走 **miora**，模型取该账号 `GET /miora/v1/capabilities` 的 **`default_model`**（可用 `miora_default_image_model` / `miora_default_video_model` 覆盖，须在目录内且未被黑白名单拦截）；若全池拉不到 miora 目录且没有任何任务被提交，自动回退旧缺省模型（`cn:hunyuan-image-alpha` / `cn:minimax-video-h3`） |
+| **显式点名旧通道模型**（`hunyuan-image-alpha`、`hunyuan-image-alpha-edit`、`global:hy-image-3.5`（该模型仅在 global 有旧路由）、`minimax-video-h3`、`kling-video-v3` 等） | 保持旧 `/v2/images`、`/v2/videos`（保住已验证便宜路径与客户端指定语义）；`cn:hy-image-3.5` 在旧 CN 无路由自动走 miora；想强制 miora 同名模型可写 `miora:global:hy-image-3.5`（`miora:` 前缀后可再接 `cn:`/`global:`） |
+| **显式点名 miora 目录模型**（见下） | 走 miora（按账号各自 `capabilities` 判定，该账号目录不含此模型则自动换含它的账号，不罚号） |
+| 改图带 `mask`（蒙版） | legacy 模型照旧走 `/v2/images/edits`（miora 不支持 `mask`，**绝不静默丢掉蒙版变整图重绘**）；显式 miora 独占模型带 `mask` 回 400 提示换模型 |
+
+国际版 miora `capabilities` 真机实测下发的模型（2026-12-30 五个健康国际号实测一致；CN 具体清单以各账号实时 `capabilities` 为准，会动态下发，网关**不写死静态模型清单**）：
+
+- **`image.generate`**：默认 `hy-image-3.5-official`（2K 档、最低像素约 368 万，实测同步约 16s、实扣 **4.06** 积分）；`nano-banana-3`（1K/2K/4K）；`midjourney-v8.2`（分辨率档只有 `["720P"]`，越界分辨率本地直接 400 不发给上游）；`gpt-image-2.6-sunburst-f`（名字带 Free，实测 `actual_credit="0"` 真 0 积分）。
+- **`video.generate`**：默认 **`minimax-h3`**（注意 ID 是 `minimax-h3` 不带 `-video-`，分辨率 `768P`/`2K`，时长 4~15s，实测 768P/4s 约 107s 出片、实扣 **40.64** 积分）；`wan-3.0`、`custom-model-happywan`、`custom-model-happywan-prime`、`seedance-2.5`；`pixverse-video-v7-f`（官方标「活动限免」，实测 3s/480P 约 100s 完成、`actual_credit="0"`）。
+
+miora 通道使用须知与保护机制（均有单测与测试钉住）：
+
+- **积分同一池、`-f` 不等于永久免费**：miora 任务 `billing.policy="modelhub"`，扣的是 WorkBuddy 积分；`-f` 型号当前是活动限免，随时可能结束收费。网关每次按任务终态 **`billing.actual_credit`**（字符串数字，含 `"0"`）如实记账并落 `usage.credit`，绝不硬编码免费；`estimated_credit` 实测恒 `"0"`，网关不拿它报价。
+- **同步模型直接消费提交响应**：`supportsAsyncSubmit: false` 的图像模型提交 `POST /miora/v1/tasks` 时响应就已是 `status:"succeeded"` + 完整 `artifacts`，网关直接消费本次返回，**不会再调一次 `batch-get`**；异步任务（视频等）按上游每次动态返回的 **`next_poll_after_ms`**（夹到 0.5~15s）轮询，且**只用提交它的同一账号**查询。
+- **防重复扣费红线**：提交必须带 `Idempotency-Key`；一旦拿到非空 `task_id`（哪怕状态 `failed`）或提交遇到**超时 / 5xx / 响应解析不出 `task_id`**（上游可能已受理），网关**绝不换号重提、绝不回退旧接口重发**。只有明确在建任务前被拒（401/403/429、额度耗尽、会话失效、模型权限等）才换号，并换新 `Idempotency-Key`。出图总预算默认 `miora_image_timeout_seconds`（默认 180 秒，范围 `0`（恢复默认 180）或 `30..600`，禁止 `1..29` 过小值防掐断同步出图），超时尽力调用 `/tasks/{id}/cancel` 止损。
+- **参数与产物口径**：`params.size` 与 `resolution`/`aspect_ratio` 互斥；尺寸规划会按模型 `sizeConstraint`（如 `minPixels`、`pixelMultiple`）自动调整过小的尺寸、按 `aspectRatioSizes` 换算或尊重 `720P` 这类特殊档位。视频越界 `seconds` / `resolution` / 宽高比在**本地直接 400**（不发上游撞 14407 白打号）。产物 `artifacts[].url` 是**完整直链（约 24h 有效）**，网关不截断；域名白名单已精确放行 `cos.tj-global.qq.com`（不放行整个 `.qq.com`），`response_format:"b64_json"` 与托管出图取 base64 可直接用。
+- **水印 `footnote`**：miora 的 `params_schema` 写明**省略 `footnote` 默认保留可见水印**（原生无水印模型除外）——不要误以为 miora 一律无水印。想关水印可在请求里传 `"watermark": false` 或 `"footnote": "0"`（对支持水印控制的模型按 `watermarkFootnoteValues.disable` / `"0"` 下发；原生无水印模型省略即可）。
+- **参考素材上传**：图生图/图生视频的参考图会先经 `/miora/v1/uploads` 换取 `file_key`（支持秒传 `reused` 与按 `inputFileFormats` / 魔数校验 PNG/JPEG/WebP/MP4/MOV/MP3/WAV），未命中秒传时向预签名 `upload.url` 发 PUT——**该 PUT 只带上游给定的 `upload.headers`，绝不携带业务 `Authorization` / `Cookie`**；URL 形式的参考素材下载带严格 SSRF 防护（禁内网/私网/元数据地址、DNS 固定 IP 防 rebinding、限 2 次重定向与字节上限）。
+
+对应新增 4 个配置（全部在 `upstream` 段，**保存即热生效**，不进重启清单；面板「配置 → 上游与高级」有控件）：
+
+| 配置键 | 默认 | 说明 |
+|---|---|---|
+| `upstream.miora_media_enabled` | `true` | miora 图像/视频总开关（`*bool` 缺键默认 true） |
+| `upstream.miora_default_image_model` | `""` | 缺省 miora 图像模型覆盖；空串 = 跟随上游 `default_model` |
+| `upstream.miora_default_video_model` | `""` | 缺省 miora 视频模型覆盖；空串 = 跟随上游 `default_model` |
+| `upstream.miora_image_timeout_seconds` | `180` | miora 单次出图总预算秒数（填 `0` 恢复默认 180；或 `30..600`，禁止 `1..29` 过小值防掐断同步出图；面板输入框留空表示不修改当前值） |
 
 ### 生图 / 改图
 
@@ -716,8 +751,8 @@ DMG 未公证，首次打开需要右键 →「打开」。
 | **伪流式 `server.pseudo_stream`（默认关）** | 流式请求先把上游完整聚合成非流式体，成功后再合成 SSE 下发。代价是首个内容帧要等整段生成完成（配合 `server.head_keepalive` 喂活连接，聚合期间只发 SSE 注释帧）；收益是**断流/空完成发生在客户端零内容阶段，可以无损换号重试**（普通透传路径一旦写出字节就改不了状态码）。聚合失败 / 空完成（零正文零推理零工具 + `finish_reason=stop`）都按账号轮转换号，客户端只看到注释帧。 |
 | **整体不可用模型提升** | 11102「该后端无此模型」原是逐账号负缓存：模型整体下架时每个号都要白撞一次，期间 `/v1/models` 照旧列出它。现在同一 realm 有 **≥2 个不同账号**都被上游明确回 11102 → 记为整体不可用（**只凭上游阳性证据，绝不从「远端目录里没有」反推**；11158「号型不允许」是账号权限差异，不参与提升）→ `/v1/models` 不再列出、点名调用在打上游之前 `400 model_unavailable` 指去换模型；面板「整体不可用模型」单列一张表（与「模型锁池」分清：那是限流等就有，这是等不到），给命中账号数 / 复检时刻 / 上游原话 + 逐条与一键恢复（恢复同时清掉各号的 11102 负缓存，否则「恢复了但请求永远挑不到号」）。24h 自动复检，随 `state.json` 持久化 |
 | **账号备份 / 迁移（未实现，待做设计）** | 面板「添加账号 → 备份 / 迁移」：导出为自包含快照（凭据原文 + 备注 + realm + 企业 id + device token），支持**逐个勾选**子集；可选口令加密，**加密在浏览器侧完成**（PBKDF2-SHA256 200k + AES-GCM），口令与明文都不经过网关落盘与日志。导入两种模式取**白名单**（未知值一律 400，不静默回落）：`merge` **只增加**——池中已有的 uid 一个字节都不写（从别人的老备份导入不会用陈旧 token 打断本机活跃号）；`replace` 覆盖/新增，但**快照外的账号一律保留**（刻意不提供「整体替换」，删凭证不可逆）。判重三层：池内 uid → 文件内重复 uid → 规范化（trim + 小写）后重复。备份**不含**本机配置、模型黑名单、保留积分阈值、排程与告警设置，导出文件里用 `note` 写清这条。**当前 main 上没有这个实现**（全树无 PBKDF2 / AES-GCM / `crypto.subtle`，账号导入只有 cockpit 格式一条路），别按这行去面板里找按钮。**已落地的版本**：面板「账号池 → 导出账号」= `GET /panel/api/accounts/export`，输出明文 JSON `{"accounts":[…]}`（凭据原文 + nickname/domain/realm/enterprise_id/expires_at + group/remark，**不含**暂停/禁用这类运行态），`?uids=a,b` 只导子集、`?format=zip` 打成一号一 JSON 加 `_manifest.tsv`；与导入同形，导出的文件直接喂回 `POST /panel/api/import/cockpit` 就能搬到另一台。导入收 JSON 或 ZIP（内存解包）、`selectedIndexes` 逐个勾选、`duplicatePolicy=replace|skip`，落盘前在 `auth_dir` 同级留批次备份，`GET /panel/api/accounts/transfer/backups` 列出、`POST /panel/api/accounts/transfer/rollback` 按 `backup_id` 整批还原（冷却剩余时间与熔断计数不还原）；仍没有口令加密，也没有浏览器侧 PBKDF2/AES-GCM（issue #287 的加密部分照上面那行做设计）。要加密快照或子集导出仍按上面那行做设计；眼下迁移账号按实际 `auth_dir` 与 `state_file` 目录搬迁（传统部署仍是 `auths/` + `data/`；Windows 桌面默认在 %APPDATA%\workbuddy2api），见「账号管理」与「凭据管理（auths）」两节
-| **生图 / 改图端点** | `POST /v1/images/generations`、`POST /v1/images/edits`：目录里的 image 模型单列进 `/v1/models`（`image_generation=true`），上游 `/v2/images/generations`、`/v2/images/edits` 透传；`image` 支持公网 URL / `data:` URL / multipart；回执原样透传（含 `usage.credit`），不转存字节 |
-| **出视频端点** | `POST /v1/videos/generations`（上游 `/v2/videos/generations` 提交 → `/v2/videos/tasks` 轮询 → 透出签名直链）+ `GET /v1/videos/{task_id}` + `POST /v1/videos/tasks`。缺省异步秒回 `task_id`（实测 minimax 4s ≈124s、kling 4s ≈473s 出片，所以缺省不等），`wait=true` 才阻塞到出片；任务→账号台账进程内保存，带「已记账」标记与用量快照——重复查询既不重复记账、也不丢 `usage`（上游只回一次） |
+| **生图 / 改图端点** | `POST /v1/images/generations`、`POST /v1/images/edits`：目录里的 image 模型（含 miora 目录模型）单列进 `/v1/models`（`image_generation=true`）。`miora_media_enabled` 默认开启：未传 `model` 走 miora 的 `default_model`，显式 miora 模型走 miora，显式旧模型与带 `mask` 改图走旧 `/v2/images`；回执 OpenAI 形状（含 `usage.credit`，miora 真 0 积分如实写 `0`），不转存字节 |
+| **出视频端点** | `POST /v1/videos/generations`（旧通道 `/v2/videos/*` 或 miora `/miora/v1/tasks` 提交与 `batch-get` 查询，按路由规则分流，两者互不回退重提）+ `GET /v1/videos/{task_id}` + `POST /v1/videos/tasks`。缺省异步秒回 `task_id`（实测 minimax 4s ≈124s、kling 4s ≈473s 出片，所以缺省不等），`wait=true` 才阻塞到出片；任务→账号台账进程内保存，带「已记账」标记与用量快照——重复查询既不重复记账、也不丢 `usage`（上游只回一次） |
 | **生 3D 端点（默认关闭）** | `POST /v1/3d/generations`、`POST /v1/3d/tasks`、`GET /v1/3d/{job_id}`（上游 `agenttool/v1/tcproxy`，TC3 签名）。凭证默认**自动签发**（`features.three_d_auto_token`，默认 true：账号 access token → 官方 `/v2/api-keys` 换 `ck_t_`，按账号缓存、拒绝自动重签；协议自官方客户端 5.9.3 提取并于 2026-11-14 真机验证），`features.three_d_temp_tokens` 作手工覆盖，开关默认关闭（`features.three_d_enabled`）；缺凭证回 503、关着回 403，都不打上游。任务→账号台账与视频同构（`wait` 最长 600s、有界探测自愈、记账只一次、用量快照）。**已做真实上游联通验证**（提交/DONE/计费/下载全链路） |
 | **水印裁切（可选）** | `POST /v1/images/strip-watermark` + MCP 工具 `strip_watermark`：把成品图底部的整条纯白留白裁掉，右下角「AI生成」水印随之消失（实测水印 111×51px、贴边 10px；白底上像素级不可见）。默认关闭（`features.watermark_strip_enabled`），纯 stdlib 实现（`internal/media`，逐行标准差找内容/留白分界），只做裁剪不做 inpainting，留白不足回 422 并给实测数字；图片地址限上游产物域，避免 SSRF |
 | **MCP 端点** | `POST /mcp`：JSON-RPC 2.0 纯 POST 形态（无 SSE、无 session），`initialize` / `ping` / `tools/list` / `tools/call` 齐全，工具 `list_generation_models`、`generate_image`、`edit_image`、`generate_video`、`get_video_task`（另有条件出现的 `generate_3d` / `get_3d_task` / `strip_watermark`，随各自开关）。工具调用复用网关自己的 HTTP handler，换号/错误策略/记账/请求日志与 REST 同一路径 |

@@ -1128,6 +1128,14 @@ type Client struct {
 	modelGoneMu sync.Mutex
 	modelGone   map[string]time.Time
 
+	// mioraInitOnce/mioraCache miora 能力目录按 uid 缓存与热生效开关（见 miora.go）；
+	// mioraIdxMu/mioraModelsByRealm/mioraDefaultByRealm 池级 miora 模型索引（供目录合并与路由判定）。
+	// 全部存 Client 实例上（不用包级可变变量，避免测试与多实例间串味与 -race 竞争）。
+	mioraCachePtr       atomic.Pointer[mioraCacheState]
+	mioraIdxMu          sync.Mutex
+	mioraModelsByRealm  map[string]map[string]MioraModelSpec
+	mioraDefaultByRealm map[string]map[string]string
+
 	// gzipSkip 记录「该 chat endpoint 曾因 gzip 被拒、去压缩重发成功」的短期窗口
 	// （值 = 到期时刻）。只在确认重发成功时写入；键为 endpoint URL（全进程至多几个），
 	// 读取时顺手清过期项。内存态，重启清零。详见 ChatStreamContext 的 gzip 兜底。
@@ -3752,12 +3760,12 @@ func (c *Client) enterpriseResource(a *auth.Auth, soon time.Duration) (remain, t
 	}
 	// 兼容上游两套字段命名（桌面端两条解析路径分别读 camelCase 与 snake_case）。
 	var resp struct {
-		Credit         float64 `json:"credit"`
+		Credit         float64   `json:"credit"`
 		LimitNum       flexFloat `json:"limitNum"`
 		LimitNumSnake  flexFloat `json:"limit_num"`
-		UsedNum        float64 `json:"used_num"`
-		CycleEndTime   string  `json:"cycleEndTime"`
-		CycleResetTime string  `json:"cycleResetTime"`
+		UsedNum        float64   `json:"used_num"`
+		CycleEndTime   string    `json:"cycleEndTime"`
+		CycleResetTime string    `json:"cycleResetTime"`
 	}
 	if uerr := json.Unmarshal(data, &resp); uerr != nil {
 		return 0, 0, 0, time.Time{}, 0, fmt.Errorf("enterprise resource parse: %w", uerr)

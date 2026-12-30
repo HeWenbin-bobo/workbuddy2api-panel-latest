@@ -260,7 +260,7 @@ func (p *Pool) HeldRealms() map[string]time.Time {
 	return out
 }
 
-// realmHeldLocked 域级派发闸判定（调用方已持 p.mu）。realm 为空 = 不过滤（老语义）。
+// realmHeldLocked 域级派发闸判定（调用方已持 p.mu）。realm 为空 = 入参不直接命中（跨域候选过滤应按候选自身 e.a.Realm() 逐个调用）。
 // 命中时记录时刻供 /status 展示——「选号返回 nil」的成因里多了一类，运维要能区分
 // 「池子空了」与「网关自己把域停了」（同 noSelect 的可观测性口径）。
 func (p *Pool) realmHeldLocked(realm string, now time.Time) bool {

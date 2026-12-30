@@ -425,6 +425,45 @@ func (p *Pool) NoteModelCost(uid, model string, credit float64, tokens int) {
 	p.dirty.Store(true) // 账本已持久化：写入口统一置脏
 }
 
+// NoteMediaCharge 记录一次按次计费媒体任务（miora 等无 token 口径的通道）的实扣积分：
+// 只执行「每日预算计入 + 余额与到期桶内插扣减」，**不写 e.modelCost 单价观测表**。
+//
+// 为什么必须独立于 NoteModelCost：NoteModelCost 在 tokens=0 时写入 CostPer1k=0 的 modelCost 条目，
+// 而选号 costTier（pick.go）与 creditFloor 保底判断（floorBlockedForRealmModel）把 CostPer1k<=0
+// 解释为「已实测免费」（tier 0 硬偏好 + 豁免积分保底）。miora 按张/按次计费（如实扣 4.06 积分、
+// tokens 字段为 0）若喂进 NoteModelCost，会把付费模型持久化标记成免费模型，扭曲选号分层并绕过保底。
+// 余额本身仍如实扣减，因此按余额计算的 reserve_credits / creditFloor 照常生效。
+func (p *Pool) NoteMediaCharge(uid string, credit float64) {
+	if uid == "" || math.IsNaN(credit) || math.IsInf(credit, 0) || credit < 0 {
+		return
+	}
+	if credit > maxSingleCredit {
+		log.Printf("WARN: [pool] NoteMediaCharge 忽略异常 credit=%.2f（> %.0f）uid=%s", credit, maxSingleCredit, logfmt.UID8(uid))
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	e, ok := p.byUID[uid]
+	if !ok {
+		return
+	}
+	p.noteDailySpendLocked(e, credit)
+	if credit > 0 {
+		oldCredits := e.credits
+		e.setExactCredits(e.exactCredits() - credit)
+		d := oldCredits - e.credits
+		if e.creditsExpiring > 0 {
+			if d > e.creditsExpiring {
+				e.creditsExpiring = 0
+			} else {
+				e.creditsExpiring -= d
+			}
+		}
+		p.deductExpiryLocked(e, d)
+	}
+	p.dirty.Store(true)
+}
+
 // deductExpiryLocked 按 FEFO 近似扣减到期快照：先从最早的自然日桶扣，扣穿再顺延。
 // 有 buckets 时同步重算 earliestAt/earliestRemaining（下一桶的 ExpireAt 成为新最早批次），
 // 使两次余额刷新之间的首页快照仍随用量收敛；无 buckets（旧状态/测试只写了聚合字段）

@@ -905,6 +905,10 @@ func main() {
 	// 两道闸的开关与 11140 时长（面板可改、保存后热生效）。
 	gw.SetHolds(derefBool(cfg.Upstream.AuthHoldEnabled, true), derefBool(cfg.Upstream.RestrictionHoldEnabled, true),
 		time.Duration(cfg.Upstream.RestrictionHoldSeconds)*time.Second)
+	// miora 媒体通道开关与默认模型：启动装配一次，保存配置时热生效（见 saveConfig）。
+	gw.SetMioraMedia(derefBool(cfg.Upstream.MioraMediaEnabled, true),
+		cfg.Upstream.MioraDefaultImageModel, cfg.Upstream.MioraDefaultVideoModel,
+		cfg.Upstream.MioraImageTimeoutSeconds)
 	// 面板「派发暂停」卡片与「恢复派发」按钮：查询生效中的暂停 + 手动解除。
 	// 两个 HoldView 类型同构但不同包（panel 不 import server，server 反过来持有
 	// panel handler，同包会成环），在装配处转换一次。
@@ -1583,6 +1587,10 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 		gw.SetHolds(derefBool(newCfg.Upstream.AuthHoldEnabled, true),
 			derefBool(newCfg.Upstream.RestrictionHoldEnabled, true),
 			time.Duration(newCfg.Upstream.RestrictionHoldSeconds)*time.Second)
+
+		gw.SetMioraMedia(derefBool(newCfg.Upstream.MioraMediaEnabled, true),
+			newCfg.Upstream.MioraDefaultImageModel, newCfg.Upstream.MioraDefaultVideoModel,
+			newCfg.Upstream.MioraImageTimeoutSeconds)
 	}
 
 	return restartRequiredFields(baseline, newCfg), nil

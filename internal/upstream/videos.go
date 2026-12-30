@@ -75,6 +75,11 @@ type VideoTaskState struct {
 	Tokens      int64
 	Coefficient float64
 	Credit      float64
+	// HasCredit 上游是否显式给出了积分扣费字段（含 "0" 真免费场景）；
+	// 老接口未设时默认按 Credit > 0 判断，零回归。
+	HasCredit bool
+	// Progress 上游进度百分比（0 = 未上报，miora 会回 5..100）。
+	Progress int
 	// ErrorText 上游失败原因（msg 或 error 字段原文）。
 	ErrorText string
 }

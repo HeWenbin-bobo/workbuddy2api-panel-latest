@@ -95,7 +95,16 @@ func (p *Pool) pickCost(tried map[string]bool, reqModel, realm string, cost floa
 	if p.realmHeldLocked(realm, now) {
 		return nil, 0
 	}
-	realmOK := func(e *entry) bool { return realm == "" || e.a.Realm() == realm }
+	realmOK := func(e *entry) bool {
+		r := e.a.Realm()
+		if realm != "" && r != realm {
+			return false
+		}
+		// 域级派发闸（SetRealmHold）必须按候选账号自身所属域逐个判：当调用方传 realm=""
+		// 跨域选号时，不能被 realmHeldLocked("") 的老「空=不过滤」语义穿透 401 失效潮 / 11140 连坐暂停，
+		// 而是跳过仍处暂停域的账号，只从未暂停域选号（与粘性路径 state.go 按 e.a.Realm() 判同一口径）。
+		return !p.realmHeldLocked(r, now)
+	}
 	// 本次请求在候选上的预估扣费：媒体传固定 cost，chat 按 tokens 估（每候选按其实测
 	// 单价/目录倍率算，见 requestCostEstimateLocked）；都不传 = 0（旧判据）。
 	estCost := func(e *entry) float64 {

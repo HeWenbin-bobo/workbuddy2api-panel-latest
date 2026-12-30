@@ -62,7 +62,9 @@ func (f *pipeFake) handler(accounts ...string) *Handler {
 	if f.withLog {
 		cfg.RequestLog, cfg.RecordClientInfo = reqlog.New(reqlog.Config{}), true
 	}
-	return NewHandler(cfg)
+	h := NewHandler(cfg)
+	h.SetMioraMedia(false, "", "", 0) // 专测 legacy /v2/images 出图管道与对话调用计数
+	return h
 }
 
 func postImageToolReq(ctx context.Context, h *Handler, stream bool) *httptest.ResponseRecorder {

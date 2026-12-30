@@ -5,8 +5,10 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
@@ -39,7 +41,24 @@ var (
 // 或终止探测的那个上游错误。
 func (h *Handler) probeVideoTask(taskID string) (upstream.VideoTaskState, string, string, error) {
 	var state upstream.VideoTaskState
+	var adoptModel string
+	isMiora := strings.HasPrefix(taskID, "mmt_")
 	a, err := h.probeAccounts(&h.videoProbe, taskID, func(a *auth.Auth) error {
+		if isMiora {
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			st, rawT, err := h.cfg.Upstream.MioraQueryVideoTask(ctx, a, taskID)
+			if err != nil {
+				if probeNotMine(err) {
+					return errProbeNotMine
+				}
+				return err
+			}
+			state = st
+			state.ID = taskID
+			adoptModel = rawT.Model
+			return nil
+		}
 		data, err := h.cfg.Upstream.VideoTask(a, taskID)
 		if err != nil {
 			if probeNotMine(err) {
@@ -57,7 +76,11 @@ func (h *Handler) probeVideoTask(taskID string) (upstream.VideoTaskState, string
 		return upstream.VideoTaskState{}, "", "", err
 	}
 	// 已终态的多半在重启前被查过、记过账：收养时标已记账，免得重复计入；还在跑的出片时照常记。
-	h.videoLedger.adopt(taskID, a.UID, a.Realm(), "", state.Done())
+	h.videoLedger.adopt(taskID, a.UID, a.Realm(), adoptModel, state.Done())
+	if isMiora {
+		h.videoLedger.markMiora(taskID, 0)
+		h.videoLedger.noteState(taskID, state)
+	}
 	probeAdoptLog(videoProbeConfig.label, taskID, a)
 	return state, a.UID, a.Nickname, nil
 }
