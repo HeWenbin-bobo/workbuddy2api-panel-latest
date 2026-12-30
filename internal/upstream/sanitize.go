@@ -13,11 +13,11 @@ import (
 // sanitizeFeatures 特征预检：任一命中才进入净化（strings.Contains 快速路径，
 // 普通请求全不中 → 原样返回，零分配）。
 var sanitizeFeatures = []string{
-	"x-anthropic-billing-header", // header 键值段键名
-	"cc_entrypoint=",             // 尾随裸键值（截断前缀即可命中）
-	"You are Claude Code",        // 身份句（截断前缀即可命中）
-	"You are an interactive agent in TraeCode", // Trae 自述句（同上，前缀即可命中）
-	"Main branch (",              // 注入指令句（截断前缀即可命中）
+	"x-anthropic-billing-header",                      // header 键值段键名
+	"cc_entrypoint=",                                  // 尾随裸键值（截断前缀即可命中）
+	"You are Claude Code",                             // 身份句（截断前缀即可命中）
+	"You are an interactive agent in TraeCode",        // Trae 自述句（同上，前缀即可命中）
+	"Main branch (",                                   // 注入指令句（截断前缀即可命中）
 	"You are a coding agent running in the Codex CLI", // Codex instructions 首段（截断前缀即可命中）
 	"github.com/anthropics/",                          // 反馈句里的 Anthropic 仓库链接
 	"11128",                                           // 上游反探测：裸数字错误码
@@ -69,7 +69,17 @@ var sanitizeKvRe = regexp.MustCompile(`(?i)\b(?:cc_[a-z0-9_]+|cch)=[^;\n]*;?\s*`
 // 规则属于全局改写层，任何角色里出现这一段都会被改——上游按连续原文匹配、不分角色，
 // 保留原样必然 400。
 var sanitizeDshPathsRe = regexp.MustCompile(
-	`(?is)Tokens prefixed with @ are paths the user explicitly referenced\..*?path (?:containing|that contains) spaces\.`)
+	`(?is)Tokens\s+prefixed\s+with\s+@\s+are\s+paths\s+the\s+user\s+explicitly\s+referenced\..*?path\s+(?:containing|that\s+contains)\s+spaces\.`)
+
+// 子句级兜底（上游对词间空白与大小写归一匹配：双空格/Tab/换行/全大写均触发 11128，dsh-xdpool PR #380 实测）：
+// 放在整段规则之后，已整段改写的文本不会再命中，幂等；无尾句短段也能逐句消除指纹特征。
+var sanitizeDshFirstRe = regexp.MustCompile(
+	`(?i)Tokens\s+prefixed\s+with\s+@\s+are\s+paths\s+the\s+user\s+explicitly\s+referenced\.`)
+
+var sanitizeRelPathsRe = regexp.MustCompile(
+	`(?i)Relative\s+paths\s+resolve\s+from\s+the\s+(?:workspace|project)\s+root`)
+
+var sanitizeDSHBrandRe = regexp.MustCompile(`(?i)DeepSeek\s+Harness`)
 
 const sanitizeDshPathsProbe = "Tokens prefixed with @"
 
@@ -172,7 +182,7 @@ var sanitizeIdentityVerbs = []string{
 // 大小写：正则是 (?i)，但预检（sanitizeFeatures）是大小写敏感的，所以真正保住的
 // 是「首句大小写固定」的官方客户端形态；这条与 sanitizeFeatures 其它项的口径一致。
 var sanitizeCodexIntroRe = regexp.MustCompile(
-	`(?i)You are a coding agent running in the Codex CLI(?: tool)?[^.\n]*\.`)
+	`(?i)You\s+are\s+a\s+coding\s+agent\s+running\s+in\s+the\s+Codex\s+CLI(?:\s+tool)?[\s\S]{0,120}?\.`)
 
 const sanitizeCodexIntroReplacement = "You are a helpful AI assistant."
 
@@ -263,11 +273,14 @@ func sanitizeTextWith(text string, brand bool) string {
 		for _, rw := range sanitizeIdentityRewrites {
 			text = strings.ReplaceAll(text, rw[0], rw[1])
 		}
+		text = sanitizeDSHBrandRe.ReplaceAllString(text, "DeepSeekRuntime")
 	}
-	// @ 路径说明段：预检已是字面量，这里再挡一次，避免无关文本白跑一遍跨行正则。
-	if strings.Contains(text, sanitizeDshPathsProbe) {
+	if strings.Contains(text, sanitizeDshPathsProbe) || containsFoldASCII(text, "tokens prefixed") {
 		text = sanitizeDshPathsRe.ReplaceAllString(text, sanitizeDshPathsReplacement)
+		text = sanitizeDshFirstRe.ReplaceAllString(text, "Paths beginning with @ refer to files the user explicitly mentioned.")
+		text = sanitizeRelPathsRe.ReplaceAllString(text, "Relative paths are resolved against the project root")
 	}
+
 	if sanitizeHdrRe.MatchString(text) {
 		text = sanitizeHdrRe.ReplaceAllString(text, "")
 	}
@@ -374,7 +387,11 @@ func hasFingerprint(text string) bool {
 	}
 	// cch= 大小写不敏感（CCH=abc / Cch=abc 同样是计费头指纹）；sanitizeFeatures 的
 	// strings.Contains 是大小写敏感的快速路径，混合大小写靠这里兜住。
-	return containsFoldASCII(text, sanitizeBareHdrProbe) || containsFoldASCII(text, "cch=")
+	if containsFoldASCII(text, sanitizeBareHdrProbe) || containsFoldASCII(text, "cch=") {
+		return true
+	}
+	// 宽松预检（大小写/空白归一形态）：只决定是否进入精确正则改写，不直接改文本，不误伤散文。
+	return containsFoldASCII(text, "tokens prefixed") || containsFoldASCII(text, "codex cli")
 }
 
 // hasIdentityVerbShape 身份句式的廉价形状探测：「 by 」或「 on 」是否出现过。
@@ -419,6 +436,10 @@ func hasIdentityFingerprint(text string) bool {
 		if strings.Contains(text, f) {
 			return true
 		}
+	}
+	// DeepSeek Harness 大小写/词间空白变体预检：仅同时出现 deepseek 与 harness（fold）才进精确正则。
+	if containsFoldASCII(text, "deepseek") && containsFoldASCII(text, "harness") {
+		return true
 	}
 	// 动词探测用 hasIdentityVerbShape 而不是 strings.ToLower(text)：后者对每条消息
 	// 都整段小写化（170K token 的上下文里是 600KB 的分配 + 拷贝），而这里只需要

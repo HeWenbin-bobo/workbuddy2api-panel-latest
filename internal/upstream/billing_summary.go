@@ -113,6 +113,10 @@ type packageDetail struct {
 	CycleCapacityRemain flexFloat `json:"CycleCapacityRemain"`
 	CycleCapacityUsed   flexFloat `json:"CycleCapacityUsed"`
 	CapacityUnit        string    `json:"CapacityUnit"`
+	// CreateTime 批次发放时间（epoch 毫秒，数字或字符串）：issue #471 实测国际版签到包
+	// 同 PackageCode 且 DeductionEndTime 同为当天 23:59:59，靠 CreateTime 区分不同发放批；
+	// 跨 paid/free 端点重复下发的同一批 CreateTime 相同，仍据此去重（保留 #200 语义）。
+	CreateTime flexInt `json:"CreateTime"`
 	// *Precise 优先：整数形态会把 0.47 这类小数截断，两者都在时以 Precise 为准。
 	CapacitySizePrecise        flexFloat `json:"CapacitySizePrecise"`
 	CapacityRemainPrecise      flexFloat `json:"CapacityRemainPrecise"`
@@ -198,16 +202,24 @@ func (c *Client) globalUserResource(a *auth.Auth, soon time.Duration) (remain, t
 	// 更坏的是 expiring（7 天内快过期额度）也被整笔算进去，池子会把这号当成
 	// 「积分马上作废」优先消耗——这不只是显示问题。
 	//
-	// 现在：每行明细用它**自己的** end 与**自己的** balanceRemain()，同一 (码, end)
-	// 只留剩余最大的一条（付费/免费两条端点可能给同一批）。
+	// 现在：每行明细用它**自己的** end 与**自己的** balanceRemain()，同一 (码, end, CreateTime)
+	// 只留剩余最大的一条（付费/免费两条端点可能给同一批，其 CreateTime 相同）。
+	//
+	// issue #471（2026-12-30 国际版实测）：国际版「Check-in Bonus Credits」每天发的签到批
+	// 全部共用同一 PackageCode 且 DeductionEndTime 同为到期日 23:59:59（21 批同 end），
+	// 若只按 (码, end) 归并会把 21 批压成剩余最大的一条（376 分只剩 124），连带
+	// credits_expiring / 两层到期积分选号的 S 与 D 全部低估。加入 CreateTime 维度后：
+	// 同码同到期不同发放时刻各自保留；同批跨端点重复（CreateTime 相同）仍去重；
+	// 上游不报 CreateTime 时回落 0，行为与原先一致。
 	type pick struct {
 		d        packageDetail
 		end      time.Time
 		estimate bool // end 是按计量周期推算的
 	}
 	type cycleKey struct {
-		code string
-		end  int64 // Unix 秒：同一周期同码的 end 必然相同，用它当周期标识
+		code    string
+		end     int64 // Unix 秒：到期时刻
+		created int64 // CreateTime 毫秒：同码同 end 下的不同发放批次维度（缺省 0）
 	}
 	merged := make(map[cycleKey]pick, len(details))
 	cycleFallback := 0
@@ -224,7 +236,7 @@ func (c *Client) globalUserResource(a *auth.Auth, soon time.Duration) (remain, t
 		if fromCycle {
 			cycleFallback++
 		}
-		k := cycleKey{d.PackageCode, end.Unix()}
+		k := cycleKey{d.PackageCode, end.Unix(), int64(d.CreateTime)}
 		if cur, seen := merged[k]; seen {
 			// 已有一条：留剩余更大的（同一批可能同时出现在 paid / free 两条端点）。
 			if d.balanceRemain() > cur.d.balanceRemain() {

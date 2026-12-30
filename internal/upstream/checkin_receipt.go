@@ -58,7 +58,8 @@ const (
 )
 
 func isCheckinInactiveCode(code int) bool {
-	return code == checkinCodeNoQualification || code == checkinCodeActivityEnded
+	// 12302 = 活动未开始（wbmux / hub 实测码表，MIT）：与 1002/1003 同归 Inactive（不补签、不当故障重试）。
+	return code == checkinCodeNoQualification || code == checkinCodeActivityEnded || code == 12302
 }
 
 // isAlreadyCheckinMsg 文案是否表示「今天已签到」：含「已签到」类词，且不含失败硬词。
@@ -151,8 +152,10 @@ func classifyCheckin(env apiEnvelope, raw []byte, err error) CheckinReceipt {
 // （daily-checkin 成功回执是平铺的，见文件头注释）。
 func parseCheckinCredit(rec *CheckinReceipt, data, raw []byte) {
 	type creditBody struct {
-		Credit     *int `json:"credit"`
-		StreakDays int  `json:"streak_days"`
+		Credit      *flexInt `json:"credit"`
+		StreakDays  flexInt  `json:"streak_days"`
+		DailyCredit *flexInt `json:"daily_credit"`
+		BonusCredit flexInt  `json:"bonus_credit"`
 	}
 	try := func(b []byte) bool {
 		if len(b) == 0 {
@@ -162,11 +165,15 @@ func parseCheckinCredit(rec *CheckinReceipt, data, raw []byte) {
 		if json.Unmarshal(b, &v) != nil {
 			return false
 		}
-		if v.Credit != nil {
-			rec.Credit, rec.CreditKnown = *v.Credit, true
+		// credit 优先；credit 缺失或上游给 0 但同时给了 daily_credit 拆分时，按 daily+bonus 加总兜底
+		//（L0NE-6 v69 / wbmux 同口径，MIT）；CreditKnown 语义不变（没拿到明确数字仍 false 不编数）。
+		if v.Credit != nil && !(*v.Credit == 0 && v.DailyCredit != nil && *v.DailyCredit > 0) {
+			rec.Credit, rec.CreditKnown = int(*v.Credit), true
+		} else if v.DailyCredit != nil {
+			rec.Credit, rec.CreditKnown = int(*v.DailyCredit+v.BonusCredit), true
 		}
 		if v.StreakDays > 0 {
-			rec.StreakDays = v.StreakDays
+			rec.StreakDays = int(v.StreakDays)
 		}
 		return rec.CreditKnown
 	}

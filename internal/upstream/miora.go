@@ -92,6 +92,7 @@ type MioraModelSpec struct {
 	SupportsRefImages         bool
 	SupportsRefImagesSet      bool
 	SupportsWatermark         bool
+	SupportsBackground        bool
 	WatermarkDisable          string // watermarkFootnoteValues.disable（可能为空串）
 	WatermarkEnable           string
 	ConvertExtraToSize        bool
@@ -494,6 +495,7 @@ func mioraErrorFromBody(status int, hdr http.Header, raw []byte) *Error {
 		Kind:   kind,
 		Status: status,
 		Msg:    truncateOneLineLocal(msg, 260),
+		Raw:    string(raw),
 	}
 	if codeNum, err := strconv.Atoi(codeStr); err == nil {
 		ue.Code = codeNum
@@ -1230,6 +1232,7 @@ func parseMioraModelSpec(raw map[string]any, capKey string, outer map[string]any
 		s.SupportsRefImages = s.MaxReferenceImages > 0
 	}
 	s.SupportsWatermark = caps["supportsWatermark"] == true
+	s.SupportsBackground = caps["supportsBackground"] == true
 	if wm, ok := caps["watermarkFootnoteValues"].(map[string]any); ok {
 		s.WatermarkEnable = strAny(wm["enable"])
 		s.WatermarkDisable = strAny(wm["disable"])
@@ -1242,13 +1245,7 @@ func parseMioraModelSpec(raw map[string]any, capKey string, outer map[string]any
 	s.PromptLengthLimit = int64(numOrZero(caps["promptLengthLimit"]))
 	s.MaxN = int(numOrZero(caps["maxN"]))
 	if sc, ok := caps["sizeConstraint"].(map[string]any); ok {
-		s.SizeConstraint = MioraSizeConstraint{
-			MinPixels:     int64(numOrZero(sc["minPixels"])),
-			MaxPixels:     int64(numOrZero(sc["maxPixels"])),
-			MinEdge:       int64(numOrZero(sc["minEdge"])),
-			MaxEdge:       int64(numOrZero(sc["maxEdge"])),
-			PixelMultiple: int64(numOrZero(sc["pixelMultiple"])),
-		}
+		s.SizeConstraint = mioraSizeConstraintFromMap(sc)
 	}
 
 	s.SupportsTextToVideo = boolPtr(caps, "supportsTextToVideo")

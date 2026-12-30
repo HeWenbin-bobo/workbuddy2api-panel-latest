@@ -157,6 +157,15 @@ func (h *Handler) fetchInRealm(w http.ResponseWriter, r *http.Request, target, r
 		if errors.As(ferr, &ue) {
 			// 与 search/images 同一套失败处置（冷却/熔断/模型负缓存/12153 计数）。
 			h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, "", ue)
+			if h.noteRestriction(a, ue.Kind, ue.RawBody()) {
+				// 11140 就地停手；不再触发跨域兜底换号连撞，直接透传上游原文。
+				st := ue.Status
+				if st < 400 {
+					st = http.StatusForbidden
+				}
+				writeOpenAIError(w, st, "upstream_error", ue.Msg)
+				return nil, true
+			}
 			// 域名/边缘级错误换号必然复现，立刻交回调用方（跨域兜底只在那一层做）。
 			if isFetchEdgeFault(ferr) {
 				log.Printf("fetch realm=%s: 域名/边缘级错误，不再换号: %v", realm, ferr)

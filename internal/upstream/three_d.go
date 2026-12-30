@@ -75,7 +75,7 @@ func (c *Client) threeDCall(ctx context.Context, a *auth.Auth, action string, bo
 		Message  string          `json:"message"`
 	}
 	if json.Unmarshal(data, &env) != nil {
-		return nil, &Error{Kind: Classify(resp.StatusCode, string(data)), Status: resp.StatusCode, Msg: truncate(string(data), 300)}
+		return nil, &Error{Kind: Classify(resp.StatusCode, string(data)), Status: resp.StatusCode, Msg: truncate(string(data), 300), Raw: string(data)}
 	}
 	if len(env.Response) > 0 {
 		var inner struct {
@@ -204,7 +204,7 @@ func threeDError(status int, msg string) *Error {
 	if status == http.StatusBadGateway {
 		status = http.StatusBadRequest
 	}
-	return &Error{Kind: kind, Status: status, Msg: truncate(msg, 500)}
+	return &Error{Kind: kind, Status: status, Msg: truncate(msg, 500), Raw: msg}
 }
 
 func threeDHeaders(host, action string, payload []byte, token string, now time.Time) map[string]string {

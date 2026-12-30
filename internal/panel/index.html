@@ -2936,6 +2936,9 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
               </select>
               <span class="hint">模型没配单独档位时用这一档（客户端没传档位时网关补它；网关优先模式下也是改写目标）；模型不支持时落到不高于它的最高支持档。单个模型可在「模型与档位」页的「网关档位」列覆盖</span>
               <span class="hint" id="effortDowngradeNote" style="color:var(--warn)"></span></label>
+            <label class="fld"><span class="lb">no_think 关思考模型清单（no_think_models）</span>
+              <input name="no_think_models" placeholder="hy4flash, hy4flash-free">
+              <span class="hint">这些模型只认 reasoning_effort="no_think" 关闭思考（客户端传 off/none/disabled 也会自动翻译为 no_think）；清单外模型收到 no_think 会转回标准关闭。默认 hy4flash, hy4flash-free；留空恢复默认。保存即热生效</span></label>
             <label class="fld"><span class="lb">网关优先 / 客户端优先</span>
               <div class="radios">
                 <label><input type="radio" name="thinking_mode" value="client">

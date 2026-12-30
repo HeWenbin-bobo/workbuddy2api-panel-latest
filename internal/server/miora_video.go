@@ -43,6 +43,7 @@ func (h *Handler) videosMiora(w http.ResponseWriter, r *http.Request, req map[st
 	const maxSkips = 8
 	skips := 0
 	attempt := 0
+	slots := &mediaSlotGate{}
 
 	for {
 		if attempt >= videoAttempts || skips > maxSkips {
@@ -54,6 +55,13 @@ func (h *Handler) videosMiora(w http.ResponseWriter, r *http.Request, req map[st
 		videoCost := mioraVideoCostEstimate(req)
 		a, heldCredit := h.cfg.Pool.PickExcludingForRealmCostHold(tried, bare, realm, videoCost)
 		if a == nil {
+			if !slots.blocked {
+				slots.noteNoAccount(h.cfg.Pool, bare, realm, tried)
+			}
+			if slots.blocked && slots.sleepSlot(r.Context()) {
+				resetTried(tried)
+				continue
+			}
 			break
 		}
 		tried[a.UID] = true
@@ -157,9 +165,22 @@ func (h *Handler) videosMiora(w http.ResponseWriter, r *http.Request, req map[st
 				}
 			})
 		}
+		if !slots.acquire(h.cfg.Pool, a.UID, releaseHold) {
+			heldCredit = 0
+			delete(tried, a.UID)
+			catalogMissOnly = false
+			if slots.sleepSlot(r.Context()) {
+				continue
+			}
+			break
+		}
 		holdTimer = time.AfterFunc(videoTaskTTL, releaseHold)
 
-		task, err := h.cfg.Upstream.MioraVideoSubmitOnce(r.Context(), a, spec, plan)
+		task, err := func() (upstream.MioraTask, error) {
+			// 名额只覆盖视频提交阶段；拿到 task_id 后的轮询/等待不占用，避免饿死 chat。
+			defer h.cfg.Pool.Release(a.UID)
+			return h.cfg.Upstream.MioraVideoSubmitOnce(r.Context(), a, spec, plan)
+		}()
 		if err != nil {
 			releaseHold()
 			lastErr = err
@@ -211,7 +232,7 @@ func (h *Handler) videosMiora(w http.ResponseWriter, r *http.Request, req map[st
 				rejected := ue.Status >= 400 && ue.Status < 500 &&
 					ue.Status != http.StatusUnauthorized && ue.Status != http.StatusForbidden &&
 					ue.Status != http.StatusTooManyRequests && ue.Kind != upstream.ErrUpstreamBusy
-				if rejected || requestLevelFailFastKind(ue.Kind) {
+				if (rejected || requestLevelFailFastKind(ue.Kind)) && ue.Kind != upstream.ErrAccountFault {
 					status := ue.Status
 					if status < 400 {
 						status = http.StatusBadRequest
@@ -222,6 +243,16 @@ func (h *Handler) videosMiora(w http.ResponseWriter, r *http.Request, req map[st
 					return true
 				}
 				h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, modelID, ue)
+				if h.noteRestriction(a, ue.Kind, ue.RawBody()) {
+					stCode := ue.Status
+					if stCode < 400 {
+						stCode = http.StatusForbidden
+					}
+					st.status, st.outcome = stCode, "http_error"
+					log.Printf("videos miora model=%s %s: 命中 11140 账号限制，就地停手不换号", modelID, logfmt.UID8(a.UID))
+					writeOpenAIError(w, stCode, "upstream_error", ue.Msg)
+					return true
+				}
 				attempt++
 				if h.HoldsActive(acctRealm) {
 					st.status, st.outcome = http.StatusServiceUnavailable, "http_error"
@@ -311,6 +342,12 @@ func (h *Handler) videosMiora(w http.ResponseWriter, r *http.Request, req map[st
 		return true
 	}
 
+	if !submittedPhaseReached && slots.blocked && lastSubmitUE == nil {
+		st.status, st.outcome = http.StatusTooManyRequests, "http_error"
+		w.Header().Set("Retry-After", strconv.Itoa(poolBusyRetryAfterSec))
+		writeOpenAIError(w, http.StatusTooManyRequests, "pool_busy", "miora 候选账号在途名额占满，请稍后重试")
+		return true
+	}
 	// 域闸暂停导致的无号可选：直接回 503 + Retry-After，绝不回退 legacy。
 	if !submittedPhaseReached && (holdBlockedSeen || h.mioraAllCandidateDomainsHeld(realm)) {
 		st.status, st.outcome = http.StatusServiceUnavailable, "http_error"

@@ -317,6 +317,9 @@ func (h *Handler) probeOnce(ctx context.Context, realm, model string, body []byt
 			var ue *upstream.Error
 			if errors.As(err, &ue) {
 				h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, model, ue)
+				if h.noteRestriction(a, ue.Kind, ue.RawBody()) {
+					return nil, ue // 11140 就地停手，不再探测下一个号
+				}
 				// 请求级错误（11129 工具定义不合规、11128 内容拦截等）错在探测体本身，换号必然
 				// 同样被拒：再试两个号只是多打两次上游、多记两笔渠道拦截。
 				if _, ok := requestErrorCodes[ue.Kind]; ok {
@@ -366,6 +369,9 @@ func (h *Handler) searchText(ctx context.Context, realm, model, query string) (s
 			var ue *upstream.Error
 			if errors.As(err, &ue) {
 				h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, model, ue)
+				if h.noteRestriction(a, ue.Kind, ue.RawBody()) {
+					return "", nil, false // 11140 就地停手，不再换号检索
+				}
 			}
 			log.Printf("WARN: [messages] web_search %s: %v", logfmt.Label(a.UID, a.NicknameValue()), err)
 			continue

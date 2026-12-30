@@ -431,6 +431,16 @@ func (p *Pool) pickCost(tried map[string]bool, reqModel, realm string, cost floa
 	return e.a, holdFor(e)
 }
 
+// rateRealmForEntry 查模型倍率时使用的域：跨域合并选号（realm=""，如 miora 裸模型/缺省模型跨域选号）
+// 必须按候选账号自身域 e.a.Realm() 查倍率——与 requestCostEstimateLocked / modelFreeOf / state.go 同源，
+// 不能把空域键落到 CN 倍率表让 global 收费模型被当免费放行。
+func rateRealmForEntry(e *entry, realm string) string {
+	if realm == "" && e != nil && e.a != nil {
+		return e.a.Realm()
+	}
+	return realm
+}
+
 // floorBlockedForModel 积分保底拦截判定（pick 普通轮换与 PickByUIDForModel 粘性
 // 路径的单一事实来源）：floor>0 且账号触底（credits < floor）且该模型**收费**
 // 时为真。
@@ -459,7 +469,7 @@ func (p *Pool) floorBlockedForModel(e *entry, model string, now time.Time) bool 
 }
 
 // floorBlockedForRealmModel 同上，但带 realm 上下文（倍率按 (realm, 模型) 分桶，
-// 同名模型在 CN / global 两域倍率可不同）。realm 为空时按倍率表的空域键查。
+// 同名模型在 CN / global 两域倍率可不同）。realm 为空（跨域合并选号）时按账号自身域查倍率。
 func (p *Pool) floorBlockedForRealmModel(e *entry, model, realm string, now time.Time) bool {
 	if p.creditFloor <= 0 || model == "" || e.exactCredits()-e.creditsHeld >= float64(p.creditFloor) {
 		return false
@@ -476,7 +486,7 @@ func (p *Pool) floorBlockedForRealmModel(e *entry, model, realm string, now time
 	if p.modelRateOf == nil {
 		return false
 	}
-	rate := p.modelRateOf(realm, model)
+	rate := p.modelRateOf(rateRealmForEntry(e, realm), model)
 	if rate == "" {
 		return false // 目录未覆盖：未知，放行（见上方注释）
 	}
@@ -505,7 +515,7 @@ func (p *Pool) projectedFloorBlocked(e *entry, model, realm string, now time.Tim
 	if p.modelRateOf == nil {
 		return false
 	}
-	rate := p.modelRateOf(realm, model)
+	rate := p.modelRateOf(rateRealmForEntry(e, realm), model)
 	if rate == "" {
 		return false
 	}

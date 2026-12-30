@@ -604,6 +604,8 @@ type Config struct {
 		// （精确到域）或裸 "model"（两域共用）；值 "max"/"high"/…，或 "inherit"
 		// 表示不覆盖。解析时剔除空值与 inherit，键值统一转小写。
 		ModelDefaults map[string]string `json:"model_defaults,omitempty"`
+		// NoThinkModels 只认 reasoning_effort="no_think" 关思考的模型清单（默认 hy4flash / hy4flash-free）。
+		NoThinkModels []string `json:"no_think_models,omitempty"`
 	} `json:"thinking"`
 
 	Prompt struct {

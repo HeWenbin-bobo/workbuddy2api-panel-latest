@@ -111,9 +111,11 @@ func (c *Client) SetDeviceTokenMaxAge(d time.Duration) {
 }
 
 // v3 令牌外层明文结构（社区拆解 + 官方令牌签发样本核对，格式规范非代码复制）：
-//   形如 "v3:<base64 首段>[#...]"，取首个 '#' 之前的部分按标准 base64 解码：
-//   - 首字节 0x00（在线签发）：第 1..8 字节为大端 uint64 Unix 毫秒签发时刻（issuedAt）；
-//   - 首字节 0x01（离线降级载荷）：解码总长 >= 273（1 模式字节 + 256 RSA 密文块 + 16 载荷）视为离线降级票。
+//
+//	形如 "v3:<base64 首段>[#...]"，取首个 '#' 之前的部分按标准 base64 解码：
+//	- 首字节 0x00（在线签发）：第 1..8 字节为大端 uint64 Unix 毫秒签发时刻（issuedAt）；
+//	- 首字节 0x01（离线降级载荷）：解码总长 >= 273（1 模式字节 + 256 RSA 密文块 + 16 载荷）视为离线降级票。
+//
 // 时间戳区间限定在 [2020-01-01, 2100-01-01)：防测试串/脏数据解出小正整数（如 1970 年）被误判超龄永停。
 const (
 	v3MinValidTimestampMs int64 = 1577836800000 // 2020-01-01 00:00:00 UTC
@@ -461,6 +463,11 @@ func (c *Client) resolveDeviceTokenDetail(a *auth.Auth) (tok, source, reason str
 	if c.linuxClientFor(a) {
 		return "", "linux_platform", "出站客户端平台为 Linux 实验身份（upstream.client_platform=linux）：官方 Linux 客户端无 turing-sdk，不发 X-Device-Token、改发 X-Device-Token-Error"
 	}
+	// 静态 API Key 账号（ck_/pt_）按密钥自身鉴权，不是桌面 OAuth 设备会话：挂全局/目录设备令牌
+	// 只会制造「API Key 身份 + 别人桌面指纹」的关联信号（DingTom e9fd35a 同口径，MIT）。
+	if a != nil && a.IsAPIKey() {
+		return "", "api_key", "静态 API Key 账号按密钥自身鉴权（非桌面 OAuth 会话），不发送 X-Device-Token"
+	}
 	cfgTok, cfgFile, intl := c.deviceTokenConfig()
 	if a != nil && a.IsGlobal() && !intl {
 		return "", "intl_disabled", "国际版（global）默认不发送 X-Device-Token（upstream.device_token_intl=false，防多号共用设备令牌被关联）"
@@ -781,7 +788,7 @@ func (c *Client) ExplainDeviceToken(a *auth.Auth) DeviceTokenAccountInfo {
 		Source:  source,
 		Reason:  reason,
 		Ready:   tok != "",
-		Allowed: source != "intl_disabled" && source != "linux_platform",
+		Allowed: source != "intl_disabled" && source != "linux_platform" && source != "api_key",
 	}
 	if a != nil {
 		info.UID = a.UID

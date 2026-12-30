@@ -242,6 +242,9 @@ func prepareBodyOptSessBudget(src []byte, sanitize, brandGlobal bool, efforts ma
 	// 晚一步就会被 injectThinking 写成 thinking.type=disabled 并删掉档位。
 	// client_priority=true 时这里只在「客户端没发档位」时补默认档。
 	policyEffort := applyEffortPolicy(obj, modelName, efforts[modelName], policy, realm)
+	// no_think 协议翻译：在 applyEffortPolicy 之后（override_scope=all 改写正档时不触发）、
+	// injectThinking/normalizeReasoningEffort 之前（normalize 对未知的 no_think 原样保留不删）。
+	translateThinkingOff(obj, modelName, policy)
 	// DeepSeek 思维链开关（见 thinking.go）：注入 thinking.type=enabled + 缺档补默认档。
 	// 先于 normalizeReasoningEffort 执行：补入的默认档也要走既有降级管线，
 	// 模型不支持默认档时自动落到 ≤ 默认档的最高支持档（不出站不合规档位）。
@@ -280,6 +283,8 @@ func prepareBodyOptSessBudget(src []byte, sanitize, brandGlobal bool, efforts ma
 	if msgs, ok := obj["messages"].([]any); ok {
 		guardEmptyTextParts(msgs)
 	}
+	// kimi-k3.1-pro 纯工具 assistant 空 content 必撞 11133：补单空格（Anthropic 适配器纯 tool_use 也产 ""）。
+	fixKimiK31ProToolContent(obj, modelName)
 	// 会话轮级字段（issue #51）：本轮已解析好的 map 就地补，与本函数的序列化合并；
 	// 旧实现是在 prepared body 上再 Unmarshal+Marshal 一次（100~500KB 的整树往返）。
 	injectConversationFieldsObj(obj, convReqID, traceID)

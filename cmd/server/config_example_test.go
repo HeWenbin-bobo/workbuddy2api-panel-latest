@@ -104,6 +104,10 @@ func TestConfigExampleIsValid(t *testing.T) {
 		!strings.Contains(string(raw), `"miora_default_video_model"`) {
 		t.Error("upstream.miora_default_image_model / miora_default_video_model 示例键必须存在（空串 = 跟随上游 default_model）")
 	}
+	if c.Thinking.NoThinkModels == nil || len(c.Thinking.NoThinkModels) == 0 ||
+		!strings.Contains(string(raw), `"no_think_models"`) {
+		t.Error("thinking.no_think_models 示例键必须显式为非空数组（默认 hy4flash / hy4flash-free）")
+	}
 	if c.Upstream.MioraImageTimeoutSeconds != 180 {
 		t.Errorf("upstream.miora_image_timeout_seconds 示例值应为 180，得到 %d", c.Upstream.MioraImageTimeoutSeconds)
 	}

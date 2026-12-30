@@ -200,7 +200,7 @@ func (c *Client) Transcribe(ctx context.Context, a *auth.Auth, filename, content
 	if env.Code != 0 {
 		// 把业务码按 CodeMarker 认的形态一起交给 Classify：有些码（15053）只能靠码本身判。
 		mark := fmt.Sprintf(`"code":%d %s`, env.Code, env.Msg)
-		return "", &Error{Kind: Classify(resp.StatusCode, mark), Status: resp.StatusCode,
+		return "", &Error{Kind: Classify(resp.StatusCode, mark), Status: resp.StatusCode, Raw: mark,
 			Msg: fmt.Sprintf("asr code=%d msg=%s", env.Code, truncate(env.Msg, 160))}
 	}
 	return env.Text, nil
@@ -212,5 +212,5 @@ func upstreamError(status int, raw []byte) error {
 	if kind == ErrNone {
 		kind = ErrClient
 	}
-	return &Error{Kind: kind, Status: status, Msg: truncate(string(raw), 200)}
+	return &Error{Kind: kind, Status: status, Msg: truncate(string(raw), 200), Raw: string(raw)}
 }

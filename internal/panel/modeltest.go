@@ -29,9 +29,22 @@ func (p *Panel) modelTest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.UID, req.Model = strings.TrimSpace(req.UID), strings.TrimSpace(req.Model)
-	if req.UID == "" || req.Model == "" {
-		writeErr(w, http.StatusBadRequest, "uid 与 model 都必填")
+	if req.Model == "" {
+		writeErr(w, http.StatusBadRequest, "model 必填")
 		return
+	}
+	autoPicked := false
+	if req.UID == "" {
+		// 未点名 uid（用户在下拉选「自动选号」）：按模型域与选号权重挑一个健康账号。
+		// 仅面板手动点击触发，不做后台批量自动测；Pick 会刷新选中号 lastUsed，注释如实说明。
+		wantRealmOnly, bareOnly := upstream.SplitRealmPrefix(req.Model)
+		acct := p.cfg.Pool.PickExcludingForRealm(nil, bareOnly, wantRealmOnly)
+		if acct == nil {
+			writeErr(w, http.StatusServiceUnavailable, "当前没有可用于自动测试的健康账号，请手动指定账号")
+			return
+		}
+		req.UID = acct.UID
+		autoPicked = true
 	}
 	if p.cfg.Scheduler == nil {
 		writeErr(w, http.StatusNotImplemented, "调度器未接入，无法发测试请求")
@@ -52,6 +65,7 @@ func (p *Panel) modelTest(w http.ResponseWriter, r *http.Request) {
 	res := p.cfg.Scheduler.ProbeModel(r.Context(), req.UID, bare)
 	resp := map[string]any{
 		"uid":           req.UID,
+		"auto_picked":   autoPicked,
 		"model":         req.Model,
 		"bare":          bare,
 		"account_realm": acctRealm,

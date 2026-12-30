@@ -11,8 +11,10 @@
 package panel
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"math"
@@ -327,6 +329,10 @@ type loginSession struct {
 	// proxyRegion 加号时用户选了「固定地区」：落盘为 region 绑定，节点故障时
 	// 只在本地区内自动换节点。
 	proxyRegion string
+	// deviceToken 登录发起时解析一次缓存的设备令牌：auth/state、auth/token、login/account
+	// 与落盘 a.DeviceToken 四腿必须带同一枚令牌——若每腿重新解析，feeder 轮换间隙会出现
+	// 「state 绑令牌 A、token 用令牌 B」的身份错配（hub PR #290 同类教训，MIT；不借其它号令牌）。
+	deviceToken string
 	// processing 该 state 正在落盘（含签到/余额校验等副作用）。前端每 3s 轮询，而成功
 	// 分支的副作用可能耗时数秒：没有这个闸门，第二个并发 poll 会把整段流程再跑一遍。
 	processing bool
@@ -2502,24 +2508,24 @@ func (p *Panel) modelFallbackSnapshot() map[string]string {
 	return p.cfg.ModelFallback()
 }
 
-// accountProbeBan 探测被封禁账号在上游是否已解封（**只读**，不改池状态）。
+// accountProbeBan 探测被封禁账号在上游是否已解封（**只读**，不改池状态、不 revive、不参与选号）。
 //
-// 为什么需要（用户需求）：账号被 11140「账号存在异常行为」判死后，唯一的确认方式
-// 是反复 revive —— 但每次 revive 都会让账号重新参与选号、立刻再撞 11140，
-// 反复触发可能加重上游风控判定。需要一个「不惊动它」的问法。
+// 为什么默认不能只查余额（上游 issue #467 真机实测推翻旧假设，2026-12-30）：
 //
-// 用什么探：UserResource（余额查询）是最轻的只读端点，且 11140 会在这里原样返回
-// （上游 auth/auth_forbidden 在 billing 侧同样生效）。不用 chat —— 那会占在途、
-// 记连败、可能被计入风控。
+//	旧注释假设「11140 会在余额查询 UserResource 原样返回」，但实测 7 个被 11140 封禁的号
+//	在 UserResource 全部返回 200（余额接口不体现该业务封禁），据此报「已解封」并 revive 后，
+//	chat 请求一到 2 秒内 7 个号再次全部 11140 —— 典型的「余额 200 假绿」。
 //
-// 判据：
-//   - 200            → 已解封（可以 revive 了）
-//   - 11140/封禁类   → 仍被封（继续等）
-//   - 401/session    → 不是封禁问题，是登录失效（该重登）
-//   - 其它           → 无结论（网络/限流等，稍后再试）
-//
-// 不写任何池状态：探测是观测行为，不该改变账号的可用性判断 —— 否则运维点一下
-// 探活就把号放回池子，等于变相 revive。
+// 因此分两级（判据与文案唯一权威在本函数，面板直接展示 advice）：
+//   - 默认（轻量余额探测，不花积分）：只判断「登录态/余额接口是否正常」。
+//     200 → verdict="billing_ok"（余额接口正常，**不等于** 11140 业务封禁已解除）；
+//     11140 → still_banned；401 → VerifySessionByRefresh 求证区分 blocked/session_dead。
+//   - ?deep=1（业务探活，用户确认后才由面板触发）：用生产 ChatStreamContext 同一套出站头向
+//     该账号发一次极简流式 chat（max_tokens=1、读首块流数据即关闭、25s 超时），不改池状态：
+//     · 拿到正常流字节              → verdict="lifted"（业务探活确实打通，才可考虑解冻）
+//     · IsAccountRestriction 命中   → verdict="still_banned"（11140 仍在）
+//     · 401/会话失效经 refresh 求证 → blocked（会话活但被拦）或 session_dead（该重登）
+//     · 其它（限流/超时/网络/模型不可用）→ inconclusive（绝不把异常当解封）
 func (p *Panel) accountProbeBan(w http.ResponseWriter, r *http.Request) {
 	uid := r.PathValue("uid")
 	st, ok := p.cfg.Pool.Status(uid)
@@ -2532,6 +2538,7 @@ func (p *Panel) accountProbeBan(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "account credentials not found")
 		return
 	}
+	deep := r.URL.Query().Get("deep") == "1" || r.URL.Query().Get("deep") == "true"
 	resp := map[string]any{
 		"ok":           true,
 		"uid":          uid,
@@ -2539,26 +2546,29 @@ func (p *Panel) accountProbeBan(w http.ResponseWriter, r *http.Request) {
 		"was_disabled": st.Disabled,
 		"was_reason":   st.DisabledReason,
 		"probed_at":    time.Now().Format(time.RFC3339),
+		"probe_scope":  "billing",
 	}
 	if p.cfg.Upstream == nil {
 		resp["verdict"] = "unknown"
 		resp["detail"] = "upstream client not configured"
+		resp["advice"] = "无法探测：上游客户端未配置"
 		writeJSON(w, http.StatusOK, resp)
 		return
 	}
+	if deep {
+		p.probeBanByChat(r.Context(), a, uid, strings.TrimSpace(r.URL.Query().Get("model")), resp)
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+
 	_, _, err := p.cfg.Upstream.UserResource(a)
-	// 302/401 的求证与 chat 路径同一套逻辑（见 server/handler.go 的网关 401 分支）：
-	// 网关 401 的响应体是 APISIX 的 HTML 页，**封禁（11140）与登录失效看起来完全一样**，
-	// 单看 401 分不出来。refresh 才是权威判词：refresh 成功 = 会话仍活（那 401 就是
-	// 风控拦截，含 11140 封禁）；refresh 被明确拒绝 = 登录态真失效。
-	// 网关 401 的求证与 chat 路径同一套判据（upstream.VerifySessionByRefresh）：
-	// 封禁（11140）与登录失效的响应体都是 APISIX HTML 页，单看 401 分不出来。
+	// 网关 401 的响应体是 APISIX 的 HTML 页，**封禁与登录失效看起来一样**，refresh 才是权威判词。
 	if err != nil && isSessionDeadErr(err) {
 		switch p.cfg.Upstream.VerifySessionByRefresh(a) {
 		case upstream.VerifyAlive:
 			resp["verdict"] = "blocked"
 			resp["detail"] = err.Error()
-			resp["advice"] = "会话仍有效，但请求被上游风控拦截（可能仍是 11140 封禁）—— 继续观察，勿反复 revive"
+			resp["advice"] = "会话仍有效，但余额请求被上游拦截（可能仍是 11140 风控）—— 继续观察，勿反复 revive"
 			log.Printf("panel: probe_ban uid=%s → 被拦截但会话有效（refresh ok）", uid)
 			writeJSON(w, http.StatusOK, resp)
 			return
@@ -2574,13 +2584,14 @@ func (p *Panel) accountProbeBan(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case err == nil:
-		resp["verdict"] = "lifted"
-		resp["advice"] = "上游已解封，可以点「解冻」恢复使用"
-		log.Printf("panel: probe_ban uid=%s → 已解封", uid)
+		// 不谎报「已解封」：余额接口 200 不能证明 11140 业务封禁已解除（#467 实测证伪）。
+		resp["verdict"] = "billing_ok"
+		resp["advice"] = "余额接口正常（登录态有效），但 11140 业务封禁在余额接口可能不体现——这不代表已解封。如需确认，请执行最小业务探活确认后再点「解冻」"
+		log.Printf("panel: probe_ban uid=%s → 余额接口正常（未做业务探活，不判解封）", uid)
 	case isAccountFaultErr(err):
 		resp["verdict"] = "still_banned"
 		resp["detail"] = err.Error()
-		resp["advice"] = "仍被封禁，继续等待；勿反复 revive（可能加重风控）"
+		resp["advice"] = "余额探测仍被封禁（命中账号风控限制），继续等待；勿反复 revive（可能加重风控）"
 		log.Printf("panel: probe_ban uid=%s → 仍被封", uid)
 	case isSessionDeadErr(err):
 		resp["verdict"] = "session_dead"
@@ -2594,6 +2605,91 @@ func (p *Panel) accountProbeBan(w http.ResponseWriter, r *http.Request) {
 		log.Printf("panel: probe_ban uid=%s → 无结论: %v", uid, err)
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// probeBanByChat 执行一次最小业务探活（生产 chat 出站头，不改任何池状态），把判词写进 resp。
+func (p *Panel) probeBanByChat(parent context.Context, a *auth.Auth, uid, model string, resp map[string]any) {
+	resp["probe_scope"] = "chat"
+	ctx, cancel := context.WithTimeout(parent, 25*time.Second)
+	defer cancel()
+
+	if model == "" {
+		model = "glm-5.2"
+	}
+	body, _ := json.Marshal(map[string]any{
+		"model":      model,
+		"messages":   []map[string]any{{"role": "user", "content": "ping"}},
+		"max_tokens": 1,
+		"stream":     true,
+	})
+	rc, status, respBody, err := p.cfg.Upstream.ChatStreamContext(ctx, a, body, "", upstream.ChatMeta{AgentType: upstream.AgentTypeAuxiliary}, nil)
+	if rc != nil {
+		defer rc.Close()
+	}
+
+	if err != nil || status >= 400 || rc == nil {
+		rawText := string(respBody)
+		if rawText == "" && err != nil {
+			rawText = err.Error()
+		}
+		resp["detail"] = clipTextLocal(rawText, 200)
+		switch {
+		case upstream.IsAccountRestriction(rawText):
+			resp["verdict"] = "still_banned"
+			resp["advice"] = "最小业务探活仍返回 11140 账号限制：业务封禁未解除，继续等待、勿 revive"
+			log.Printf("panel: probe_ban uid=%s (deep chat) → 仍 11140 封禁", uid)
+			return
+		case status == http.StatusUnauthorized || (err != nil && isSessionDeadErr(err)) || upstream.Classify(status, rawText) == upstream.ErrSessionDead:
+			switch p.cfg.Upstream.VerifySessionByRefresh(a) {
+			case upstream.VerifyAlive:
+				resp["verdict"] = "blocked"
+				resp["advice"] = "业务探活被拦截但 refresh 会话仍有效（风控拦截未解除），继续观察、勿 revive"
+				return
+			case upstream.VerifyInconclusive:
+				resp["verdict"] = "inconclusive"
+				resp["advice"] = "业务探活返回 401，refresh 未给出明确判词（网络/限流等），稍后再试"
+				return
+			}
+			resp["verdict"] = "session_dead"
+			resp["advice"] = "不是封禁问题，是登录态失效（refresh 判死）—— 需重新登录"
+			return
+		default:
+			// 限流、超时、网络错误、探活模型不可用都不是「解封」的证据：宁判未知不误报。
+			resp["verdict"] = "inconclusive"
+			resp["advice"] = "业务探活未得出解封结论（可能是限流/超时/网络问题或探活模型不可用），不能据此认定已解封，稍后再试"
+			log.Printf("panel: probe_ban uid=%s (deep chat) → 无结论 status=%d err=%v", uid, status, err)
+			return
+		}
+	}
+
+	// 流已建立且首帧未报错：读第一块数据确认上游真的在出流（非空响应），随后立即关闭，不等完整回复。
+	buf := make([]byte, 4096)
+	n, rerr := rc.Read(buf)
+	if n > 0 {
+		chunk := string(buf[:n])
+		if upstream.IsAccountRestriction(chunk) || upstream.Classify(http.StatusOK, chunk) == upstream.ErrAccountFault {
+			resp["verdict"] = "still_banned"
+			resp["detail"] = clipTextLocal(chunk, 200)
+			resp["advice"] = "业务探活流内仍返回账号风控限制，封禁未解除，继续等待"
+			return
+		}
+		resp["verdict"] = "lifted"
+		resp["advice"] = "最小业务探活（chat）已成功返回内容，业务封禁已解除，可以点「解冻」恢复使用"
+		log.Printf("panel: probe_ban uid=%s (deep chat) → 业务探活通过，可解冻", uid)
+		return
+	}
+	resp["verdict"] = "inconclusive"
+	resp["detail"] = fmt.Sprint(rerr)
+	resp["advice"] = "业务探活连接已建立但未读到响应内容（超时或空流），不能据此认定已解封，稍后再试"
+}
+
+func clipTextLocal(s string, n int) string {
+	s = strings.TrimSpace(s)
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n])
 }
 
 // isAccountFaultErr 判断错误是否为账号级封禁/风控（11140 request illegal 等）。

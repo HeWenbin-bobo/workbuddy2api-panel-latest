@@ -220,6 +220,9 @@ func (h *Handler) embeddings(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, "", ue)
+			if h.noteRestriction(a, ue.Kind, ue.RawBody()) {
+				break // 11140 就地停手不换号，计入域连坐
+			}
 			// 请求级错误（参数/内容/模型权限）：换号必然同样被拒，fail-fast 保住池子。
 			if requestLevelFailFastKind(ue.Kind) {
 				status := ue.Status

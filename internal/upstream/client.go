@@ -122,6 +122,21 @@ type Error struct {
 	// Bare500 无业务码的裸 HTTP 500（body 非 JSON 信封或缺 code/0）：
 	// 网关/会话侧瞬时不可用，不是账号的错——调用方只换号不罚号（hub 5c004c91d）。
 	Bare500 bool
+	// Raw 未截断的上游原始响应体（部分轻量构造点未填时为空）。只供 11140 等
+	// 「业务码 + 文案」联合判据读取，不参与 Error() 打印——Msg 是格式化并截断到
+	// 160~200 字符的摘要，拿它跑 has11140/IsAccountRestriction 会因截断或缺 JSON code 漏判。
+	Raw string
+}
+
+// RawBody 返回用于判据的原始响应体；构造点未填 Raw 时回落 Msg。
+func (e *Error) RawBody() string {
+	if e == nil {
+		return ""
+	}
+	if e.Raw != "" {
+		return e.Raw
+	}
+	return e.Msg
 }
 
 func (e *Error) Error() string {
@@ -166,6 +181,11 @@ const sessionDeadOfflineMsg = "Offline user session not found"
 //   - HTTP 401 响应体内的 12153；
 //   - "12153:" 或 "code=12153"（消息内嵌码 / 格式化错误串）形态。
 func isSessionDeadBody(status int, body string) bool {
+	// HTTP 408（请求超时）的响应体可能是代理/网关携带的旧认证错误信封或缓存错误页，
+	// 不作为当前会话失效证据（借鉴 ithtelab/workbuddy-manager #626 0116 契约，MIT）。
+	if status == http.StatusRequestTimeout {
+		return false
+	}
 	if !strings.Contains(body, "12153") {
 		return strings.Contains(body, sessionDeadOfflineMsg)
 	}
@@ -870,6 +890,12 @@ func Classify(status int, body string) ErrKind {
 	if IsModelBlocked(status, body) {
 		return ErrModelBlocked
 	}
+	// 11166「模型已下线」（code 11166 + "is offline since"，上游 /v3/config 仍列出的下架模型，
+	// msg 自带 (replacement: ...) 替代模型）：归 ErrModelMissing 按请求级模型不可用处理，
+	// 不换号喂连败、不伪装成 503 诱导客户端死循环（MIT magpie-community/plugins OFFLINE_CODE）。
+	if hasBusinessCode(body, "11166") && strings.Contains(strings.ToLower(body), "is offline since") {
+		return ErrModelMissing
+	}
 	// 402：真正的计费余额耗尽状态码，最严、最不可自愈，最先判。
 	if status == http.StatusPaymentRequired {
 		return ErrHardCredit
@@ -880,6 +906,11 @@ func Classify(status int, body string) ErrKind {
 	// sessionDead——此层 marker 是精确词，比限流层的大范围子串更具体，具体优先于宽泛）。
 	if isSessionDeadBody(status, body) {
 		return ErrSessionDead
+	}
+	// 推理签名拒绝（11159 / thinking_signature_invalid）：会话历史与当前签名绑定冲突，换任何号同历史
+	// 都会同样被拒。归请求级 ErrBadParams（不喂连败、不轮转、chat 侧直接 400 透传原文，不触发 11133 盲重试）。
+	if IsBadSignatureBody(body) {
+		return ErrBadParams
 	}
 	// 11140 的第二种形态（账号风控限制文书）：必须先于 accountFaultMarkers——它不带
 	// "request illegal" 字样，落下去会一路滑到通用 4xx 兜底（ErrClient，只换号不罚号），
@@ -1103,9 +1134,10 @@ type Client struct {
 	//   refreshing 同一个 refresh token 的在途刷新（并发调用共享结果）；
 	//   renewed    刷新成功后 60 秒内的结果（拿着旧 RT 的后来者直接复用，不再花一次 RT）。
 	// 网络 I/O 不在这把锁内；锁序固定为 refreshMu → a.mu，任何路径不得反向。
-	refreshMu  sync.Mutex
-	refreshing map[string]*refreshCall
-	renewed    map[string]*refreshResult
+	refreshMu     sync.Mutex
+	refreshFailed map[string]refreshFailEntry
+	refreshing    map[string]*refreshCall
+	renewed       map[string]*refreshResult
 
 	// imageMu/imageModels 出图模型旁路留存（见 images.go）：目录按 tag 剔掉它们后
 	// 在此留存，供 /v1/models 单列。按 realm 分桶。
@@ -1781,6 +1813,7 @@ func (c *Client) doJSONRaw(req *http.Request, a *auth.Auth) (apiEnvelope, []byte
 			msg += " (WWW-Authenticate: " + truncate(ch, 160) + ")"
 		}
 		return env, raw, &Error{Kind: kind, Status: resp.StatusCode, Msg: msg,
+			Raw:     string(raw),
 			Bare500: kind == ErrServer && resp.StatusCode == http.StatusInternalServerError && !HasAnyBusinessCode(string(raw))}
 	}
 	if err := json.Unmarshal(raw, &env); err != nil {
@@ -1791,7 +1824,7 @@ func (c *Client) doJSONRaw(req *http.Request, a *auth.Auth) (apiEnvelope, []byte
 		if kind == ErrNone {
 			kind = ErrClient
 		}
-		return env, raw, &Error{Kind: kind, Status: resp.StatusCode, Msg: fmt.Sprintf("code=%d msg=%s", env.Code, truncate(env.Msg, 160))}
+		return env, raw, &Error{Kind: kind, Status: resp.StatusCode, Msg: fmt.Sprintf("code=%d msg=%s", env.Code, truncate(env.Msg, 160)), Raw: string(raw)}
 	}
 	return env, raw, nil
 }
@@ -1933,6 +1966,17 @@ func (c *Client) VerifySessionAlive(a *auth.Auth) error {
 	return c.refresh(a, 0, true)
 }
 
+// preRefreshDeadBackoff 预刷新（RefreshTokenIfNeeded，force=false）对已判死 RT 的失败退避窗口。
+// 与 scheduler 的 authHealBackoff 对齐：RT 已死但 AT 未过期的号，若每条 chat 前都重刷一次注定 12153 的 RT，
+// 一天会向已吊销令牌端点白送数千次请求（持续制造风控噪声并拖慢首字延迟）。只缓存 session dead，
+// 不缓存瞬时 5xx/网络错/429；force=true（RefreshToken / VerifySessionByRefresh）绝不读写它，防缓存判死喂 hold401。
+const preRefreshDeadBackoff = 30 * time.Minute
+
+type refreshFailEntry struct {
+	at  time.Time
+	err error
+}
+
 func (c *Client) RefreshTokenIfNeeded(a *auth.Auth, within time.Duration) error {
 	if !a.NeedsRefresh(within) {
 		return nil
@@ -1986,6 +2030,18 @@ func (c *Client) refresh(a *auth.Auth, within time.Duration, force bool) error {
 			return c.applyRefresh(a, r, atBefore, rtSnapshot)
 		}
 	}
+	if !force {
+		if rf, ok := c.refreshFailed[key]; ok {
+			if time.Since(rf.at) < preRefreshDeadBackoff {
+				errCopy := rf.err
+				c.refreshMu.Unlock()
+				log.Printf("INFO: [upstream] refresh %s: 预刷新判死退避生效（剩余 %s），不重复打上游 refresh，沿用现有 AT", logfmt.Label(a.UID, a.NicknameValue()), (preRefreshDeadBackoff - time.Since(rf.at)).Round(time.Second))
+				// 复用 applyRefresh 的并发保护：若其他请求已刷新写回新 AT/RT，返回 nil 用新令牌。
+				return c.applyRefresh(a, &refreshResult{err: errCopy}, atBefore, rtSnapshot)
+			}
+			delete(c.refreshFailed, key)
+		}
+	}
 	call := &refreshCall{done: make(chan struct{})}
 	c.refreshing[key] = call
 	c.refreshMu.Unlock()
@@ -2000,6 +2056,19 @@ func (c *Client) refresh(a *auth.Auth, within time.Duration, force bool) error {
 			if res != nil && res.err == nil {
 				c.renewed[key] = res
 				c.sweepRenewedLocked()
+			} else if !force && res != nil && res.err != nil && isSessionDeadErr(res.err) {
+				if c.refreshFailed == nil {
+					c.refreshFailed = make(map[string]refreshFailEntry)
+				}
+				c.refreshFailed[key] = refreshFailEntry{at: time.Now(), err: res.err}
+				if len(c.refreshFailed) > 64 {
+					cutoff := time.Now().Add(-preRefreshDeadBackoff)
+					for k, v := range c.refreshFailed {
+						if v.at.Before(cutoff) {
+							delete(c.refreshFailed, k)
+						}
+					}
+				}
 			}
 			c.refreshMu.Unlock()
 			close(call.done)
@@ -2027,6 +2096,10 @@ func (c *Client) refresh(a *auth.Auth, within time.Duration, force bool) error {
 	// 等待方醒来后若立刻拿新状态发起下一次刷新或读 RT，不会看到「leader 已 finish
 	// 但共享账号还没写回」的空窗，从而重复使用已轮换的旧刷新凭据。写回期间不持有 refreshMu。
 	err := c.applyRefresh(a, res, atBefore, rtSnapshot)
+	if err != nil && res != nil && res.err == nil {
+		// 例：身份串号守卫拒绝写回——同步进 res.err，防 finish 把未写入账号的回执缓存进 renewed。
+		res.err = err
+	}
 	if err == nil && res != nil && res.err == nil && a.AccessTokenValue() == res.accessToken {
 		c.persistRefreshed(a, res)
 	}
@@ -2091,6 +2164,14 @@ func adoptNewerTokensFromDisk(a *auth.Auth) bool {
 
 // doRefresh 只做网络刷新，不写回。调用方已保证同一 RT 只有它一个 leader。
 func (c *Client) doRefresh(a *auth.Auth, rtSnapshot string) *refreshResult {
+	res := c.doRefreshInner(a, rtSnapshot)
+	if res != nil && res.err != nil {
+		res.err = classifyRefreshFailure(res.err)
+	}
+	return res
+}
+
+func (c *Client) doRefreshInner(a *auth.Auth, rtSnapshot string) *refreshResult {
 	endpoint := c.chatBase(a) + "/v2/plugin/auth/token/refresh"
 	ctx, cancel := context.WithTimeout(context.Background(), refreshIOTimeout)
 	defer cancel()
@@ -2229,6 +2310,17 @@ func (c *Client) applyRefresh(a *auth.Auth, r *refreshResult, atBefore, rtSnapsh
 		}
 		return r.err
 	}
+	// 身份一致性守卫（hub PR #282，MIT）：refresh 偶发返回另一身份账号的 AT（JWT sub 非本号 UID）时
+	// 拒绝写回，返回普通 error（非 ErrSessionDead，VerifySessionByRefresh 归为 VerifyInconclusive，
+	// 不触发 hold401 域级连坐与自动禁用）。sub 解不出（测试桩/非标准 JWT）保持原行为放行。
+	if sub := auth.SubjectOfToken(r.accessToken); sub != "" {
+		a.Lock()
+		uid := a.UID
+		a.Unlock()
+		if uid != "" && sub != uid {
+			return fmt.Errorf("refresh identity mismatch: token subject does not match account uid (acct=%s)", logfmt.UID8(uid))
+		}
+	}
 	a.Lock()
 	defer a.Unlock()
 	if a.AccessToken != atBefore && a.RefreshToken != rtSnapshot {
@@ -2344,6 +2436,7 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 		}
 		return status == http.StatusBadRequest && (Classify(status, raw) == ErrContentBlocked || IsAdvisoryBlock(raw))
 	}
+	var edgeResetProbeTried bool
 	sendOnce := func(path string, outBody []byte, gzipped bool) (io.ReadCloser, int, []byte, error) {
 		endpoint := c.chatBase(a) + path
 		// 最多 2 次尝试：attempt=0 若复用了服务端已半闭的空闲连接并在未收首字节前失败，
@@ -2417,6 +2510,24 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 					log.Printf("WARN: [upstream] chat_stream acct=%s: 复用空闲连接写/读失败（reused 陈旧连接），清池换新连接原地重拨一次", logfmt.Label(a.UID, a.NicknameValue()))
 					continue
 				}
+				// >2 MiB 线上大包在首字节前被 TCP 重置（APISIX 对失效 token 不等读完请求体直接 RST）：
+				// 与普通网络抖动外观一致，若直接换号会把数 MB 大包挨个发给下一个号连撞风控（hub #285 / #47）。
+				// 放在 stale reused conn 重拨之后；单次请求最多做一次 5s 只读余额探针（走账号代理路由），
+				// 余额也明确 401 才升级为标准 401 交上层 VerifySessionByRefresh 求证与 hold401 闭环；非 401 保持原网络错语义。
+				if !edgeResetProbeTried && len(outBody) > 2<<20 && !gotFirstByte.Load() && ctx.Err() == nil &&
+					!hdrFired.Load() && isEdgeResetTransportErr(err) {
+					edgeResetProbeTried = true
+					_, pRaw, pErr := c.billingJSONRaw(a, http.MethodPost, billingSummaryPath, map[string]any{})
+					var pue *Error
+					if pErr != nil && errors.As(pErr, &pue) && pue.Status == http.StatusUnauthorized {
+						if len(pRaw) == 0 {
+							pRaw = []byte(pue.RawBody())
+						}
+						kind := Classify(http.StatusUnauthorized, string(pRaw))
+						log.Printf("WARN: [upstream] chat_stream acct=%s: 大包（%dB）首字节前被边缘重置，只读余额探针同回 401（kind=%v），按标准 401 交上层求证", logfmt.Label(a.UID, a.NicknameValue()), len(outBody), kind)
+						return nil, http.StatusUnauthorized, pRaw, &Error{Kind: kind, Status: http.StatusUnauthorized, Msg: truncate(string(pRaw), 200), Raw: string(pRaw)}
+					}
+				}
 				log.Printf("ERR: [upstream] chat_stream acct=%s: transport error: %v", logfmt.Label(a.UID, a.NicknameValue()), err)
 				return nil, 0, nil, err
 			}
@@ -2434,12 +2545,18 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 				// 这一行是排查「上游到底回了什么」的唯一入口，截断长度不能太短：
 				// 1024 能把业务码、文案、retry_policy 与 requestId 一起带出来，又不至于把日志冲成一片。
 				// Error.Msg 仍按 200 截断——那条会透传给客户端，不跟着放大。
-				log.Printf("WARN: [upstream] chat_stream acct=%s: upstream %d %s body=%s",
-					logfmt.Label(a.UID, a.NicknameValue()), resp.StatusCode, kind, truncate(string(raw), 1024))
+				// openresty 401/吊销常只回 HTML 空壳，区分 revoked / token expired 的线索在
+				// WWW-Authenticate 质询头（不是凭据本体；截 160 字符，与 doJSONRaw 一致）。
+				logLine := "body=" + truncate(string(raw), 1024)
+				if ch := strings.TrimSpace(resp.Header.Get("WWW-Authenticate")); ch != "" {
+					logLine += " (WWW-Authenticate: " + truncate(ch, 160) + ")"
+				}
+				log.Printf("WARN: [upstream] chat_stream acct=%s: upstream %d %s %s",
+					logfmt.Label(a.UID, a.NicknameValue()), resp.StatusCode, kind, logLine)
 				if kind == ErrNone {
 					return nil, resp.StatusCode, raw, nil
 				}
-				ue := &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200),
+				ue := &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200), Raw: string(raw),
 					Bare500: kind == ErrServer && resp.StatusCode == http.StatusInternalServerError && !HasAnyBusinessCode(string(raw))}
 				if d, ok := ParseRetryAfter(resp.Header); ok {
 					ue.RetryAfter = d
@@ -2714,6 +2831,12 @@ func (c *Client) FetchModels(a *auth.Auth) ([]ModelInfo, error) {
 		degradedWarnOnce("fetch-models/enterprise", "WARN: [upstream] fetch models: enterprise endpoint failed (v3/config only): %v", enterprise.err)
 	}
 	out := mergeModelInfos(v3.infos, enterprise.infos)
+	// CN 企业号 custom:* 自定义模型只在企业作用域独立端点下发（dsh-connect #578）：best-effort 补缺不覆盖主目录。
+	if a != nil && realmKey(a.Realm()) == "cn" && strings.TrimSpace(a.EnterpriseID) != "" {
+		if custom := c.fetchEnterpriseCustomModels(a); len(custom) > 0 {
+			out = mergeModelInfos(out, custom)
+		}
+	}
 	if len(out) == 0 {
 		return nil, fmt.Errorf("models api returned empty list")
 	}

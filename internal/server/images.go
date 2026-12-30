@@ -192,6 +192,11 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
 	if h.cfg.Upstream != nil {
 		modelRate = h.cfg.Upstream.ModelRate(realm, bare)
 	}
+	if h.restrictionHoldHTTP(w, realm) {
+		st.status, st.outcome = http.StatusServiceUnavailable, "http_error"
+		return
+	}
+	slots := &mediaSlotGate{}
 	tried := map[string]bool{}
 	var lastErr error
 	for attempt := 0; attempt < imageAttempts; attempt++ {
@@ -200,21 +205,46 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
 		// 立即退回（成功时随后由 recordImageUsage 的 NoteModelCost 按实扣扣余额）。
 		a, heldCredit := h.cfg.Pool.PickExcludingForRealmCostHold(tried, bare, realm, imageCostEstimate)
 		if a == nil {
+			if !slots.blocked {
+				slots.noteNoAccount(h.cfg.Pool, bare, realm, tried)
+			}
+			if slots.blocked && slots.sleepSlot(r.Context()) {
+				resetTried(tried)
+				attempt--
+				continue
+			}
 			break
 		}
 		tried[a.UID] = true
 		st.uid, st.nick = a.UID, a.Nickname
 		st.attempts = attempt + 1
+		releaseCredit := func() {
+			if heldCredit > 0 {
+				h.cfg.Pool.ReleaseCreditHold(a.UID, heldCredit)
+				heldCredit = 0
+			}
+		}
+		if !slots.acquire(h.cfg.Pool, a.UID, releaseCredit) {
+			delete(tried, a.UID) // 纯名额抢占失败不是该号坏了，不拉黑它
+			if slots.sleepSlot(r.Context()) {
+				attempt-- // 并发名额被抢不算一次上游尝试
+				continue
+			}
+			break
+		}
 
 		var data []byte
-		if edit {
-			data, err = h.cfg.Upstream.ImageEdits(a, json.RawMessage(out))
-		} else {
-			data, err = h.cfg.Upstream.ImageGenerations(a, json.RawMessage(out))
-		}
-		if heldCredit > 0 {
-			h.cfg.Pool.ReleaseCreditHold(a.UID, heldCredit)
-		}
+		func() {
+			// 在途名额只覆盖上游出图调用本身；闭包返回（含 panic）即归还名额。
+			defer h.cfg.Pool.Release(a.UID)
+			if edit {
+				data, err = h.cfg.Upstream.ImageEdits(a, json.RawMessage(out))
+			} else {
+				data, err = h.cfg.Upstream.ImageGenerations(a, json.RawMessage(out))
+			}
+			// 上游调用一结束即退回预估积分（成功随后由 NoteMediaCharge/NoteModelCost 按实扣扣账）。
+			releaseCredit()
+		}()
 		if err != nil {
 			lastErr = err
 			if proxypool.IsError(err) {
@@ -224,6 +254,11 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
 			if errors.As(err, &ue) {
 				// 与 chat 同一套失败处置（冷却/熔断/模型负缓存/12153 计数）。
 				h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, bare, ue)
+				// 11140 判在设备/出口上：命中即停手不换号，并计入域级连坐暂停（#467）。
+				if h.noteRestriction(a, ue.Kind, ue.RawBody()) {
+					log.Printf("images %s model=%s: 命中 11140 账号限制，就地停手不换号", logfmt.UID8(a.UID), bare)
+					break
+				}
 				// 请求级/模型级错误与账号无关：审核与参数是请求本身的属性，14401/11102 是
 				// 该模型在本域没有路由。换号必然同样失败——实测 14401 会打满全池账号，
 				// 白烧上游调用；客户端还会把 502 当瞬时故障反复重试。立即透传原文回 400。
@@ -259,6 +294,10 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
 	switch {
 	case proxypool.IsError(lastErr):
 		status, code = http.StatusServiceUnavailable, "proxy_unavailable"
+	case lastErr == nil && slots.blocked: // 明确因名额占满而未发出上游请求：回 429 pool_busy 而非谎报没号
+		status, code = http.StatusTooManyRequests, "pool_busy"
+		w.Header().Set("Retry-After", strconv.Itoa(poolBusyRetryAfterSec))
+		lastErr = errors.New("all accounts are busy with in-flight requests; retry after a short wait")
 	case len(tried) == 0: // 一个可用账号都没有：没有可重试的对象，明确说清楚
 		status, code = http.StatusServiceUnavailable, "no_account"
 		lastErr = fmt.Errorf("没有可用的 %s 账号（图像只在 %s 域出图）", realm, realm)
@@ -348,6 +387,11 @@ func (h *Handler) imageGenerate(ctx context.Context, req map[string]any) ([]byte
 	if h.cfg.Upstream != nil {
 		modelRate = h.cfg.Upstream.ModelRate(realm, bare)
 	}
+	if d := h.restrictionHoldRemaining(realm); d > 0 {
+		st.status, st.outcome = http.StatusServiceUnavailable, "http_error"
+		return nil, fmt.Errorf("%s 域正处于 11140 风控暂停（剩余约 %s），本次不派发出图", realm, d.Round(time.Second))
+	}
+	slots := &mediaSlotGate{}
 	tried := map[string]bool{}
 	var lastErr error
 	for attempt := 0; attempt < imageAttempts; attempt++ {
@@ -357,14 +401,39 @@ func (h *Handler) imageGenerate(ctx context.Context, req map[string]any) ([]byte
 		}
 		a, heldCredit := h.cfg.Pool.PickExcludingForRealmCostHold(tried, bare, realm, imageCostEstimate)
 		if a == nil {
+			if !slots.blocked {
+				slots.noteNoAccount(h.cfg.Pool, bare, realm, tried)
+			}
+			if slots.blocked && slots.sleepSlot(ctx) {
+				resetTried(tried)
+				attempt--
+				continue
+			}
 			break
 		}
 		tried[a.UID] = true
 		st.uid, st.nick, st.attempts = a.UID, a.Nickname, attempt+1
-		data, ierr := h.cfg.Upstream.ImageGenerations(a, json.RawMessage(out))
-		if heldCredit > 0 {
-			h.cfg.Pool.ReleaseCreditHold(a.UID, heldCredit)
+		releaseCredit := func() {
+			if heldCredit > 0 {
+				h.cfg.Pool.ReleaseCreditHold(a.UID, heldCredit)
+				heldCredit = 0
+			}
 		}
+		if !slots.acquire(h.cfg.Pool, a.UID, releaseCredit) {
+			delete(tried, a.UID)
+			if slots.sleepSlot(ctx) {
+				attempt--
+				continue
+			}
+			break
+		}
+		var data []byte
+		var ierr error
+		func() {
+			defer h.cfg.Pool.Release(a.UID)
+			data, ierr = h.cfg.Upstream.ImageGenerations(a, json.RawMessage(out))
+			releaseCredit()
+		}()
 		if ierr != nil {
 			lastErr = ierr
 			if proxypool.IsError(ierr) {
@@ -373,6 +442,9 @@ func (h *Handler) imageGenerate(ctx context.Context, req map[string]any) ([]byte
 			var ue *upstream.Error
 			if errors.As(ierr, &ue) {
 				h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, bare, ue)
+				if h.noteRestriction(a, ue.Kind, ue.RawBody()) {
+					return nil, ierr // 命中 11140 就地停手，不换号
+				}
 				if requestLevelFailFastKind(ue.Kind) {
 					if ue.Kind == upstream.ErrModelMissing && h.cfg.Upstream != nil {
 						h.cfg.Upstream.MarkModelGone(realm, bare)

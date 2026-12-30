@@ -307,6 +307,15 @@ func loginDeviceTokenMax(maxLen int) string {
 // deviceTokenFor 登录链路的设备令牌：先按环境变量取，未配置则复用 upstream 的
 // 外部来源（目录 default.txt / 单文件 / 全局推送 / 静态配置）。国际版登录站点默认
 // 不发该头（upstream.device_token_intl=true 才发）。上限取实例 device_token_max_len。
+// sessLoginDeviceToken 本次登录后续三腿使用的设备令牌：会话发起时已缓存非空令牌则严格锁定该值不漂移；
+// 会话创建时无票（或外部手工构造的老 session）且中途 feeder 新推了令牌时允许补票（只补空不替换已有值）。
+func (p *Panel) sessLoginDeviceToken(sess loginSession, site loginSite) string {
+	if strings.TrimSpace(sess.deviceToken) != "" {
+		return sess.deviceToken
+	}
+	return p.deviceTokenFor(site)
+}
+
 func (p *Panel) deviceTokenFor(site loginSite) string {
 	if p == nil || p.cfg.Upstream == nil {
 		if v := loginDeviceTokenMax(upstream.DefaultDeviceTokenMaxLen); v != "" {
@@ -477,7 +486,9 @@ func (p *Panel) loginStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// auth/state：真机带 x-device-token（取到才发）+ x-custom-channel-id + 四个 x-no-*。
-	data, status, err := doJSON(route, http.MethodPost, epState, stateHeaders(site, p.deviceTokenFor(site)), []byte("{}"), site)
+	// 登录会话只解析这一次设备令牌并缓存进 session，后续 token/account/落盘全部复用它。
+	loginDT := p.deviceTokenFor(site)
+	data, status, err := doJSON(route, http.MethodPost, epState, stateHeaders(site, loginDT), []byte("{}"), site)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, fmt.Sprintf("auth state (upstream %d): %v", status, err))
 		return
@@ -500,7 +511,8 @@ func (p *Panel) loginStart(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	p.logins[st.State] = loginSession{created: time.Now(), realm: site.Realm, site: site.ID,
-		proxyID: route.proxyID, proxyDirect: explicitDirect, proxyAuto: route.auto, proxyRegion: route.region}
+		proxyID: route.proxyID, proxyDirect: explicitDirect, proxyAuto: route.auto, proxyRegion: route.region,
+		deviceToken: loginDT}
 	p.loginMu.Unlock()
 	log.Printf("panel: 发起 OAuth 添加账号 realm=%s site=%s 出口=%s（state=%s...）",
 		site.Realm, site.ID, p.loginRouteLabel(route), st.State[:min(8, len(st.State))])
@@ -592,7 +604,7 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		tok.AccessToken, tok.RefreshToken, tok.ExpiresIn, tok.Domain =
 			sess.tok.AccessToken, sess.tok.RefreshToken, sess.tok.ExpiresIn, sess.tok.Domain
 	} else {
-		tokRaw, _, err := doJSON(route, http.MethodGet, epToken+state, tokenHeaders(pollSite, p.deviceTokenFor(pollSite)), nil, pollSite)
+		tokRaw, _, err := doJSON(route, http.MethodGet, epToken+state, tokenHeaders(pollSite, p.sessLoginDeviceToken(sess, pollSite)), nil, pollSite)
 		if err != nil {
 			var envErr *loginEnvelopeError
 			if errors.As(err, &envErr) && loginCodeFatal(envErr.Code) {
@@ -634,7 +646,7 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		EnterpriseID string `json:"enterpriseId"`
 		Nickname     string `json:"nickname"`
 	}
-	acctRaw, _, errAcct := doJSON(route, http.MethodGet, epAcct+state, accountHeaders(pollSite, tok.AccessToken, p.deviceTokenFor(pollSite)), nil, pollSite)
+	acctRaw, _, errAcct := doJSON(route, http.MethodGet, epAcct+state, accountHeaders(pollSite, tok.AccessToken, p.sessLoginDeviceToken(sess, pollSite)), nil, pollSite)
 	if errAcct == nil {
 		_ = json.Unmarshal(acctRaw, &acct)
 	} else {
@@ -688,7 +700,7 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		UID:          acct.UID,
 		EnterpriseID: acct.EnterpriseID,
 		Nickname:     acct.Nickname,
-		DeviceToken:  p.deviceTokenFor(pollSite),
+		DeviceToken:  p.sessLoginDeviceToken(sess, pollSite),
 		FilePath:     filepath.Join(p.cfg.AuthDir, fmt.Sprintf("workbuddy-%s.json", acct.UID)),
 	}
 	// global 登录：落盘 auth.realm=global（Realm() 按此判域；不写则依赖 domain 后缀回落）。

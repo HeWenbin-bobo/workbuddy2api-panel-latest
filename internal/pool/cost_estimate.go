@@ -28,9 +28,7 @@ func (p *Pool) requestCostEstimateLocked(e *entry, model, realm string, tokens i
 	if e == nil || tokens <= 0 || model == "" {
 		return 0
 	}
-	if realm == "" {
-		realm = e.a.Realm()
-	}
+	realm = rateRealmForEntry(e, realm)
 	if mc, ok := e.modelCostOf(model, now); ok {
 		if mc.CostPer1k <= 0 {
 			return 0 // 实测免费（限免/夜间免费）

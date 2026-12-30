@@ -6,8 +6,9 @@
 // （优先级同 PUT /panel/api/device_token，仍低于按号推送与 device_token_file）。
 //
 // 本仓仍不打包、不下载官方 SDK / Node / Wine：只在用户显式配置了 SDK 目录时
-// 才启动；由 WorkBuddy 桌面端自带 Electron（ELECTRON_RUN_AS_NODE=1）或已装
-// node 执行内嵌辅助脚本，不复制、不修改官方原生文件。
+// 才启动。宿主运行时默认取 PATH 里的 node（或 device_token_node 显式指定路径）；
+// 若显式把 device_token_node 指向 WorkBuddy 自带的 WorkBuddy-app.exe（ELECTRON_RUN_AS_NODE=1），
+// 非 Windows 自动走 Wine 运行，不复制、不修改官方原生文件。
 package upstream
 
 import (
@@ -507,10 +508,12 @@ function finish(payload) {
   process.exit(0);
 }
 
+// 看门狗绝不能 unref（与独立脚本 generate.cjs 同教训）：SDK 的 fetchDeviceToken Promise 若本身不持
+// ref 句柄，unref 后事件循环无活跃句柄，Node 会在泵跑第一拍前立刻 exit 0 空输出假退出。
+// finish() 完成时已显式 process.exit(0)，正常路径不会被看门狗拖住；泵 timer 保持 unref 由看门狗托底。
 const watchdog = setTimeout(() => {
   finish({ ok: false, error: 'timeout' });
 }, timeoutMs);
-if (typeof watchdog.unref === 'function') watchdog.unref();
 
 function loadBinding() {
   const shim = path.join(moduleDir, 'index.cjs');

@@ -118,6 +118,7 @@ func AggregateWithSession(r io.Reader, sess *RedactSession) (map[string]any, err
 		finishReason  = "stop"
 		usage         map[string]any
 		gotAnyContent bool
+		extraFields   map[string]any
 		validEvents   int
 		sawDone       bool // 上游显式发过 data: [DONE]（正常收尾）
 		sawFinish     bool // 上游显式给过非空 finish_reason（与默认值 "stop" 区分开）
@@ -150,6 +151,18 @@ func AggregateWithSession(r io.Reader, sess *RedactSession) (map[string]any, err
 		}
 		content.WriteString(txt)
 		gotAnyContent = true
+	}
+	mergeExtraFields := func(raw any) {
+		m, ok := raw.(map[string]any)
+		if !ok || len(m) == 0 {
+			return // nil 或空对象不下发（与 cli2api 一致）
+		}
+		if extraFields == nil {
+			extraFields = map[string]any{}
+		}
+		for k, v := range m {
+			extraFields[k] = v // 一层深合并（官方客户端 mergeExtraFields 口径）
+		}
 	}
 	// mergeToolCallsChunk 把一段 tool_calls 数组按 index 合并进累计表。
 	// delta（流式分片，按 index 累积）与 message（非 delta 整条）共用同一合并逻辑，
@@ -210,22 +223,46 @@ func AggregateWithSession(r io.Reader, sess *RedactSession) (map[string]any, err
 			mergeToolCallDelta(merged, call)
 		}
 	}
-	// mergeMessageFields 把非 delta 的完整 message 内容并入聚合（message 是整条下发，
-	// 非流式拼接，content 只取一次）。role/reasoning_content/tool_calls 与 delta 分支
-	// 同构透出；content 同样置 gotAnyContent，与 delta 路径的 latch 语义一致
-	// （一帧整条 message 之后，后续 delta 帧不重复追加）。
-	mergeMessageFields := func(msg map[string]any) {
+	// mergeMessageSnapshot 处理 choices[].message 完整快照（OpenAI 语义 message 是整条消息，
+	// 非增量分片）。按字段「非空才覆盖」而非 append、也不用单一 gotAnyContent 一刀切跳过：
+	//   - 先 reasoning/tool_calls 分片后 message 全量：快照覆盖基准，绝不拼成两份 reasoning 或
+	//     {"a":1}{"a":1} 非法 JSON；
+	//   - 先正文 delta 后带 tool_calls 的 message：tool_calls 不再因 gotAnyContent=true 被整块丢弃；
+	//   - 连续多条递增快照 message：后一条非空字段覆盖前一条，保留完整最新文本（不丢后半段）；
+	//   - 空串/空数组快照不覆盖既有非空内容（保留 PR #134 空串不占位语义）。
+	mergeMessageSnapshot := func(msg map[string]any) {
 		if r2, ok := msg["role"].(string); ok && r2 != "" {
 			role = r2
 		}
-		if txt, ok := msg["content"].(string); ok {
-			appendContent(txt)
+		if txt, ok := msg["content"].(string); ok && txt != "" {
+			content.Reset()
+			content.WriteString(txt)
+			gotAnyContent = true
 		}
-		if rc, ok := msg["reasoning_content"].(string); ok {
+		if rc, ok := msg["reasoning_content"].(string); ok && rc != "" {
+			reasoning.Reset()
 			reasoning.WriteString(rc)
 		}
-		if tcs, ok := msg["tool_calls"].([]any); ok {
-			mergeToolCallsChunk(tcs)
+		mergeExtraFields(msg["extra_fields"])
+		if tcs, ok := msg["tool_calls"].([]any); ok && len(tcs) > 0 {
+			toolCalls = map[int]map[string]any{}
+			toolOrder = nil
+			idIndex = map[string]int{}
+			toolSeq = 0
+			norm := make([]any, 0, len(tcs))
+			for i, tci := range tcs {
+				if tc, ok := tci.(map[string]any); ok {
+					cp := make(map[string]any, len(tc)+1)
+					for k, v := range tc {
+						cp[k] = v
+					}
+					if _, hasIdx := cp["index"]; !hasIdx {
+						cp["index"] = float64(i) // 完整数组按序占位，防无 id/index 项合并串槽
+					}
+					norm = append(norm, cp)
+				}
+			}
+			mergeToolCallsChunk(norm)
 		}
 	}
 	for {
@@ -310,13 +347,14 @@ func AggregateWithSession(r io.Reader, sess *RedactSession) (map[string]any, err
 								if tcs, ok := delta["tool_calls"].([]any); ok {
 									mergeToolCallsChunk(tcs)
 								}
+								mergeExtraFields(delta["extra_fields"])
 							}
-							// 有的上游把完整消息放在 message 里（非 delta）：
-							// 整条并入（role/content/reasoning_content/tool_calls），
-							// 与 delta 分支同构。delta 已取过正文（gotAnyContent）则跳过
-							// （避免与 delta 路径重复拼接——PR #134 的 latch 语义）。
-							if msg, ok := c["message"].(map[string]any); ok && !gotAnyContent {
-								mergeMessageFields(msg)
+							// choices[].message 完整快照：同帧已有 delta 时优先 delta（与流式归一一致），
+							// 否则按字段非空快照覆盖并入（见 mergeMessageSnapshot 注释）。
+							if _, hasDelta := c["delta"].(map[string]any); !hasDelta {
+								if msg, ok := c["message"].(map[string]any); ok {
+									mergeMessageSnapshot(msg)
+								}
 							}
 						}
 					}
@@ -361,6 +399,9 @@ func AggregateWithSession(r io.Reader, sess *RedactSession) (map[string]any, err
 	}
 	if reasoning.Len() > 0 {
 		message["reasoning_content"] = reasoning.String()
+	}
+	if len(extraFields) > 0 {
+		message["extra_fields"] = extraFields
 	}
 	if len(toolOrder) > 0 {
 		sort.Ints(toolOrder)
@@ -795,7 +836,7 @@ func streamErrorPayload(code int, msg, payload string) string {
 // 不修改入参：返回浅拷贝，调用方继续用 c 的原字段（finish_reason 等）。
 func withDeltaFromMessage(c, m map[string]any) map[string]any {
 	d := map[string]any{}
-	for _, k := range []string{"role", "content", "reasoning_content", "refusal", "tool_calls", "function_call"} {
+	for _, k := range []string{"role", "content", "reasoning_content", "refusal", "tool_calls", "function_call", "extra_fields"} {
 		if v, ok := m[k]; ok {
 			d[k] = v
 		}
@@ -845,9 +886,9 @@ func normalizeFrame(obj map[string]any) map[string]any {
 			out[k] = v
 		}
 	}
-	if _, ok := out["object"]; !ok {
-		out["object"] = "chat.completion.chunk"
-	}
+	// 流式出口统一 chunk 类型：上游把单帧完整回执以 object=chat.completion 下发时，
+	// 若原样透传会让严格校验 SSE chunk 类型的客户端丢帧。
+	out["object"] = "chat.completion.chunk"
 	if _, ok := out["id"]; !ok {
 		out["id"] = "chatcmpl-wb2api"
 	}
@@ -885,6 +926,11 @@ func normalizeFrame(obj map[string]any) map[string]any {
 				}
 				if v, ok := d["refusal"].(string); ok && v != "" {
 					delta["refusal"] = v
+				}
+				if ef, ok := d["extra_fields"].(map[string]any); ok && len(ef) > 0 {
+					// 推理签名 extra_fields（reasoning_detail.content_signature 等）：非空才透传，
+					// 让支持该字段的客户端能原生回传签名（nil / 空对象剔除）。
+					delta["extra_fields"] = ef
 				}
 				if tcs, ok := d["tool_calls"].([]any); ok && len(tcs) > 0 {
 					delta["tool_calls"] = tcs
@@ -1201,11 +1247,15 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 		return nil
 	}
 
+	msgDelta := &messageDeltaState{}
 	// writeChunk 把一个 chunk 对象按规范白名单重建后写出并 flush，同时维护三件跨帧
 	// 状态：tool_calls name 收敛（每 index 仅首片带 name）、消息 id 续传、以及上游
 	// 已用过的最大 tool_call index（供标记修复接续编号）。
 	// fallback 是规范化失败时的兜底原文（与修复前「marshal 失败即原样透传」一致）。
 	writeChunk := func(obj map[string]any, fallback string) error {
+		// choices[].message 快照先差分为增量 delta：必须放在脱敏还原、工具名归一与 id 收敛
+		// **之前**——既让快照里的工具调用走同一套 id/type/name 契约，又让还原只作用于增量文本。
+		obj = msgDelta.apply(obj)
 		if rst != nil {
 			rst.apply(obj)
 		}
@@ -1747,4 +1797,147 @@ func attachHintToErrorFrame(payload, hint string) string {
 		return payload
 	}
 	return string(out)
+}
+
+// messageDeltaState 在流式透传期间把 choices[].message 完整快照差分转换为标准增量 delta。
+//
+// 三种上游形态统一正确：
+//   - 单帧 message（非流式回包转单帧 SSE）：prev 为空 → 全量作为本次增量发出；
+//   - 累计快照 message（"Hello" → "Hello world"）：前缀匹配只发新增后缀 " world"，客户端累加不重复；
+//   - 非前缀独立分片 message（"Hello" → " world"）：非前缀关系按本帧全文发出，累加后仍是完整文本。
+//
+// tool_calls 同样对 arguments 做差分，index 统一 float64；name 收敛、id/type 首片保留后续剔除
+// 交由下游既有的 stripToolCallNames / normalizeStreamToolCallIDs 唯一实现处理，不另写一套。
+type messageDeltaState struct {
+	content map[int]string
+	reason  map[int]string
+	args    map[int]map[int]string
+}
+
+func (st *messageDeltaState) apply(obj map[string]any) map[string]any {
+	chs, ok := obj["choices"].([]any)
+	if !ok || len(chs) == 0 {
+		return obj
+	}
+	changed := false
+	outChs := make([]any, len(chs))
+	for i, ci := range chs {
+		c, ok := ci.(map[string]any)
+		if !ok {
+			outChs[i] = ci
+			continue
+		}
+		if _, hasDelta := c["delta"]; hasDelta {
+			outChs[i] = ci
+			continue
+		}
+		m, ok := c["message"].(map[string]any)
+		if !ok {
+			outChs[i] = ci
+			continue
+		}
+		changed = true
+		idx := 0
+		if v, ok := c["index"].(float64); ok {
+			idx = int(v)
+		}
+		if st.content == nil {
+			st.content = map[int]string{}
+			st.reason = map[int]string{}
+			st.args = map[int]map[int]string{}
+		}
+		d := map[string]any{}
+		if r, ok := m["role"].(string); ok && r != "" {
+			d["role"] = r
+		}
+		if s, ok := m["content"].(string); ok && s != "" {
+			prev := st.content[idx]
+			if prev != "" && strings.HasPrefix(s, prev) {
+				if inc := s[len(prev):]; inc != "" {
+					d["content"] = inc
+				}
+			} else {
+				d["content"] = s
+			}
+			st.content[idx] = s
+		}
+		if r, ok := m["reasoning_content"].(string); ok && r != "" {
+			prev := st.reason[idx]
+			if prev != "" && strings.HasPrefix(r, prev) {
+				if inc := r[len(prev):]; inc != "" {
+					d["reasoning_content"] = inc
+				}
+			} else {
+				d["reasoning_content"] = r
+			}
+			st.reason[idx] = r
+		}
+		if rf, ok := m["refusal"].(string); ok && rf != "" {
+			d["refusal"] = rf
+		}
+		if ef, ok := m["extra_fields"].(map[string]any); ok && len(ef) > 0 {
+			d["extra_fields"] = ef
+		}
+		if tcs, ok := m["tool_calls"].([]any); ok && len(tcs) > 0 {
+			if st.args[idx] == nil {
+				st.args[idx] = map[int]string{}
+			}
+			outTcs := make([]any, 0, len(tcs))
+			for ti, tci := range tcs {
+				tc, ok := tci.(map[string]any)
+				if !ok {
+					continue
+				}
+				tidx := float64(ti)
+				if v, ok := tc["index"].(float64); ok {
+					tidx = v
+				}
+				tcCopy := make(map[string]any, len(tc))
+				for k, v := range tc {
+					tcCopy[k] = v
+				}
+				tcCopy["index"] = tidx
+				fn, _ := tc["function"].(map[string]any)
+				fnCopy := map[string]any{}
+				for k, v := range fn {
+					fnCopy[k] = v
+				}
+				fullArgs, hasArgs := fnCopy["arguments"].(string)
+				if hasArgs {
+					prevA, seen := st.args[idx][int(tidx)]
+					emit := fullArgs
+					if seen && prevA != "" && strings.HasPrefix(fullArgs, prevA) {
+						emit = fullArgs[len(prevA):]
+					}
+					st.args[idx][int(tidx)] = fullArgs
+					if emit != "" || !seen {
+						fnCopy["arguments"] = emit
+					} else {
+						delete(fnCopy, "arguments")
+					}
+				}
+				tcCopy["function"] = fnCopy
+				outTcs = append(outTcs, tcCopy)
+			}
+			if len(outTcs) > 0 {
+				d["tool_calls"] = outTcs
+			}
+		}
+		nc := make(map[string]any, len(c)+1)
+		for k, v := range c {
+			nc[k] = v
+		}
+		delete(nc, "message")
+		nc["delta"] = d
+		outChs[i] = nc
+	}
+	if !changed {
+		return obj // 正常 delta 流零额外分配
+	}
+	out := make(map[string]any, len(obj))
+	for k, v := range obj {
+		out[k] = v
+	}
+	out["choices"] = outChs
+	return out
 }

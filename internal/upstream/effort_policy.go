@@ -59,6 +59,9 @@ type EffortPolicy struct {
 	// ModelDefaults 按模型覆盖默认档：键 "realm:model"（精确到域）或裸 "model"
 	// （两域共用），值 "max"/"high"/…；空或 "inherit" 表示不覆盖（解析时已剔除）。
 	ModelDefaults map[string]string `json:"model_defaults,omitempty"`
+	// NoThinkModels 只认 reasoning_effort="no_think" 关思考的模型清单（默认 hy4flash / hy4flash-free）。
+	// 协议翻译层（独立于 Enabled）使用；空列表归一补默认。
+	NoThinkModels []string `json:"no_think_models,omitempty"`
 }
 
 // Normalized 返回规范化副本（默认值补全 + 键值小写去空白）。
@@ -89,6 +92,18 @@ func (p EffortPolicy) Normalized() EffortPolicy {
 		out[key] = val
 	}
 	p.ModelDefaults = out
+	if len(p.NoThinkModels) == 0 {
+		p.NoThinkModels = append([]string(nil), noThinkModelDefault...)
+	} else {
+		nt := make([]string, 0, len(p.NoThinkModels))
+		for _, m := range p.NoThinkModels {
+			m = strings.ToLower(strings.TrimSpace(m))
+			if m != "" {
+				nt = append(nt, m)
+			}
+		}
+		p.NoThinkModels = nt
+	}
 	return p
 }
 

@@ -72,7 +72,7 @@ func (c *Client) AgenticSearch(ctx context.Context, a *auth.Auth, query string) 
 		if kind == ErrNone {
 			kind = ErrClient
 		}
-		return nil, &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200)}
+		return nil, &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200), Raw: string(raw)}
 	}
 	done, ok := agenticDone(raw)
 	if !ok {

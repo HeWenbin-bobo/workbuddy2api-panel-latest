@@ -344,6 +344,12 @@ func (a *Auth) IdSource() string {
 
 // jwtClaim 解出 JWT payload 里的指定字符串声明；非 JWT / 解码失败返回空。
 // 先按无填充 base64url 解（JWT 标准），失败再试带填充形态（兼容非标准签发方）。
+// SubjectOfToken 只读解析 JWT payload 的 sub（账号主键 UID）声明；非 JWT 或无 sub 返回空串。
+// 复用 jwtClaim 单一解码实现，供刷新写回前的身份一致性校验使用。
+func SubjectOfToken(token string) string {
+	return jwtClaim(token, "sub")
+}
+
 func jwtClaim(token, name string) string {
 	parts := strings.Split(token, ".")
 	if len(parts) < 2 {
@@ -730,14 +736,30 @@ func LoadDirReport(dir string) (LoadReport, error) {
 	// 按 mtime 升序：同一个号的轮转备份并存时（客户端会写 <name>.<ts>.<pid>.<uuid>.info），
 	// 池里「后载入者胜出」才等于「最新凭证胜出」。不排序的话 glob 顺序（字典序）可能让
 	// 陈旧备份胜出——那账号在面板上表现为 token 失效。取不到 mtime 的文件排最前（先被覆盖）。
-	sort.SliceStable(files, func(i, j int) bool {
-		fi, erri := os.Stat(files[i])
-		fj, errj := os.Stat(files[j])
-		if erri != nil || errj != nil {
-			return erri != nil && errj == nil
+	// 预取 mtime 再排序：原写法在比较器里每次做 2 次 os.Stat（O(N log N) 次 syscall，
+	// 几千个凭证文件热重载时数万次多余 Stat）。排序语义完全不变（Stat 失败排最前，再按 mtime 升序）。
+	type fileMtime struct {
+		path string
+		mod  int64
+		err  bool
+	}
+	mts := make([]fileMtime, len(files))
+	for i, f := range files {
+		fi, err := os.Stat(f)
+		mts[i] = fileMtime{path: f, err: err != nil}
+		if err == nil {
+			mts[i].mod = fi.ModTime().UnixNano()
 		}
-		return fi.ModTime().Before(fj.ModTime())
+	}
+	sort.SliceStable(mts, func(i, j int) bool {
+		if mts[i].err != mts[j].err {
+			return mts[i].err
+		}
+		return mts[i].mod < mts[j].mod
 	})
+	for i := range mts {
+		files[i] = mts[i].path
+	}
 	// seenUID 重复 UID 检测：同一个号的**个人版与企业版 uid 完全相同**（企业版只是
 	// type→ultimate + 多一个 enterpriseId，实测如此），两份凭证在池里只有一个槽位，
 	// 后载入者胜出。这里打 WARN 并点出两个文件与各自 enterpriseId——否则用户只看到

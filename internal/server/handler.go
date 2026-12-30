@@ -377,6 +377,11 @@ func NewHandler(cfg Config) *Handler {
 		respStore:    newResponsesStore(),
 	}
 	h.budget.setGuards(cfg.BurstCreditLimit, cfg.CacheLowRate)
+	// 域级派发闸在选号处统一拦截（pick / PickByUID 系列）。main.go 启动时也会用同一个
+	// gw.HoldsActive 方法值覆盖赋值一次（幂等）；收进 NewHandler 保证嵌入方与裸测试不漏接线。
+	if cfg.Pool != nil {
+		cfg.Pool.SetRealmHold(h.HoldsActive)
+	}
 	h.mux.HandleFunc("POST /v1/chat/completions", h.withAuth(h.chatCompletions))
 	h.mux.HandleFunc("POST /v1/responses", h.withAuth(h.responses))
 	// Codex 客户端在 supports_websockets/prefer_websockets 时先探 GET /v1/responses 升级 WS。
@@ -956,6 +961,20 @@ func fmtCreditsPrefix(raw string) string {
 	return "[" + s + " credit]"
 }
 
+// applyModelContextAliases 在 /v1/models 条目里统一写入上下文/输出预算及客户端别名键：
+// camelCase maxInputTokens / maxOutputTokens（WorkBuddy 自定义模型客户端读 camelCase 决定窗口，
+// 缺它回落默认 20 万触发频繁 compact，hub issue #299）与 snake max_input_tokens 同值别名。
+// 纯增量别名：不改动 context_length 与 max_output_tokens 原取值，不写 0 假值；CN/global 共用此唯一实现。
+func applyModelContextAliases(entry map[string]any) {
+	if v, ok := entry["context_length"]; ok && v != nil {
+		entry["max_input_tokens"] = v
+		entry["maxInputTokens"] = v
+	}
+	if v, ok := entry["max_output_tokens"]; ok && v != nil {
+		entry["maxOutputTokens"] = v
+	}
+}
+
 // applyModelInfoFields 把上游模型对象全字段（ModelInfo）按「空值省略」写出规则
 // 合入 /v1/models 条目：name/description/credits/tags/vendor/能力旗标/
 // max_allowed_size/reasoning_effort/reasoning_summary。CN 动态分支与 global
@@ -1105,6 +1124,7 @@ func (h *Handler) modelList() []map[string]any {
 		if mo, ok := upstream.MaxOutputTokensListingV4(mi.ID, mi.MaxTokens, h.cfg.Upstream.HTTP); ok {
 			entry["max_output_tokens"] = mo
 		}
+		applyModelContextAliases(entry)
 		// 上游模型对象全字段透出（name/描述/标签/倍率/能力旗标等，空值省略）。
 		entry = applyModelInfoFields(entry, mi)
 		// effort 能力透出——远端 supportedEfforts 权威，缺失落到 CN 静态兜底表
@@ -1173,6 +1193,7 @@ func (h *Handler) modelList() []map[string]any {
 			if mo, ok := upstream.MaxOutputTokensListingV4(id, remoteOut, h.cfg.Upstream.HTTP); ok {
 				entry["max_output_tokens"] = mo
 			}
+			applyModelContextAliases(entry)
 			// 固定档模型与 CN 分支同口径：只报默认档、没有档位表时，把该默认档
 			// 当唯一支持档声明（否则 global 列表上这类模型看起来「没有思考能力」）。
 			efforts, def := upstream.EffortListing("global", id, globalEfforts[id], globalDefaults[id])
@@ -1820,23 +1841,15 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	// 11140 风控连坐暂停（restrict.go）：本域同一窗口里已经有多个账号被上游判「异常行为」，
 	// 说明这轮扫荡是冲设备/出口来的。此时再拿账号去试只会扩大损失，直接快速失败。
-	authHold, restrictHold, _ := h.holdsEnabled()
-	if restrictHold {
-		if d := h.restrict.remaining(realm); d > 0 {
-			secs := int(d.Seconds() + 0.999)
-			w.Header().Set("Retry-After", strconv.Itoa(secs))
-			writeOpenAIErrorHint(w, http.StatusServiceUnavailable, "account_restricted_hold",
-				fmt.Sprintf("upstream restricted several accounts recently (403 / code 11140); dispatch paused for %ds to avoid further bans — do not rotate accounts or retry in a loop", secs),
-				"wait for the restriction hold to expire or appeal to WorkBuddy; rotating accounts during a restriction wave gets more of them banned")
-			st.status = http.StatusServiceUnavailable
-			st.outcome = reqlog.OutcomeHTTPError
-			return
-		}
+	if h.restrictionHoldHTTP(w, realm) {
+		st.status = http.StatusServiceUnavailable
+		st.outcome = reqlog.OutcomeHTTPError
+		return
 	}
 
 	// 网关 401 失效潮暂停（hold401.go）：本域有账号的 token 已被 refresh 求证为真失效，
 	// 继续轮转只会把其余号一个个送进 401、各自累计 session dead 直至整池禁用。
-	if authHold {
+	if authHold, _, _ := h.holdsEnabled(); authHold {
 		if d := h.hold401.remaining(realm); d > 0 {
 			secs := int(d.Seconds() + 0.999)
 			w.Header().Set("Retry-After", strconv.Itoa(secs))
@@ -3146,6 +3159,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 					code, fallback = "empty_content", "a message in the request history has empty content"
 				case upstream.ErrModelMissing:
 					code, fallback = "model_unavailable", "upstream does not have this model id"
+					// 11166 模型已下线（/v3/config 仍列出）：临时移出 /v1/models（modelGoneTTL=30m 到期自愈），
+					// 防客户端枚举列表反复选中一个必 400 的下架模型。
+					if h.cfg.Upstream != nil && upstream.HasBusinessCode(string(respBody), "11166") {
+						h.cfg.Upstream.MarkModelGone(realm, bareModel)
+					}
 				}
 				h.applyErrorPolicy(acct.UID, kind, string(respBody), bareModel, uerr)
 				fail(acct.UID)

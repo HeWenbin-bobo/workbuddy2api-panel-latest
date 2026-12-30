@@ -173,7 +173,37 @@ function compileMessagePump(workDir) {
   return '';
 }
 
+// 国内 turing-sdk 变体与渠道号防呆（对照 Go 内置供给器 checkDomesticSDKVariant 与 hub #271 事故：
+// 国内 SDK 误配海外渠道号 channelId=400111 会生成渠道错误的设备令牌，随后 12153 被吊销）。
+function assertDomesticSDKVariant(sdkDir, channel) {
+  const candidates = [
+    path.join(sdkDir, 'turing-sdk-variant.json'),
+    path.join(sdkDir, 'build', 'Release', 'turing-sdk-variant.json'),
+  ];
+  for (const f of candidates) {
+    if (!fs.existsSync(f)) continue;
+    const raw = fs.readFileSync(f, 'utf8');
+    const keys = raw.match(/"variant"\s*:/g) || [];
+    if (keys.length > 1) {
+      throw new Error('invalid turing-sdk-variant.json: duplicate "variant" key in ' + f);
+    }
+    let parsed = null;
+    try { parsed = JSON.parse(raw); } catch { throw new Error('invalid turing-sdk-variant.json JSON: ' + f); }
+    if (!parsed || parsed.variant !== 'domestic') {
+      throw new Error('SDK variant mismatch: expected variant="domestic", got ' + String(parsed && parsed.variant) +
+        ' — refusing to generate CN domestic device token from non-domestic SDK (' + f + ')');
+    }
+  }
+  // 不得用国内 SDK/国内默认渠道搭配海外渠道号（400xxx，如 400111/400101）。
+  const ch = String(channel == null ? '' : channel).trim();
+  if (ch.startsWith('400')) {
+    throw new Error('channel mismatch: channel=' + ch + ' looks like an overseas channel while using domestic SDK; ' +
+      'refusing to configure domestic SDK with overseas channelId (use domestic channel such as 109144)');
+  }
+}
+
 async function fetchToken({ sdkDir, channel, product, version, timeoutMs }) {
+  assertDomesticSDKVariant(sdkDir, channel);
   // 与内置供给器同口径：优先官方 index.cjs；国内客户端可能只有原生模块（社区实测缺
   // index.cjs），此时直载 build/Release/turing_sdk.node。
   const shim = path.join(sdkDir, 'index.cjs');

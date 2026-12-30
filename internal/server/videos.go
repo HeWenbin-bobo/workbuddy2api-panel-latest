@@ -645,6 +645,11 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
 	if h.cfg.Upstream != nil {
 		modelRate = h.cfg.Upstream.ModelRate(realm, bare)
 	}
+	if h.restrictionHoldHTTP(w, realm) {
+		st.status, st.outcome = http.StatusServiceUnavailable, "http_error"
+		return
+	}
+	slots := &mediaSlotGate{}
 	tried := map[string]bool{}
 	var lastErr error
 	for attempt := 0; attempt < videoAttempts; attempt++ {
@@ -653,12 +658,19 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
 		// 退回），失败则立即退回再换号。
 		a, heldCredit := h.cfg.Pool.PickExcludingForRealmCostHold(tried, bare, realm, videoCost)
 		if a == nil {
+			if !slots.blocked {
+				slots.noteNoAccount(h.cfg.Pool, bare, realm, tried)
+			}
+			if slots.blocked && slots.sleepSlot(r.Context()) {
+				resetTried(tried)
+				attempt--
+				continue
+			}
 			break
 		}
 		tried[a.UID] = true
 		st.uid, st.nick = a.UID, a.Nickname
 		st.attempts = attempt + 1
-
 		amt := heldCredit // 闭包捕获值：heldCredit 随后会清零表示已转交
 		var releaseOnce sync.Once
 		var holdTimer *time.Timer
@@ -673,11 +685,25 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
 				}
 			})
 		}
+		// 先抢在途名额（CAS 兜底），未抢到经 releaseHold 退回积分换号；抢到后再启动兜底 timer。
+		if !slots.acquire(h.cfg.Pool, a.UID, releaseHold) {
+			delete(tried, a.UID) // 纯名额竞争失败不拉黑账号
+			if slots.sleepSlot(r.Context()) {
+				attempt--
+				continue
+			}
+			break
+		}
 		// 兜底超时：任务提交后若一直无人轮询到终态（客户端不再查询 / 任务卡在 running），
 		// 占住会永久挂在账号上。videoTaskTTL 后强制退回一次（与台账 TTL 同口径；
 		// releaseHold 用 sync.Once 保证与终态退回不重复释放）。
 		holdTimer = time.AfterFunc(videoTaskTTL, releaseHold)
-		data, err := h.cfg.Upstream.VideoGenerations(a, json.RawMessage(out))
+		data, err := func() (json.RawMessage, error) {
+			// 在途名额只覆盖「提交任务」这次上游调用；拿到 task_id 后的异步轮询不占名额，
+			// 避免长视频任务把 max_in_flight 占满饿死 chat（#467）。
+			defer h.cfg.Pool.Release(a.UID)
+			return h.cfg.Upstream.VideoGenerations(a, json.RawMessage(out))
+		}()
 		if err != nil {
 			releaseHold()
 			lastErr = err
@@ -694,8 +720,19 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
 					ue.Status != http.StatusUnauthorized &&
 					ue.Status != http.StatusForbidden &&
 					ue.Status != http.StatusTooManyRequests
-				if !rejected {
+				if !rejected || ue.Kind == upstream.ErrAccountFault {
 					h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, bare, ue)
+				}
+				// 11140 判在设备/出口上：命中即停手不换号，并喂入域级连坐（#467）。
+				if h.noteRestriction(a, ue.Kind, ue.RawBody()) {
+					stCode := ue.Status
+					if stCode < 400 {
+						stCode = http.StatusForbidden
+					}
+					st.status, st.outcome = stCode, "http_error"
+					log.Printf("videos %s model=%s: 命中 11140 账号限制，就地停手不换号", logfmt.UID8(a.UID), bare)
+					writeOpenAIError(w, stCode, "upstream_error", ue.Msg)
+					return
 				}
 				if rejected || requestLevelFailFastKind(ue.Kind) {
 					if ue.Kind == upstream.ErrModelMissing && h.cfg.Upstream != nil {
@@ -776,6 +813,10 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case proxypool.IsError(lastErr):
 		status, code = http.StatusServiceUnavailable, "proxy_unavailable"
+	case lastErr == nil && slots.blocked:
+		status, code = http.StatusTooManyRequests, "pool_busy"
+		w.Header().Set("Retry-After", strconv.Itoa(poolBusyRetryAfterSec))
+		lastErr = errors.New("all accounts are busy with in-flight requests; retry after a short wait")
 	case len(tried) == 0:
 		status, code = http.StatusServiceUnavailable, "no_account"
 		lastErr = fmt.Errorf("没有可用的 %s 账号（视频只在 %s 域出片）", realm, realm)

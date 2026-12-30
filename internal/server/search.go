@@ -295,6 +295,9 @@ func (h *Handler) search(w http.ResponseWriter, r *http.Request) {
 		if errors.As(err, &ue) {
 			// 与 chat/images 同一套失败处置（冷却/熔断/模型负缓存/12153 计数）。
 			h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, "", ue)
+			if h.noteRestriction(a, ue.Kind, ue.RawBody()) {
+				break // 11140 就地停手不换号，计入域连坐
+			}
 			// 请求级错误：共享清单（参数/内容/模型）之外，search 的未知 400 也不换号——
 			// 检索没有「模型权限」维度，400 是请求字段的属性（实测 15003 unsupported
 			// provider / 15013 url is required 都走 400），换号必然同样被拒；

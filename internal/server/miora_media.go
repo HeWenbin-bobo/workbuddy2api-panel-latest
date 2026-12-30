@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -185,6 +186,7 @@ func (h *Handler) executeMioraImage(ctx context.Context, req map[string]any, rea
 	const maxSkips = 8
 	skips := 0
 	holdBlockedSeen := false
+	slots := &mediaSlotGate{}
 
 	for attempt := 0; attempt < imageAttempts && skips <= maxSkips; {
 		if err := ctx.Err(); err != nil {
@@ -193,6 +195,13 @@ func (h *Handler) executeMioraImage(ctx context.Context, req map[string]any, rea
 		}
 		a, heldCredit := h.cfg.Pool.PickExcludingForRealmCostHold(tried, bare, realm, mioraImageHoldEstimate)
 		if a == nil {
+			if !slots.blocked {
+				slots.noteNoAccount(h.cfg.Pool, bare, realm, tried)
+			}
+			if slots.blocked && slots.sleepSlot(ctx) {
+				resetTried(tried)
+				continue
+			}
 			break
 		}
 		tried[a.UID] = true
@@ -283,7 +292,21 @@ func (h *Handler) executeMioraImage(ctx context.Context, req map[string]any, rea
 
 		st.uid, st.nick, st.model = a.UID, a.NicknameValue(), modelID
 		st.attempts = attempt + 1
-		task, rerr := h.cfg.Upstream.RunMioraImage(ctx, a, spec, plan, timeout)
+		// 所有本地参数与目录校验通过、即将发上游前才抢在途名额；抢不到退回预估积分换号不占尝试数。
+		if !slots.acquire(h.cfg.Pool, a.UID, release) {
+			heldCredit = 0
+			delete(tried, a.UID)    // 纯名额抢占失败不拉黑账号
+			catalogMissOnly = false // 不能把它误报成「目录不含模型」
+			if slots.sleepSlot(ctx) {
+				continue // attempt 与 skips 均不增，deadline 保证有界
+			}
+			break
+		}
+		task, rerr := func() (upstream.MioraTask, error) {
+			// 名额覆盖这次出图任务全程；函数返回（含 panic）即归还名额。
+			defer h.cfg.Pool.Release(a.UID)
+			return h.cfg.Upstream.RunMioraImage(ctx, a, spec, plan, timeout)
+		}()
 		release()
 		if rerr != nil {
 			lastErr = rerr
@@ -340,12 +363,21 @@ func (h *Handler) executeMioraImage(ctx context.Context, req map[string]any, rea
 					rejected := ue.Status >= 400 && ue.Status < 500 &&
 						ue.Status != http.StatusUnauthorized && ue.Status != http.StatusForbidden &&
 						ue.Status != http.StatusTooManyRequests && ue.Kind != upstream.ErrUpstreamBusy
-					if rejected || requestLevelFailFastKind(ue.Kind) {
+					if (rejected || requestLevelFailFastKind(ue.Kind)) && ue.Kind != upstream.ErrAccountFault {
 						// 请求级参数/审核拒绝：换号必然同样失败，不罚号立即透传上游状态码与原文。
 						return failUpstream(ue)
 					}
-					// 账号级原因（429 / 积分不足 / 401 会话 / 403 / 排队 UPSTREAM_BUSY）：按策略处置（UPSTREAM_BUSY 零动作）后换号。
+					// 账号级原因（429 / 积分不足 / 401 会话 / 403 11140 / 排队 UPSTREAM_BUSY）：按策略处置后换号。
 					h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, modelID, ue)
+					// 11140 判在设备/出口上：即便外层 HTTP 是 400/403，命中即停手不换号，并计入域连坐。
+					if h.noteRestriction(a, ue.Kind, ue.RawBody()) {
+						log.Printf("images miora %s model=%s: 命中 11140 账号限制，就地停手不换号（不提交新任务）", logfmt.UID8(a.UID), modelID)
+						stCode := ue.Status
+						if stCode < 400 {
+							stCode = http.StatusForbidden
+						}
+						return fail(stCode, "upstream_error", ue.Msg)
+					}
 					attempt++
 					if h.HoldsActive(acctRealm) {
 						return fail(http.StatusServiceUnavailable, "realm_hold",
@@ -381,6 +413,10 @@ func (h *Handler) executeMioraImage(ctx context.Context, req map[string]any, rea
 		}
 		status, code := http.StatusBadGateway, "upstream_error"
 		kind := upstream.MioraTaskFailureKind(task.ErrorCode, task.ErrorText)
+		if kind == upstream.ErrAccountFault {
+			// 终态失败若上游回的是账号风控限制，同样喂入域连坐计数（本请求已不换号）。
+			h.noteRestriction(a, kind, task.ErrorText)
+		}
 		if kind == upstream.ErrContentBlocked {
 			status, code = http.StatusBadRequest, "content_blocked"
 		} else if kind == upstream.ErrBadParams {
@@ -394,6 +430,11 @@ func (h *Handler) executeMioraImage(ctx context.Context, req map[string]any, rea
 		return fail(status, code, fullMsg)
 	}
 
+	// 纯名额阻塞（未发生真实提交被拒 lastSubmitUE 时）：回 429 pool_busy，不误报模型目录不可用或上游 502。
+	if !submittedPhaseReached && slots.blocked && lastSubmitUE == nil {
+		st.status, st.outcome = http.StatusTooManyRequests, "http_error"
+		return fail(http.StatusTooManyRequests, "pool_busy", "miora 候选账号在途名额占满，请稍后重试")
+	}
 	// 域闸暂停导致的无号可选：直接回 503 + Retry-After，绝不回退 legacy 撞域闸或绕过暂停。
 	if !submittedPhaseReached && (holdBlockedSeen || h.mioraAllCandidateDomainsHeld(realm)) {
 		st.status, st.outcome = http.StatusServiceUnavailable, "http_error"
@@ -442,6 +483,8 @@ func mioraWriteError(w http.ResponseWriter, err error) {
 	if errors.As(err, &ge) {
 		if ge.code == "realm_hold" {
 			w.Header().Set("Retry-After", "30")
+		} else if ge.code == "pool_busy" {
+			w.Header().Set("Retry-After", strconv.Itoa(poolBusyRetryAfterSec))
 		}
 		writeOpenAIError(w, ge.status, ge.code, ge.msg)
 		return

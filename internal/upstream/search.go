@@ -102,7 +102,7 @@ func (c *Client) agentTool(ctx context.Context, a *auth.Auth, path string, body 
 		if kind == ErrNone {
 			kind = ErrClient
 		}
-		return nil, &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200)}
+		return nil, &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200), Raw: string(raw)}
 	}
 	// 200 也可以是业务错误（信封外确有 code 字段：15003/15013 实测走 400，
 	// 但服务端若改用 200 返 code，这里必须拦住，否则把错误当结果透传）。
@@ -117,7 +117,7 @@ func (c *Client) agentTool(ctx context.Context, a *auth.Auth, path string, body 
 		if kind == ErrNone {
 			kind = ErrClient
 		}
-		return nil, &Error{Kind: kind, Status: resp.StatusCode,
+		return nil, &Error{Kind: kind, Status: resp.StatusCode, Raw: string(raw),
 			Msg: fmt.Sprintf("code=%d msg=%s", env.Code, truncate(env.Msg, 160))}
 	}
 	return json.RawMessage(raw), nil

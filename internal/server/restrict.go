@@ -1,7 +1,10 @@
 package server
 
 import (
+	"fmt"
 	"log"
+	"net/http"
+	"strconv"
 	"sync"
 	"time"
 
@@ -217,6 +220,30 @@ func (h *Handler) noteRestriction(acct *auth.Auth, kind upstream.ErrKind, body s
 	if restrictHold {
 		h.restrict.note(acct.Realm(), acct.UID, span, h.realmHealthy(acct.Realm()))
 	}
+	return true
+}
+
+// restrictionHoldRemaining 当前 11140 域级连坐暂停的剩余时长（0 = 未暂停或开关关闭）。
+func (h *Handler) restrictionHoldRemaining(realm string) time.Duration {
+	_, restrictHold, _ := h.holdsEnabled()
+	if !restrictHold || realm == "" {
+		return 0
+	}
+	return h.restrict.remaining(realm)
+}
+
+// restrictionHoldHTTP 若 realm 正处于 11140 连坐暂停，写出与 chat 一致的 503 + Retry-After +
+// account_restricted_hold 快速失败并返回 true；未暂停返回 false。chat 与媒体端点共用此唯一出口。
+func (h *Handler) restrictionHoldHTTP(w http.ResponseWriter, realm string) bool {
+	d := h.restrictionHoldRemaining(realm)
+	if d <= 0 {
+		return false
+	}
+	secs := int(d.Seconds() + 0.999)
+	w.Header().Set("Retry-After", strconv.Itoa(secs))
+	writeOpenAIErrorHint(w, http.StatusServiceUnavailable, "account_restricted_hold",
+		fmt.Sprintf("upstream restricted several accounts recently (403 / code 11140); dispatch paused for %ds to avoid further bans — do not rotate accounts or retry in a loop", secs),
+		"wait for the restriction hold to expire or appeal to WorkBuddy; rotating accounts during a restriction wave gets more of them banned")
 	return true
 }
 

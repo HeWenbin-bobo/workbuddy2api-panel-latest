@@ -1328,6 +1328,7 @@ func effortPolicyOf(cfg *Config) *upstream.EffortPolicy {
 		ClientPriority: cfg.Thinking.ClientPriority,
 		OverrideScope:  cfg.Thinking.OverrideScope,
 		ModelDefaults:  cfg.Thinking.ModelDefaults,
+		NoThinkModels:  cfg.Thinking.NoThinkModels,
 	}
 }
 

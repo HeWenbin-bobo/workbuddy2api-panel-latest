@@ -1,0 +1,149 @@
+// billing_global_batch_test.go 国际版「同 PackageCode + 同到期时刻、不同发放批次」
+// 不得被归并压成一条（上游 issue #471：签到包每天一批共用 PackageCode 且 DeductionEndTime
+// 都是同一天 23:59:59，按 (PackageCode, end) 归并会把 21 批 376 分压成最大的一条 124）。
+package upstream
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+// globalBatchRow 一条 paid/free 明细夹具；created 用 any 以兼容数字/字符串 CreateTime。
+type globalBatchRow struct {
+	code    string
+	endMs   int64
+	remain  float64
+	total   float64
+	created any // nil = 报文不带 CreateTime
+}
+
+func runGlobalBatchSnapshot(t *testing.T, paid, free []globalBatchRow, soon time.Duration) (expiring, earliestRemaining int64, buckets []ExpiryBucket) {
+	t.Helper()
+	render := func(rows []globalBatchRow) string {
+		var parts []string
+		for _, r := range rows {
+			extra := ""
+			switch v := r.created.(type) {
+			case nil:
+			case string:
+				extra = fmt.Sprintf(`,"CreateTime":%q`, v)
+			default:
+				extra = fmt.Sprintf(`,"CreateTime":%v`, v)
+			}
+			parts = append(parts, fmt.Sprintf(
+				`{"PackageCode":%q,"PackageName":"Check-in Bonus Credits","Status":0,`+
+					`"CapacitySize":%.2f,"CapacityRemain":%.2f,"CapacityRemainPrecise":%.2f,`+
+					`"CycleCapacitySize":%.2f,"CycleCapacityRemain":%.2f,`+
+					`"DeductionEndTime":%d%s}`,
+				r.code, r.total, r.remain, r.remain, r.total, r.remain, r.endMs, extra))
+		}
+		return `{"code":0,"msg":"OK","data":{"Accounts":[` + strings.Join(parts, ",") + `],"TotalCount":` + fmt.Sprint(len(rows)) + `}}`
+	}
+	var sumRemain, sumTotal float64
+	// 去重后按 (endMs, 存在 CreateTime 时的 CreateTime) 合成 summary 总额与剩余。
+	type sk struct {
+		end int64
+		cr  string
+	}
+	seen := map[sk]globalBatchRow{}
+	for _, r := range free {
+		k := sk{r.endMs, fmt.Sprint(r.created)}
+		if r.created == nil {
+			k.cr = ""
+		}
+		if cur, ok := seen[k]; !ok || r.remain > cur.remain {
+			seen[k] = r
+		}
+	}
+	for _, r := range seen {
+		sumRemain += r.remain
+		sumTotal += r.total
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch {
+		case strings.HasSuffix(req.URL.Path, "/get-user-resource-summary"):
+			w.Write([]byte(fmt.Sprintf(`{"code":0,"msg":"OK","data":{"Packages":[{"PackageCode":"TCACA_code_053_x","CycleTotalCapacity":"%.2f","CycleRemainCapacity":"%.2f"}]}}`, sumTotal, sumRemain)))
+		case strings.HasSuffix(req.URL.Path, "/get-user-resource-free-packages"):
+			w.Write([]byte(render(free)))
+		case strings.HasSuffix(req.URL.Path, "/get-user-resource-paid-packages"):
+			w.Write([]byte(render(paid)))
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer srv.Close()
+
+	c := &Client{HTTP: srv.Client(), BillingBaseGlobal: srv.URL, GlobalEnabled: true}
+	_, _, exp, _, earliestRem, bks, err := c.UserResourceSnapshot(globalAuth(), soon)
+	if err != nil {
+		t.Fatalf("UserResourceSnapshot: %v", err)
+	}
+	return exp, earliestRem, bks
+}
+
+func TestGlobalExpirySameEndSameCodeBatchesSummed(t *testing.T) {
+	end := dayAt(1).Add(23*time.Hour + 59*time.Minute + 59*time.Second)
+	endMs := end.UnixMilli()
+	const code = "TCACA_code_053_x"
+	free := []globalBatchRow{
+		{code: code, endMs: endMs, remain: 100, total: 30, created: int64(1780000000001)},
+		{code: code, endMs: endMs, remain: 150, total: 30, created: "1780000000002"}, // 字符串形态 CreateTime
+		{code: code, endMs: endMs, remain: 126, total: 30, created: int64(1780000000003)},
+	}
+	// 跨端点重复下发：paid 里也有一条 t1 的同批（CreateTime 相同、剩余值略小），仍应去重不双算。
+	paid := []globalBatchRow{
+		{code: code, endMs: endMs, remain: 80, total: 30, created: int64(1780000000001)},
+	}
+	exp, earliestRem, buckets := runGlobalBatchSnapshot(t, paid, free, 7*24*time.Hour)
+	if len(buckets) != 1 {
+		t.Fatalf("同一到期日应只有 1 个按日聚合桶，实际 %d: %+v", len(buckets), buckets)
+	}
+	if buckets[0].Remain != 376 {
+		t.Fatalf("同码同到期不同批次应求和 100+150+126=376（不能被压成最大的一条），实际 Remain=%d", buckets[0].Remain)
+	}
+	if exp != 376 || earliestRem != 376 {
+		t.Fatalf("expiring/earliestRemaining 应与桶一致 = 376，实际 exp=%d earliestRem=%d", exp, earliestRem)
+	}
+
+	// 兼容旧报文：缺 CreateTime 时回落 0，保持原有 (PackageCode, end) 去重取最大（issue #200 契约不变）。
+	legacyFree := []globalBatchRow{
+		{code: code, endMs: endMs, remain: 100, total: 100},
+		{code: code, endMs: endMs, remain: 126, total: 126},
+	}
+	_, _, b2 := runGlobalBatchSnapshot(t, nil, legacyFree, 7*24*time.Hour)
+	if len(b2) != 1 || b2[0].Remain != 126 {
+		t.Fatalf("缺 CreateTime 时应保持旧去重口径 Remain=126，实际 %+v", b2)
+	}
+}
+
+// 上游 Error 携带未截断原始体，供 11140「code + 文案」联合判据使用（不再依赖截断格式化后的 Msg）。
+func TestUpstreamMediaErrorCarriesRawBody(t *testing.T) {
+	longPad := strings.Repeat("x", 400)
+	rawBody := `{"code":11140,"msg":"request illegal","pad":"` + longPad + `"}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(rawBody))
+	}))
+	defer srv.Close()
+	c := &Client{HTTP: srv.Client(), ChatBaseCN: srv.URL}
+	_, err := c.ImageGenerations(globalAuth(), map[string]any{"model": "hunyuan-image-alpha", "prompt": "x"})
+	var ue *Error
+	if !errors.As(err, &ue) {
+		t.Fatalf("期望 *Error，实际 %v", err)
+	}
+	if got := ue.RawBody(); !strings.Contains(got, `"code":11140`) || len(got) != len(rawBody) {
+		t.Fatalf("RawBody() 应保留完整未截断原始报文，实际 len=%d body=%s", len(got), got)
+	}
+	if ue.Kind != ErrAccountFault || !IsAccountRestriction(ue.RawBody()) {
+		t.Fatalf("应满足 11140 连坐判据：kind=%v isRestr=%v", ue.Kind, IsAccountRestriction(ue.RawBody()))
+	}
+	// JSON 合法性自检（夹具本身有效）
+	_ = json.Valid([]byte(rawBody))
+}

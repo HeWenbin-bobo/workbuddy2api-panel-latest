@@ -1,10 +1,10 @@
 # AGENTS 参考资料：踩过的坑（Bug 教训，勿重蹈）
 
-> 本文件从 `AGENTS.md` 拆出（2026-12-24）。**排查 / 回写历史缺陷教训时读这里**；编号是历史交叉引用的稳定标识，不因整理而重排，新增从最大编号 +1 开始（当前下一条为 61）。
+> 本文件从 `AGENTS.md` 拆出（2026-12-24）。**排查 / 回写历史缺陷教训时读这里**；编号是历史交叉引用的稳定标识，不因整理而重排，新增从最大编号 +1 开始（当前下一条为 65）。
 
 ## 踩过的坑（Bug 教训，勿重蹈）
 
-> 编号是历史交叉引用的稳定标识，不因整理而重排。新增教训从当前最大编号 +1 开始（当前下一条为 61）。按函数名、提交号或错误文本全文检索。
+> 编号是历史交叉引用的稳定标识，不因整理而重排。新增教训从当前最大编号 +1 开始（当前下一条为 65）。按函数名、提交号或错误文本全文检索。
 >
 > **分段索引**（按编号查主题）：
 >
@@ -189,3 +189,13 @@
   - ② **非幂等计费提交的「超时 / 5xx」不等于「没建任务」**：miora `/tasks` 是 POST 建任务，同步模型还会在 POST 里阻塞出图。传输超时、502、或 200 但缺 `task_id` 时上游可能已受理扣费，带 `Idempotency-Key` 也**绝不能换号（等于新幂等键重买一次）或回退 legacy 重发**。网关用 `httptrace.ClientTrace.WroteRequest` 精确记录请求体是否完整写出：只有未写出（DNS/拨号/写请求前断连）和明确 4xx 拒绝才允许换号（换号生成新幂等键），其余一律 `NoReplay` 直接报错给客户端。
   - ③ **预签名 PUT 绝不能带业务头；新 HTTP 出口一律过统一 `do` 出口**：`mioraPutBytes` 若顺手调 `BillingHeaders` 或把 COS 响应的 `headers` 混进业务头，会把 `Authorization: Bearer` 发给预签名地址导致签名校验失败或泄漏 token（PUT 必须只带 `upload.headers`，并禁跟随 3xx）。同时本仓 `internal/upstream/proxy_test.go` 有 AST 守卫禁止在 `proxy.go` 之外写 `c.xxx.Do(...)`（连 `c.mioraInitOnce.Do` 这种 `sync.Once.Do` 都会被拦！），需要自定义超时/禁跳转时应在 `proxy.go` 里加统一出口方法（如 `doMioraHTTP`）复用 `clientFor` 与 `ProxyPool.Do`；缓存惰性初始化用 `atomic.Pointer.CompareAndSwap` 替代字段上的 `.Do`。
   - ④ **Windows Git Bash 下 GNU tar `-cf C:/path/x.tar` 会把 `C` 当远程主机名导致产包失败，进而把变异验证做成「全假 RED」**：tar 没生成时 Docker `-v` 会挂载出空目录/自动建目录，容器里解压失败、`go test` 在空目录报错退出码也是 1，只看退出码非 0 会把「源码不存在」误判成「7 项变异全部必红通过」。正确姿势：① 打包用 `tar -cf - ... > file` 或相对文件名落盘并 `ls -lh` 核实非空；② 变异脚本先跑未变异基线确认 **GREEN（rc=0）**；③ 变异后必须断言非零退出码 **且输出里出现预期测试名的 `--- FAIL: <TestName>`** 且不含编译失败。此外本机 Windows 下给容器传文件用 `docker cp` 而非长 tar 管道，重启容器内进程只按精确 PID 杀。
+
+- **62. 只给 chat 接的风控/配额护栏，媒体与「托管工具内部调用」会原样绕过（一个请求 0.00s 连禁 3 号）**（2026-12-31，上游 issue #467/PR #468 对照 + 本仓 RED 复现）：
+  - 本仓 `noteRestriction` 原先只挂在 `chatCompletions` 三处，`images()`/`imageGenerate()`/`videos()` 与 miora 循环都只 `applyErrorPolicy` 后换号——单测 RED 里一个出图/出视频请求 **0.00 秒连续把 3 个号 11140 禁用**，且 `h.restrict` 连坐计数从未喂入、域暂停永不触发。`Pool.Acquire/Release` 同样只在 chat 调用，`max_in_flight=1` 时出图实测并发峰值 5（miora 4）。**教训**：① 新增端点或新通道（miora）复制循环骨架时，`noteRestriction`（止损 + 喂连坐）与 `Acquire/Release` 要和 `applyErrorPolicy` 当「三件套」一起搬；② `SetRealmHold` 只在 `main.go` 接线导致裸 `NewHandler` 单测没域闸——把接线收进 `NewHandler`；③ 入参校验通过、真正调上游前才抢名额，抢不到退回积分 hold 且 `delete(tried, uid)` 不拉黑账号。
+- **63. 跨域（`realm=""`）查倍率键落进 `cn` 桶；`Error.Msg` 截断串不能喂精确码判据；看门狗 `unref` 会漏进同族另一份脚本**（2026-12-31）：
+  - ① `upstream.ModelRate` 的 `realmKey("")` 返回 `"cn"`，跨域选号（miora 裸模型/缺省模型）把 `realm=""` 传进 `floorBlockedForRealmModel` 会让 global 号拿到 CN 免费倍率绕过积分保底；同次选号里 `requestCostEstimateLocked` 做了 `if realm=="" { realm = e.a.Realm() }` 而保底函数漏做——**同一域判断出现两处写法必漂移，抽 `rateRealmForEntry` 共用**。测试注入 `SetModelRateOf` 闭包模拟倍率表时也必须模拟 `realm==""` 归 `cn` 的真实行为，否则闭包把 `""` 返回成收费值会测不出 bug（首轮假绿教训）。
+  - ② `upstream.Error.Msg` 是 `code=%d msg=...` 格式化或截 200 字符的摘要，把它传给要求 `"code":11140` + `request illegal` 同时在场的 `IsAccountRestriction` 会漏判或误配——需要原始报文的判据一律读 `Error.RawBody()`（未截断 `Raw` 优先、未填回落 `Msg`）。
+  - ③ 12-30 在独立脚本 `generate.cjs` 学到「Node 看门狗绝不能 `unref`」，却只改了脚本没 grep 同仓另一份内嵌 helper `deviceTokenHelperScript`——内置 feeder helper 里 `watchdog` 与泵 `timer` 双双 `unref`，SDK 纯 Promise 挂起时事件循环无 ref 句柄直接毫秒级 `exit 0` 空输出退出。**教训**：同一运行时教训修两处内嵌/外置脚本时，先 `grep -rn "unref" internal/ scripts/` 把同族实例全找出来一次修齐，并用「永不 settle 的纯 Promise + 真 node 子进程」测试断言超时回执文件落盘。
+- **64. 探活只查余额 200 就报「已解封」是假绿；`message` 快照不是 `delta` 分片，不能套单一 latch 或 append**（2026-12-31）：
+  - ① `probe_ban` 原注释断言「11140 会在余额查询原样返回」，上游 #467 真机实测直接证伪（7 个 11140 号余额全 200，revive 后 chat 2 秒内再次全 11140）。**教训**：探活结论的适用范围必须与探测端点一致——查余额只能回答「余额/登录态是否被拦」，回答「业务封禁是否解除」必须发最小业务探活；`UserResource` 200 改判 `billing_ok` 并在 UI 提供用户确认后的 `?deep=1` 真实业务探活。
+  - ② `choices[].message` 是完整快照：对 `Aggregate` 用「`!gotAnyContent` 才并」会丢掉正文之后的 `message.tool_calls` 或拼出 `"思考中思考中"` / 非法 `arguments`；改成「字段只消费一次 latch」又会丢连续递增快照（`"Hello"` → `"Hello world"`）的后半段——**聚合按字段非空覆盖、流式透传做前缀差分转 `delta`** 才是三种形态（单帧、累计快照、独立分片/混发 delta）都正确的解。且流式里必须**先转 `delta` 再跑工具名归一与脱敏还原**，否则快照里的 `tool_calls` 永远绕开 id/type/name 契约。

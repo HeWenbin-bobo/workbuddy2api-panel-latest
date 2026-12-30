@@ -998,7 +998,7 @@ function renderAccounts(list) {
         '<button class="xs ghost" data-a="balance" data-u="' + esc(s.uid) + '"' + (s.enterprise ? ' title="刷新企业版已分配额度（上游 get-enterprise-user-usage）"' : '') + '>' + (s.enterprise ? '额度' : '余额') + '</button>',
         (personal ?
           '<button class="xs ghost" data-a="tasks" data-u="' + esc(s.uid) + '">任务</button>' : ''),
-        (frozen ? '<button class="xs ghost" data-a="probe_ban" data-u="' + esc(s.uid) + '" title="只读探测上游是否已解封：不 revive、不参与选号、不改任何状态">探活</button>'
+        (frozen ? '<button class="xs ghost" data-a="probe_ban" data-u="' + esc(s.uid) + '" title="只读探测是否解封：不 revive、不改池状态。默认查余额（11140 在余额接口可能不返回，余额正常≠已解封），确认后可做最小业务探活">探活</button>'
                 : (anyFrozen ? '' : null)),
         (frozen ? '<button class="xs primary" data-a="revive" data-u="' + esc(s.uid) + '">解冻</button>'
                 : (s.paused ? '<button class="xs primary" data-a="resume" data-u="' + esc(s.uid) + '">恢复选号</button>'
@@ -1480,18 +1480,29 @@ $('accBody').addEventListener('click', async ev => {
       toast('余额已更新：' + r.credits + (r.credits_total > 0 ? ' / ' + r.credits_total : ''), 'ok');
     } else if (a === 'probe_ban') {
       // 只读探测：后端不改任何池状态，所以这里**不刷新** overview（没有变化）。
-      // 结论用 toast 说清处置动作，而不是只报一句「仍被封」——运维要知道下一步做什么。
-      const r = await api('accounts/' + encodeURIComponent(u) + '/probe_ban', { method: 'POST' });
+      // 文案以后端 advice 为唯一权威（判据同源），map 只兜底颜色与旧后端无 advice 时的文案。
+      // 注意：余额接口 200 不代表 11140 业务封禁已解除（上游 #467 实测），billing_ok 须二次确认才发业务探活。
       const map = {
-        lifted: ['已解封，可以点「解冻」恢复使用', 'ok'],
+        lifted: ['业务探活通过：已解封，可以点「解冻」恢复使用', 'ok'],
+        billing_ok: ['余额接口正常，但 11140 封禁在余额接口可能不体现，未确认业务解封', 'warn'],
         still_banned: ['仍被封禁，继续等待（勿反复 revive，可能加重风控）', 'warn'],
         blocked: ['会话仍有效，但被上游风控拦截（可能仍是封禁）—— 继续观察', 'warn'],
         session_dead: ['不是封禁问题 —— 登录态失效，需重新登录', 'warn'],
         inconclusive: ['探测无明确结论（网络/限流等），稍后再试', 'warn'],
         unknown: ['无法探测：上游客户端未配置', 'err'],
       };
-      const m = map[r.verdict] || [r.verdict + (r.detail ? '：' + r.detail : ''), 'warn'];
-      toast(m[0], m[1]);
+      const showProbe = r => {
+        const m = map[r.verdict] || [r.verdict, 'warn'];
+        toast(r.advice || m[0], m[1]);
+      };
+      const r = await api('accounts/' + encodeURIComponent(u) + '/probe_ban', { method: 'POST' });
+      showProbe(r);
+      if (r.verdict === 'billing_ok' && typeof confirm === 'function' &&
+          confirm('余额接口正常，但 11140 业务封禁在余额接口可能不体现。\n\n是否发一次最小业务探活（约 1 token 的 chat 请求，25 秒超时；不改池状态、不自动解冻）确认是否已解封？')) {
+        toast('正在执行最小业务探活…', 'warn');
+        const r2 = await api('accounts/' + encodeURIComponent(u) + '/probe_ban?deep=1', { method: 'POST' });
+        showProbe(r2);
+      }
       return; // 探测不改变状态，跳过下面的 loadOverview
     } else if (a === 'revive') {
       await api('accounts/' + encodeURIComponent(u) + '/revive', { method: 'POST' });
@@ -2264,9 +2275,11 @@ $('mdBody').addEventListener('click', async ev => {
   // 「测」选择浮层挂在 body 上（position:fixed 贴着按钮），不塞进 td：
   // ① 模型表列多横向滚动时内联浮层会被挤出视口，用户点了像没反应（上游 PR #444 c19e3f8）；
   // ② 彻底绕开「btn 不是 cell 直接子节点」导致的 insertBefore NotFoundError（issue #334）。
+  // 保留原账号列表默认顺序（兼容既有交互与测试），末尾附「自动选号」项：不选号时后端按模型域与权重挑健康号。
   const opts = list.map(s => '<option value="' + esc(s.uid) + '">' +
     esc(remarkText(s.uid, s.nickname || String(s.uid).slice(0, 8))) +
-    '（' + (s.realm === 'global' ? '国际版' : '国内版') + (s.disabled ? '·停用' : '') + '）</option>').join('');
+    '（' + (s.realm === 'global' ? '国际版' : '国内版') + (s.disabled ? '·停用' : '') + '）</option>').join('') +
+    '<option value="">自动选号（健康号优先）</option>';
   const box = document.createElement('div');
   box.setAttribute('data-test-pick', id);
   box.style.cssText = 'position:fixed;z-index:120;display:flex;flex-wrap:wrap;gap:6px;align-items:center;' +
@@ -2337,7 +2350,7 @@ $('mdBody').addEventListener('click', async ev => {
     // 点了国际站的模型却选了国内站的号：上游必然 11102/11158，先点名，别让人以为是号坏了。
     if (r.realm_mismatch) bits.push('号在' + (r.account_realm === 'global' ? '国际站' : '国内站'));
     mdTestResults[id] = '<div class="id" style="color:' + (r.ok ? 'var(--ok)' : 'var(--err)') + '">' +
-      esc(head + bits.join(' · ')) + '</div><div class="id" style="color:var(--ink-3)">' + esc(who) + '</div>';
+      esc(head + bits.join(' · ')) + '</div><div class="id" style="color:var(--ink-3)">' + esc(sel.value === '' && r.uid ? ('自动选中 ' + String(r.uid).slice(0, 8)) : who) + '</div>';
     renderModels();
     toast(r.ok ? '可用：' + id : '不可用：' + id + (r.detail ? '（' + r.detail + '）' : ''), r.ok ? 'ok' : 'err');
   });
@@ -3114,6 +3127,7 @@ const CFG_MAP = {
   models_merge_aliases_in_usage: ['models', 'merge_aliases_in_usage'],
   thinking_enabled: ['thinking', 'enabled'],
   thinking_default_effort: ['thinking', 'default_effort'],
+  no_think_models: ['thinking', 'no_think_models'],
   cn_chat_base: ['cn', 'chat_base'], cn_billing_base: ['cn', 'billing_base'],
   global_chat_base: ['global', 'chat_base'], global_billing_base: ['global', 'billing_base'],
 };
@@ -3329,6 +3343,7 @@ function collectConfig() {
       // 逗号/空白分隔的列表字段：空 = 显式清空黑名单（空数组照发，否则删不掉条目）。
       // 白名单同款语义（issue #68）：空串显式发空数组 = 关闭白名单。
       if (name === 'models_hidden' || name === 'models_allowed') v = raw.split(/[,，\s]+/).filter(Boolean);
+      else if (name === 'no_think_models') v = raw.split(/[,，\s]+/).filter(Boolean);
       // 额度扫描模型白名单：同样的列表语义，空串 = 显式发空数组（回落「按实测模型自动选」）。
       else if (name === 'quota_scan_models') v = raw.split(/[,，\s]+/).filter(Boolean);
       // 入站 IP 黑名单（issue #244）：同上，空串 = 发空数组（清空黑名单，不是「没改」）。
@@ -3663,9 +3678,15 @@ function stopPoll() { if (loginTimer) { clearInterval(loginTimer); loginTimer = 
 let pollFails = 0;
 const POLL_MAX_FAILS = 20;
 async function pollLogin() {
-  if (!loginState) return;
+  // 在飞去重 + 会话归属守卫（挂函数私有属性，不声明顶层 let，兼容 TestAppJS vm 切片）：
+  // 防止慢请求重叠；防止关掉登录 A 又开登录 B 后，A 迟到的 done/410 停掉 B 的轮询或关掉 B 的弹窗。
+  if (!loginState || pollLogin._inFlight) return;
+  const stateAtStart = loginState;
+  pollLogin._inFlight = true;
   try {
-    const r = await api('login/poll?state=' + encodeURIComponent(loginState));
+  try {
+    const r = await api('login/poll?state=' + encodeURIComponent(stateAtStart));
+    if (stateAtStart !== loginState) return;
     pollFails = 0;
     if (r.fatal) {
       // 上游许可类终态（席位满 / 许可证过期 / 试用到期）：重试无意义，直接把上游
@@ -3690,9 +3711,10 @@ async function pollLogin() {
     // 「等待中」不知道要不要重来。90s 后给一次可操作提示，别让他空等。
     if (!r.done && loginStartAt && Date.now() - loginStartAt > 90000 && $('addErr').hidden) {
       $('addErr').hidden = false;
-      $('addErr').textContent = '仍在等待浏览器完成登录。若浏览器已显示「登录失败」，请关闭本窗口重新获取授权链接（链接 15 分钟内有效）。';
+      $('addErr').textContent = '仍在等待登录授权。若手机/浏览器端已提示「请返回客户端点击重新发起登录」、多次要求验证码或显示登录失败，说明本次授权可能被上游风控拦截：请关闭本窗口重新获取授权链接，不要连续重复输验证码（反复重登会推高风险分）。';
     }
   } catch (e) {
+    if (stateAtStart !== loginState) return;
     if (e.status === 404 || e.status === 410) {
       stopPoll();
       $('addReady').hidden = true;
@@ -3711,6 +3733,7 @@ async function pollLogin() {
     $('addErr').hidden = false;
     $('addErr').textContent = '网络中断，自动重试中（' + pollFails + '/' + POLL_MAX_FAILS + '）：' + e.message;
   }
+  } finally { pollLogin._inFlight = false; }
 }
 function closeAdd() {
   if ($('addVeil')._closeTimer) { if (typeof clearTimeout === 'function') clearTimeout($('addVeil')._closeTimer); $('addVeil')._closeTimer = null; }

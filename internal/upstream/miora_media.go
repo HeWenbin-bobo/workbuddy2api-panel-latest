@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
 )
@@ -152,9 +153,31 @@ func matchMioraChoice(val string, allowed []string, isResolution bool) (string, 
 	return "", false
 }
 
+// mioraSizeConstraintFromMap 解析 sizeConstraint：camelCase 优先，兼容蛇形/短横线/侧长别名。
+func mioraSizeConstraintFromMap(sc map[string]any) MioraSizeConstraint {
+	pickNum := func(keys ...string) int64 {
+		for _, k := range keys {
+			if v, ok := sc[k]; ok {
+				if n := numOrZero(v); n > 0 {
+					return int64(n)
+				}
+			}
+		}
+		return 0
+	}
+	return MioraSizeConstraint{
+		MinPixels:     pickNum("minPixels", "min_pixels"),
+		MaxPixels:     pickNum("maxPixels", "max_pixels"),
+		MinEdge:       pickNum("minEdge", "min_edge", "minSide", "min_side"),
+		MaxEdge:       pickNum("maxEdge", "max_edge", "maxSide", "max_side"),
+		PixelMultiple: pickNum("pixelMultiple", "pixel_multiple"),
+	}
+}
+
 func parseSizeWH(s string) (int64, int64, bool) {
 	s = strings.TrimSpace(strings.ToLower(s))
 	s = strings.ReplaceAll(s, "×", "x")
+	s = strings.ReplaceAll(s, "*", "x")
 	parts := strings.Split(s, "x")
 	if len(parts) != 2 {
 		return 0, 0, false
@@ -646,12 +669,28 @@ func BuildMioraImagePlan(s *MioraModelSpec, req map[string]any) (*MioraImagePlan
 		size = res
 	}
 
-	// 背景透明：仅模型显式支持时接受
+	// 背景透明：仅模型显式声明 supportsBackground=true 时接受（hy-image-3.5 等未开放模型本地拒绝，不静默忽略）。
 	if bg := strings.TrimSpace(strAny(req["background"])); bg != "" {
 		if !strings.EqualFold(bg, "transparent") {
 			return nil, &MioraParamError{"background 仅支持 transparent"}
 		}
+		if !s.SupportsBackground {
+			return nil, &MioraParamError{"该模型未声明支持透明背景（supportsBackground=false），不支持 background=transparent"}
+		}
 		params["background"] = "transparent"
+	}
+	// output_format：显式传了绝不静默丢弃（默认会无提示出 PNG）。jpg 归一 jpeg，枚举校验。
+	if of := strings.TrimSpace(strAny(req["output_format"])); of != "" {
+		switch strings.ToLower(of) {
+		case "png":
+			params["output_format"] = "png"
+		case "jpeg", "jpg":
+			params["output_format"] = "jpeg"
+		case "webp":
+			params["output_format"] = "webp"
+		default:
+			return nil, &MioraParamError{"output_format 仅支持 png / jpeg / webp"}
+		}
 	}
 	if q := strings.TrimSpace(strAny(req["quality"])); q != "" {
 		// 仅在非标准质量词时透传（low/medium/high 在部分模型由 size 档替代，直接透传原值给上游判）
@@ -691,6 +730,17 @@ func BuildMioraImagePlan(s *MioraModelSpec, req map[string]any) (*MioraImagePlan
 				d = "0"
 			}
 			params["footnote"] = d
+		}
+	}
+	// footnote 长度与控制字符护栏（codebuddy2api 同口径：≤32 字符且不含控制字符，防超长/控制注入）。
+	if fnv, ok := params["footnote"].(string); ok {
+		if len([]rune(fnv)) > 32 {
+			return nil, &MioraParamError{"footnote 自定义文本不能超过 32 个字符"}
+		}
+		for _, r := range fnv {
+			if unicode.IsControl(r) {
+				return nil, &MioraParamError{"footnote 不能包含控制字符"}
+			}
 		}
 	}
 	return &MioraImagePlan{Params: params, RefURLs: refs, Size: size}, nil
