@@ -143,6 +143,12 @@ upstream:
     - Axiaohungry/dsh-llm-workbuddy
     # DSH 插件：WorkBuddy 5.13.x 桌面端头 + Turing X-Device-Token 说明最细（PR #64）
     - dsh-plugin-lab/dsh-workbuddy-bridge
+    # misakano + niyou 双血脉缝合社区版：12153 域止损、令牌文件 JSON、strict 防重放（12-30 巡查对照）
+    - justin0406/workbuddy2api-hub
+    # OpenCode/Magpie WorkBuddy 插件增强版：按域隔离 Turing 参数、keychainStorage 关闭口径（12-30 对照）
+    - DingTom23/opencode-workbuddy-auth-dsh
+    # 签到风控与客户端契约对照：check-in blocked 误禁/误重试教训（PR #2）
+    - Ka9e12/workbuddy-api-proxy
     # 自带 OAuth 设备码登录（不依赖桌面 App），多账号轮转与失败冷却
     - molly-ovo/dsh-workbuddy-oauth
     # Cloudflare Worker 版多平台签到：每账号剩余积分/到期与收益趋势

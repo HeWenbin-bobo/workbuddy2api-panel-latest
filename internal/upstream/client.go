@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -352,7 +353,7 @@ func SoftRateResetLoc() *time.Location { return softRateResetLoc }
 // ponytail: 两者共用一套模型级判定；TTL 不共用——6004 带额度窗口（有墙钟时对齐，
 // 没有时退避），14003 是瞬时繁忙，由 CooldownModelBusy 给独立短档（60s 起、封顶 3m），
 // 不套 soft_rate 的 600s→2h 阶梯。
-const modelRateLimitCodes = "6004|14003"
+const modelRateLimitCodes = "6004|14003|14024"
 
 // modelBusyCode 「当前模型请求繁忙」的业务 code（modelRateLimitCodes 的子集）。
 const modelBusyCode = "14003"
@@ -589,6 +590,10 @@ func hasBusinessCode(body, want string) bool {
 	}
 	return walk(root)
 }
+
+// HasBusinessCode 导出精确业务码判据（递归匹配 JSON 中 code 字段的精确值，支持数字与字符串形态）。
+// 供 server 层需要按上游业务码透传/分支（如 modelQuotaCode）时复用，避免各自写子串匹配误配尾号。
+func HasBusinessCode(body, want string) bool { return hasBusinessCode(body, want) }
 
 // hasBusinessEnvelope 报告错误 body 是否携带上游业务信封形态（JSON 且含
 // `"code":` 或 `"msg":` 字段）。WAF 403 判定（IsWafBlocked）用「无业务信封」
@@ -892,6 +897,11 @@ func Classify(status int, body string) ErrKind {
 	// 判定；无该 code 的 "credits exhausted" 文案仍保持普通 429 的软限流语义。
 	if status == http.StatusTooManyRequests && hasBusinessCode(body, "14018") {
 		return ErrHardCredit
+	}
+	// 14024 UsageLimitExceededModelPool：该模型到达使用限额，账号与其它模型仍可用。
+	// 不分状态码一律归按模型软限流（配合 IsModelRateLimit 的 14024 → 只冷却 (账号,模型)）。
+	if hasBusinessCode(body, "14024") {
+		return ErrSoftRate
 	}
 	// 6020「queue.waiting.title」/ 6021「queue.full.title」渠道级排队/队列满：上游
 	// 容量信号，不是账号限流。判在 429 兜底之前——按 ErrSoftRate 罚号会与全冷却兜底
@@ -1253,9 +1263,10 @@ type Client struct {
 	// DeviceTokenIntl 国际版是否也发送 X-Device-Token（默认 false：只在 CN 发）。
 	DeviceTokenIntl bool
 
-	// dtCfgMu 保护上面三个配置字段与 deviceTokenMaxLen（面板保存配置热生效，与请求路径并发读写）。
+	// dtCfgMu 保护上面三个配置字段与 deviceTokenMaxLen / deviceTokenMaxAge（面板保存配置热生效，与请求路径并发读写）。
 	dtCfgMu           sync.RWMutex
 	deviceTokenMaxLen int
+	deviceTokenMaxAge time.Duration
 
 	// dtPushMu/dtPushGlobal/dtPushByUID 面板 API 推送的内存设备令牌（不落盘）。
 	dtPushMu     sync.RWMutex
@@ -3524,52 +3535,10 @@ type CreditPackage struct {
 // 字段选择与 UserResourceDetailed 的聚合口径一致：CycleCapacitySize > 0 时按
 // 周期字段算，否则按 Capacity 字段算——两条路径不能混，否则同一个包会被算两次。
 func (c *Client) CreditPackages(a *auth.Auth) ([]CreditPackage, int64, int64, error) {
-	now := time.Now()
-	body := map[string]any{
-		"PageNumber":               1,
-		"PageSize":                 100,
-		"ProductCode":              "p_tcaca",
-		"Status":                   []int{0, 3},
-		"PackageEndTimeRangeBegin": now.Format(packageEndLayout),
-		"PackageEndTimeRangeEnd":   now.Add(365 * 101 * 24 * time.Hour).Format(packageEndLayout),
-	}
-	data, err := c.billingMeterJSON(a, c.billingMeterPaths(a), http.MethodPost, body)
+	packs, err := c.fetchCNPackagesAll(a)
 	if err != nil {
 		return nil, 0, 0, err
 	}
-	// 注意层级：doJSON 已经解过 apiEnvelope 并返回 env.Data，所以这里从
-	// Response 开始解析——**不能**再套一层 Code/Data，否则 Accounts 恒为空，
-	// 表现为「每个号都 0 个包」（实测踩过）。
-	var resp struct {
-		Response struct {
-			Data struct {
-				Accounts []struct {
-					PackageName         string `json:"PackageName"`
-					CapacityRemain      int64  `json:"CapacityRemain"`
-					CapacityUsed        int64  `json:"CapacityUsed"`
-					CapacitySize        int64  `json:"CapacitySize"`
-					CycleCapacityRemain int64  `json:"CycleCapacityRemain"`
-					CycleCapacityUsed   int64  `json:"CycleCapacityUsed"`
-					CycleCapacitySize   int64  `json:"CycleCapacitySize"`
-					// DeductionEndTime 真实扣费截止（epoch 毫秒）；CycleEndTime 只是
-					// 月度计量周期，套餐型包两者可差数年（见 packageEndAt 注释）。
-					DeductionEndTime int64  `json:"DeductionEndTime"`
-					ExpiredTime      string `json:"ExpiredTime"`
-					CycleEndTime     string `json:"CycleEndTime"`
-					// 发放时刻（epoch 毫秒）。
-					CreateTime     int64  `json:"CreateTime"`
-					PackageCode    string `json:"PackageCode"`
-					SubProductCode string `json:"SubProductCode"`
-					SubProductName string `json:"SubProductName"`
-					CapacityUnit   string `json:"CapacityUnit"`
-				} `json:"Accounts"`
-			} `json:"Data"`
-		} `json:"Response"`
-	}
-	if err := json.Unmarshal(data, &resp); err != nil {
-		return nil, 0, 0, fmt.Errorf("packages parse: %w", err)
-	}
-	packs := resp.Response.Data.Accounts
 	out := make([]CreditPackage, 0, len(packs))
 	var sumRemain, sumSize int64
 	for _, p := range packs {
@@ -3582,30 +3551,18 @@ func (c *Client) CreditPackages(a *auth.Auth) ([]CreditPackage, int64, int64, er
 			SubProductCode: p.SubProductCode,
 			SubProductName: p.SubProductName,
 		}
-		if end, ok := packageEndAt(p.DeductionEndTime, p.ExpiredTime, p.CycleEndTime); ok {
+		if end, ok := packageEndAt(int64(p.DeductionEndTime), string(p.ExpiredTime), string(p.CycleEndTime)); ok {
 			cp.EndTime = end.Format(packageEndLayout)
 			cp.ExpiresAt = end.UnixMilli()
 		}
 		// CreateTime 是 epoch 毫秒；0 表示上游没给，留空而不是伪造 1970。
 		if p.CreateTime > 0 {
-			cp.CreatedAt = time.UnixMilli(p.CreateTime).Format(time.RFC3339)
+			cp.CreatedAt = time.UnixMilli(int64(p.CreateTime)).Format(time.RFC3339)
 		}
-		if p.CycleCapacitySize > 0 {
+		r, u, s := p.remainUsedSize()
+		cp.Remain, cp.Used, cp.Size = r, u, s
+		if float64(p.CycleCapacitySize) > 0 || float64(p.CycleCapacitySizePrecise) > 0 {
 			cp.Cycle = true
-			cp.Remain, cp.Size = p.CycleCapacityRemain, p.CycleCapacitySize
-			cp.Used = cp.Size - cp.Remain
-			if p.CycleCapacityUsed > cp.Used {
-				cp.Used = p.CycleCapacityUsed
-				cp.Remain = cp.Size - cp.Used
-			}
-			if cp.Remain < 0 {
-				cp.Remain = 0
-			}
-		} else {
-			cp.Remain, cp.Used, cp.Size = p.CapacityRemain, p.CapacityUsed, p.CapacitySize
-			if cp.Used == 0 && cp.Size > cp.Remain {
-				cp.Used = cp.Size - cp.Remain
-			}
 		}
 		sumRemain += cp.Remain
 		sumSize += cp.Size
@@ -3662,6 +3619,16 @@ func parsePackageEndTime(raw string) (time.Time, bool) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return time.Time{}, false
+	}
+	// epoch 秒（10 位）或毫秒（13 位）数字形态：上游偶发下发纯时间戳（含字符串数字），
+	// 只在 10~13 位长度内解析，拒绝短占位串（"1"、"0001" 之类）。
+	if len(raw) == 10 || len(raw) == 13 {
+		if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 946684800 {
+			if len(raw) == 10 {
+				return time.Unix(n, 0).In(softRateResetLoc), true
+			}
+			return time.UnixMilli(n).In(softRateResetLoc), true
+		}
 	}
 	// 显式时区偏移（RFC3339 / ISO-8601，含 Z）按偏移解析，不再硬套北京时间
 	// （hub v2.8.4：_package_expire_epoch 优先显式偏移）；无偏移仍按 UTC+8 墙钟。
@@ -3786,8 +3753,8 @@ func (c *Client) enterpriseResource(a *auth.Auth, soon time.Duration) (remain, t
 	// 兼容上游两套字段命名（桌面端两条解析路径分别读 camelCase 与 snake_case）。
 	var resp struct {
 		Credit         float64 `json:"credit"`
-		LimitNum       int64   `json:"limitNum"`
-		LimitNumSnake  int64   `json:"limit_num"`
+		LimitNum       flexFloat `json:"limitNum"`
+		LimitNumSnake  flexFloat `json:"limit_num"`
 		UsedNum        float64 `json:"used_num"`
 		CycleEndTime   string  `json:"cycleEndTime"`
 		CycleResetTime string  `json:"cycleResetTime"`
@@ -3795,25 +3762,24 @@ func (c *Client) enterpriseResource(a *auth.Auth, soon time.Duration) (remain, t
 	if uerr := json.Unmarshal(data, &resp); uerr != nil {
 		return 0, 0, 0, time.Time{}, 0, fmt.Errorf("enterprise resource parse: %w", uerr)
 	}
-	limit := resp.LimitNum
-	if limit == 0 && resp.LimitNumSnake != 0 {
-		limit = resp.LimitNumSnake
+	limitF := float64(resp.LimitNum)
+	if limitF == 0 && resp.LimitNumSnake != 0 {
+		limitF = float64(resp.LimitNumSnake)
 	}
 	used := resp.Credit
 	if used == 0 && resp.UsedNum != 0 {
 		used = resp.UsedNum
 	}
 	// 不限量：池内无对应状态位，用大剩余量让路由权重与 credit_floor 都不构成限制。
-	if limit < 0 {
+	if limitF < 0 {
 		return enterpriseUnlimitedRemain, enterpriseUnlimitedTotal, 0, time.Time{}, 0, nil
 	}
-	// credit 是浮点（如 812.45），池内 credits 是整数：四舍五入到最近整数
-	// （向下取整会低报剩余额度，与"额度还有多少"的展示意图相悖）。
-	usedInt := int64(used)
-	if used-float64(usedInt) >= 0.5 {
-		usedInt++
-	}
-	remain = limit - usedInt
+	// 先减后四舍五入：旧实现先把 used 四舍五入再减 limit（如 limit=1000, used=999.6 → usedInt=1000
+	// → remain=0），会把还有零点几积分的企业号误算成 0 余额不解冻（manager #622 同源教训）。
+	// limitF 同时改 flexFloat 兼容小数字符串形态的 limitNum。
+	limit := int64(math.Round(limitF))
+	remainF := limitF - used
+	remain = int64(math.Round(remainF))
 	if remain < 0 {
 		remain = 0
 	}
@@ -3882,62 +3848,18 @@ func (c *Client) UserResourceSnapshot(a *auth.Auth, soon time.Duration) (remain,
 			logfmt.Label(a.UID, a.Nickname), gerr)
 	}
 	now := time.Now()
-	body := map[string]any{
-		"PageNumber":               1,
-		"PageSize":                 100,
-		"ProductCode":              "p_tcaca",
-		"Status":                   []int{0, 3},
-		"PackageEndTimeRangeBegin": now.Format(packageEndLayout),
-		"PackageEndTimeRangeEnd":   now.Add(365 * 101 * 24 * time.Hour).Format(packageEndLayout),
-	}
-	// 余额查询同样做瞬时错误有界重试（签到后紧接着的 user-resource 偶发 500 会让
-	// 该账号错过本次解冻/到期快照更新，只能等下一个刷新周期）。
-	var data json.RawMessage
-	err = c.retryBillingTransient(func() error {
-		var e error
-		data, e = c.billingMeterJSON(a, c.billingMeterPaths(a), http.MethodPost, body)
-		return e
-	})
+	// 与 CreditPackages 共用 fetchCNPackagesAll（小数兼容、*Precise 优先、TotalCount 分页补齐），
+	// 避免 CreditPackages 拉全了而池内快照只算第一页导致两边余额不一致。
+	accts, err := c.fetchCNPackagesAll(a)
 	if err != nil {
 		return 0, 0, 0, time.Time{}, 0, nil, err
 	}
-	var resp struct {
-		Response struct {
-			Data struct {
-				Accounts []struct {
-					PackageName string `json:"PackageName"`
-					// DeductionEndTime 真实扣费截止（epoch 毫秒）；CycleEndTime 只是
-					// 月度计量周期（见 packageEndAt 注释）。
-					DeductionEndTime    int64  `json:"DeductionEndTime"`
-					ExpiredTime         string `json:"ExpiredTime"`
-					CycleEndTime        string `json:"CycleEndTime"`
-					CapacitySize        int64  `json:"CapacitySize"`
-					CapacityRemain      int64  `json:"CapacityRemain"`
-					CapacityUsed        int64  `json:"CapacityUsed"`
-					CycleCapacitySize   int64  `json:"CycleCapacitySize"`
-					CycleCapacityRemain int64  `json:"CycleCapacityRemain"`
-					CycleCapacityUsed   int64  `json:"CycleCapacityUsed"`
-					CapacityUnit        string `json:"CapacityUnit"`
-				} `json:"Accounts"`
-			} `json:"Data"`
-		} `json:"Response"`
-	}
-	if err := json.Unmarshal(data, &resp); err != nil {
-		return 0, 0, 0, time.Time{}, 0, nil, fmt.Errorf("resource parse: %w", err)
-	}
 	byDate := make(map[string]*ExpiryBucket)
-	for _, acct := range resp.Response.Data.Accounts {
+	for _, acct := range accts {
 		if !isCreditUnit(acct.CapacityUnit) {
 			continue
 		}
-		r, _, size := packageRemainUsed(respAccount{
-			CapacityRemain:      acct.CapacityRemain,
-			CapacityUsed:        acct.CapacityUsed,
-			CapacitySize:        acct.CapacitySize,
-			CycleCapacityRemain: acct.CycleCapacityRemain,
-			CycleCapacityUsed:   acct.CycleCapacityUsed,
-			CycleCapacitySize:   acct.CycleCapacitySize,
-		})
+		r, _, size := acct.remainUsedSize()
 		if r < 0 {
 			r = 0
 		}
@@ -3949,7 +3871,7 @@ func (c *Client) UserResourceSnapshot(a *auth.Auth, soon time.Duration) (remain,
 		if r <= 0 {
 			continue
 		}
-		end, ok := packageEndAt(acct.DeductionEndTime, acct.ExpiredTime, acct.CycleEndTime)
+		end, ok := packageEndAt(int64(acct.DeductionEndTime), string(acct.ExpiredTime), string(acct.CycleEndTime))
 		if !ok || !end.After(now) {
 			continue
 		}
@@ -4089,6 +4011,7 @@ func IsAlreadyCheckin(err error) bool {
 	return isAlreadyCheckinMsg(ue.Msg)
 }
 
+// truncate 错误消息截断（压成单行）：所有调用点均在 Classify/判据之后，只用于 Error.Msg 与日志展示。
 func truncate(s string, n int) string {
-	return logfmt.Truncate(s, n)
+	return logfmt.TruncateOneLine(s, n)
 }

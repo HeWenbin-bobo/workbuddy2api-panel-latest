@@ -432,6 +432,7 @@ func main() {
 	up.ClientName = cfg.Upstream.ClientName
 	up.SetDeviceTokenConfig(cfg.Upstream.DeviceToken, cfg.Upstream.DeviceTokenFile, cfg.Upstream.DeviceTokenIntl)
 	up.SetDeviceTokenMaxLen(cfg.Upstream.DeviceTokenMaxLen)
+	up.SetDeviceTokenMaxAge(deviceTokenMaxAgeDur(cfg.Upstream.DeviceTokenMaxAge))
 	up.ConfigureDeviceTokenFeeder(cfg.Upstream.DeviceTokenSDKDir, cfg.Upstream.DeviceTokenNode)
 	up.DumpDir = cfg.Upstream.DumpDir
 	up.DumpRequestMax = cfg.Upstream.DumpMaxBytes
@@ -1513,6 +1514,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	// 设备令牌配置热生效（v3 字符串 / 文件或目录路径 / intl 开关），并清空文件热读缓存。
 	up.SetDeviceTokenConfig(newCfg.Upstream.DeviceToken, newCfg.Upstream.DeviceTokenFile, newCfg.Upstream.DeviceTokenIntl)
 	up.SetDeviceTokenMaxLen(newCfg.Upstream.DeviceTokenMaxLen)
+	up.SetDeviceTokenMaxAge(deviceTokenMaxAgeDur(newCfg.Upstream.DeviceTokenMaxAge))
 	up.ConfigureDeviceTokenFeeder(newCfg.Upstream.DeviceTokenSDKDir, newCfg.Upstream.DeviceTokenNode)
 	up.InvalidateDeviceTokenCaches()
 	newConnPoolOn := newCfg.Upstream.ConnPoolPerCredential == nil || *newCfg.Upstream.ConnPoolPerCredential

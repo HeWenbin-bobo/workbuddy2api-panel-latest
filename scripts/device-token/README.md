@@ -35,6 +35,14 @@ WorkBuddy 5.13.x 桌面端在登录、刷新、对话等第一方请求都带 `X
   路径转成 `Z:\...`；子进程 stdout/stderr 落临时文件（规避 wineserver 管道阻塞）。
 - SDK 目录兼容两种客户端布局：带 `index.cjs` 的垫片目录，或只有
   `build/Release/turing_sdk.node` 的国内客户端目录（社区实测缺 `index.cjs`）。
+- 启动子进程前，SDK 根目录与 `build/Release` 两处的 `turing-sdk-variant.json`
+  若存在都必须有效且为 `domestic`；非国内版、冲突或损坏时直接拒绝加载。
+- 官方 SDK 的异步完成回调挂在宿主 UI 循环上：macOS 需要推动 `CFRunLoop`，
+  Windows 需要推动 Win32 消息队列。供给器会在临时目录按需编译一份极小的
+  N-API 消息泵（macOS 用 `clang`，Windows 用 `cl` / `clang-cl`，Wine 下用
+  `x86_64-w64-mingw32-gcc`）；没有对应编译器时退回直连 SDK。令牌写出后
+  原子落地到临时文件，即使 Wine 子进程析构异常退出也能取回；Windows 原生
+  子进程只继承必需的系统变量，不把面板宿主凭据透传给 SDK。
 - 状态：`GET /panel/api/device_token` 的 `auto` 块给出是否启用、上次尝试/成功时间、
   下次尝试时间与最近错误（不含令牌正文）；此模式下全局状态 `mode/source` 为 `auto`。
 - 内置供给器产生的是**本机单一设备令牌**，优先级同全局推送（低于按号推送和
@@ -57,7 +65,9 @@ node scripts/device-token/generate.cjs --sdk <sdk> --out <file> \
 ```
 
 参数：`--channel 109144`（CN 默认）、`--product WorkBuddy`、`--version 5.13.2`、
-`--timeout-ms 15000`。也可以用环境变量 `WB_TURING_SDK_DIR` 等。脚本只打印令牌长度，不打印正文。 内置供给器调官方 SDK 时已传第 4 参 `false` / `TURING_KEYCHAIN_STORAGE=0` 关闭系统钥匙串写入，不会改写桌面端本机凭据（上游 PR #459）；在存在 `turing-sdk-variant.json` 目录标记时会先校验 `variant == "domestic"` 再加载 SDK。
+`--timeout-ms 15000`。也可以用环境变量 `WB_TURING_SDK_DIR` 等。脚本只打印令牌长度，不打印正文。`generate.cjs` 与内置供给器一致：`configure` 传第 4 参 `false` / `TURING_KEYCHAIN_STORAGE=0` 关闭系统钥匙串写入（不改写桌面端本机凭据，上游 PR #459），`includesOutdatedMessage: true`、`timeoutMs` 内部提前 2s 并带进程级超时看门狗（超时退出码 2，绝不悬挂）；在存在 `turing-sdk-variant.json` 目录标记的内置供给器模式下会先校验 `variant == "domestic"` 再加载 SDK（`generate.cjs` 支持 `--channel` 自定义，故不强制 domestic 标记）。
+
+> **宿主消息泵（macOS / Windows 原生直跑，对照 justinhub `428b4fa6`）**：TuringShield 的异步回调挂在宿主 UI 循环（macOS `CFRunLoop` / Windows 消息队列）上，纯 Node 的 libuv 循环不会推它——以前直接 `node generate.cjs` 在 macOS 上会空等到超时。现在 `generate.cjs` 在 `darwin` / `win32`（含 Wine 下 Windows `node.exe` 配宿主 `x86_64-w64-mingw32-gcc`）会现场用 `clang` / `cl` / `clang-cl` 编译一个极小的临时 N-API 消息泵（单次编译 20s 超时，临时目录用完即删），每 15ms 推一次宿主消息循环；**没有编译器或编译失败自动回落无泵直连 SDK**，不报错退出。
 
 #### Windows
 
@@ -91,25 +101,33 @@ node scripts/device-token/generate.cjs --sdk <sdk> --out <file> \
    ```
    `wb-device-token.timer`：`OnBootSec=15s`、`OnUnitActiveSec=180s`、`Unit=wb-device-token.service`。
 
-#### macOS（官方 WorkBuddy.app 运行中，Inspector 免 Wine）
+#### macOS 官方客户端（Inspector 免 Wine，官方 WorkBuddy.app 运行中）
 
-macOS 上 SDK 动态库为 arm64/x86_64 Mach-O，Linux Wine 不适用。若本机已运行官方 `WorkBuddy.app`，
-可用外部脚本经回环 `127.0.0.1:9229` 的 Node Inspector 调用官方主进程已加载的 `turing-sdk` 模块
-（上游 PR #455 示例，源自社区非 Wine 原生路线实测）：
+macOS 上 SDK 动态库为 arm64/x86_64 Mach-O，Linux Wine 不适用，也不依赖解包 SDK：若本机已运行官方
+`WorkBuddy.app`，`scripts/device-token/generate-macos-inspector.cjs` 经回环 `127.0.0.1:9229` 的
+Node Inspector（CDP）调用官方主进程已加载的 `main/turing-sdk.js` 里的 `fetchDeviceToken()`，
+取得原生 `v3:` 令牌（上游 PR #455，含 `909a2fa` 安全说明）。需要 macOS、官方 WorkBuddy 正在运行、
+**Node.js 22+**（内置 WebSocket / fetch）。
 
 ```bash
 # 仅写文件
-node scripts/device-token/generate-macos-inspector.cjs \
-  --out /tmp/wb-device-token/device-token.txt
+node scripts/device-token/generate-macos-inspector.cjs --out /tmp/wb-device-token/device-token.txt
 
-# 写文件同时按号推送到面板（需 Node 22+，脚本永不打印令牌正文）
+# 写文件同时按号推送到面板（与 generate.cjs 相同的 --out / --push / --uid / --ttl 用法）
 node scripts/device-token/generate-macos-inspector.cjs \
   --out /tmp/wb-device-token/device-token.txt \
   --push http://127.0.0.1:7863 --api-key <面板 api_key> --uid <uid> --ttl 600
 ```
 
-脚本在 9229 未开 Inspector 时向官方 WorkBuddy 主进程发 `SIGUSR1` 打开回环调试端口（仅监听 127.0.0.1）。
-开启调试端口后建议不要在不可信网络环境长时间暴露本机回环；配合 cron/launchd 每 3–4 分钟执行即可。
+脚本先探测 `127.0.0.1:9229/json/list`；没有 Inspector 时找到正在运行的官方 WorkBuddy 主进程并发送
+`SIGUSR1` 打开只监听回环的 Inspector，再通过 CDP 读取已加载的 Turing SDK 服务。可选 `--app <WorkBuddy.app 路径>`
+与 `--timeout-ms 15000`。只输出令牌长度，不打印令牌正文；多号场景按 uid 分别调用（每次生成不同令牌）
+再推到 `/panel/api/accounts/<uid>/device_token`。脚本默认令牌上限 **131072 字节 = 128 KiB**
+（可用环境变量 `DEVICE_TOKEN_MAX_LEN` 覆盖，与网关 `device_token_max_len` 默认一致）。
+
+> **安全提醒（上游 `909a2fa`）**：`SIGUSR1` 打开的 9229 调试端口在脚本退出后**不会自动关闭**（Node 无法从外部撤销），
+> 在官方客户端重启前一直开着——它虽只监听 `127.0.0.1`，但本机任意进程都能借它在官方客户端主进程里执行代码
+> （主进程持有账号令牌）。定时取令牌期间不要把 9229 暴露到公网；**不再需要定时取令牌后，重启一次官方 WorkBuddy 即可关掉 9229**。
 
 #### Docker / NAS（外部供给器写文件时）
 

@@ -788,9 +788,10 @@ func (s *Scheduler) runCheckin(ctx context.Context, spread bool) {
 				return
 			}
 			done, cerr := s.checkinGlobal(a)
-			// 国际版每日收益现在只靠签到（原活跃奖励已取消）：瞬时失败同样进补签队列，
-			// 由 checkinRetryLoop 分发回 checkinGlobal（判据同源，不在重试循环另写一份逻辑）。
-			if !done && cerr != nil && upstream.IsTransientBilling(cerr) && !errors.Is(cerr, errCheckinActivityClosed) {
+			// 国际版每日收益现在只靠签到（原活跃奖励已取消）：瞬时失败与 429 软限流
+			// 同样进补签队列，由 checkinRetryLoop 分发回 checkinGlobal（判据同源，见
+			// checkinRetryable，不在重试循环另写一份逻辑）。
+			if !done && checkinRetryable(cerr) {
 				retryUIDs = append(retryUIDs, st.UID)
 			}
 			// 不 continue：顺流进入下方公共 UserResourceSnapshot 段，签到后顺手刷新
@@ -805,11 +806,10 @@ func (s *Scheduler) runCheckin(ctx context.Context, spread bool) {
 			// credit_floor 判定与面板额度展示的唯一数据源）。
 			if a.SupportsPersonalEndpoints() {
 				done, cerr := s.checkinOne(a, st.UID)
-				if !done && cerr != nil && upstream.IsTransientBilling(cerr) && !errors.Is(cerr, errCheckinActivityClosed) {
-					// 只有「过一会儿再试可能好」的失败才值得排补签。业务拒绝（企业号、
-					// 参数错）重试必然同样失败，排进去只会每天多打几轮无效请求。
-					// errCheckinActivityClosed（活动已结束 / 1002 无资格 / 1003 活动结束）是
-					// 普通 error，IsTransientBilling 会把它当网络错误放行，必须显式排除。
+				if !done && checkinRetryable(cerr) {
+					// 只有「过一会儿再试可能好」的失败才值得排补签（含准点齐发撞出来的
+					// 429 软限流，见 checkinRetryable）。业务拒绝（企业号、参数错）、活动已结束
+					// 与签到安全风控拦截一律不补签（判据收敛在 checkinRetryable）。
 					retryUIDs = append(retryUIDs, st.UID)
 				}
 			}

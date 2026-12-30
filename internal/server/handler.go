@@ -2675,6 +2675,12 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 						break
 					}
 					if errors.As(err, &ue) && ue.Kind == upstream.ErrSessionDead {
+						// 预刷新判死且 AT 不可用（上面 SessionDeadButUsable 已排除 AT 仍可用）= token 确认作废，
+						// 与 VerifyDead / revoked 铁证同源喂 hold401，防轮转烧穿整池。
+						realm := acct.Realm()
+						if authHold, _, _ := h.holdsEnabled(); authHold {
+							h.hold401.note(realm, acct.UID, h.realmHealthy(realm))
+						}
 						h.cfg.Pool.Disable(acct.UID, "refresh session dead")
 					} else {
 						h.cfg.Pool.NoteError(acct.UID)
@@ -3177,6 +3183,14 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			if h.noteRestriction(acct, kind, string(respBody)) {
 				break
 			}
+			// token 已确认作废且触发域级 401 连坐暂停（revoked 铁证或 refresh 判死）：本请求立即停手，
+			// 绝不继续换号把下一个健康号也送进 401/12153（与 11140 noteRestriction 停手同源）。
+			if (kind == upstream.ErrSessionDead || status == http.StatusUnauthorized) {
+				authHold, _, _ := h.holdsEnabled()
+				if authHold && h.hold401.remaining(acct.Realm()) > 0 {
+					break
+				}
+			}
 			// WAF IP 级 fail-fast（优先于 rotateBackoff 退避——IP 级拦截时退避无意义）：
 			// 该次 WAF 403 喂入 IP 级状态机，若激活（短窗多号命中，IP 被拦而非账号）
 			// 则立即终止轮转——继续换号只会把请求放大 MaxRotate 倍打同一出口 IP，
@@ -3653,7 +3667,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// billUsage 救援重发成功时两次调用 usage 的纯求和（记账口径，与流式 continueReader.billed
 		// 同理）：被丢弃的首个聚合体也是一次计费的上游调用。nil = 只有一次调用，按 resp 记。
 		var billUsage map[string]any
-		if aggregateStarved(resp) && bodyHasOutputLimit(body) {
+		if (aggregateStarved(resp) && bodyHasOutputLimit(body)) || nonStreamStarvedReasoningOnly(resp, body) {
 			if rb, ok := starvedRetryBodyWithFloor(body, h.cfg.Upstream.OutputBudgetFloor(acct.Realm(), curModel, hopTiming.Effort)); ok {
 				if rc2, st2, _, e2 := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, rb, clientIP, chatMeta, nil); e2 == nil && st2 < 400 && rc2 != nil {
 					if resp2, e3 := upstream.AggregateWithSession(rc2, chatMeta.Redact); e3 == nil {
@@ -4053,6 +4067,17 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		status, code, msg, hint = http.StatusServiceUnavailable, "proxy_unavailable", lastErr.Error(), ""
 		retryAfterSec, quotaCode, quota = 0, 0, false
 	}
+	// 触发域级 401 连坐暂停的那一条请求本身（或本循环内被域闸提前 break）也要拿到与入口拦截一致的
+	// 503 realm_auth_hold + Retry-After，而不是泛化 no_healthy_account 或上游 401（无 Retry-After 客户端会立刻重试）。
+	if authHold, _, _ := h.holdsEnabled(); authHold {
+		if d := h.hold401.remaining(realm); d > 0 {
+			status, code = http.StatusServiceUnavailable, "realm_auth_hold"
+			secs := int(d.Seconds() + 0.999)
+			msg = fmt.Sprintf("accounts in this realm were rejected by the upstream gateway (401/12153) and their sessions are confirmed dead; dispatch paused for %ds to avoid burning through the rest of the pool — re-login the affected accounts, then resume from the panel", secs)
+			hint = "this is a realm-wide auth hold: re-login the affected accounts and click 恢复派发 in the panel, or wait for the hold to expire"
+			retryAfterSec, quotaCode, quota, upstreamMsgPassed = secs, 0, false, true
+		}
+	}
 	if noPickFailed {
 		h.logNoSelectable(realm, curModel, status, code, noPick)
 	}
@@ -4244,12 +4269,16 @@ func rateLimitResetTime(quotaFields map[string]any, modelBlock pool.ModelBlockSt
 	return time.Time{}, false
 }
 
-// modelQuotaCode 返回锁因里的用量配额业务码：6000（kimi 系「用量频率限制」，
-// 带换模型提示）与 6004（「使用量已超出频率限制」）同族不同码，按原文区分。
-// 两者都是 modelBlockAllQuota 认可的形态，识别不到时按 6004 兜底。
+// modelQuotaCode 返回锁因里的用量配额业务码：6000（kimi 系「用量频率限制」，带换模型提示）、
+// 6004（「使用量已超出频率限制」）与 14024（UsageLimitExceededModelPool，模型池用量限额，
+// 上游 #464 起纳入 IsModelRateLimit）同族不同码，按原文精确区分（不谎报成 6004）。
+// JSON 信封优先用 hasBusinessCode 精确匹配防尾号误配；非 JSON 文本（如拼接锁因）回落子串标记。
 func modelQuotaCode(reason string) int {
-	if upstream.HasCodeMarker(reason, "6000") {
-		return 6000
+	for _, code := range []int{6000, 6004, 14024} {
+		want := strconv.Itoa(code)
+		if upstream.HasBusinessCode(reason, want) || upstream.HasCodeMarker(reason, want) {
+			return code
+		}
 	}
 	return 6004
 }
@@ -4573,14 +4602,27 @@ func (h *Handler) applyErrorPolicy(uid string, kind upstream.ErrKind, body, mode
 		h.cfg.Pool.CooldownSoftRate(uid, jitterDur(wafCooldownBase), time.Time{}, "waf 403 block")
 	case upstream.ErrSessionDead:
 		// 统一判据（对齐 AGENTS.md「12153 会话失效需连续 3 次才禁用，中间任何一次 refresh 成功即
-		// ClearSessionDead 清零」+ 借鉴 justin0406 bbdc326 分层防误杀）：
-		//   - 明确吊销铁证（revoked / invalid_grant / refresh token expired）→ 直接禁用；
-		//   - 其余（业务码 12153 非铁证文案、并发会话冲突、网关 HTML 401）→ 5s 合并窗后先 refresh 求证：
-		//     Alive 清零 + 软冷却退避、Inconclusive 只软冷却退避不记死、Dead 才计连续阈值（达 3 次才禁用）。
+		// ClearSessionDead 清零」+ 借鉴 justin0406 bbdc326 分层防误杀 + niyouhub PR #277 铁证区分）：
+		//   - 明确吊销铁证（revoked / refresh_token_expired / "refresh token expired"）→ 直接禁用；
+		//     裸 invalid_grant 不是吊销铁证（400 invalid_grant 也可能是会话冲突/客户端校验），
+		//     移入下方 VerifySessionByRefresh 求证，不误杀可恢复号；
+		//   - 铁证禁用同样喂给 hold401（若本域可用号 >1 则触发域级暂停并停本请求换号），
+		//     堵住旧实现「铁证直禁绕过域闸、继续换号把整池送进去」的缺口（参考 jin66god/justinhub 教训）；
+		//   - 其余（业务码 12153 非铁证文案、网关 HTML 401、裸 invalid_grant）→ 5s 合并窗后先 refresh 求证：
+		//     Alive 清零 + 软冷却退避、Inconclusive 只软冷却退避不记死、Dead 才计连续阈值（达 3 次才禁用）
+		//     并触发 hold401。
 		lowerBody := strings.ToLower(body)
-		if strings.Contains(lowerBody, "revoked") || strings.Contains(lowerBody, "invalid_grant") ||
+		if strings.Contains(lowerBody, "revoked") ||
 			strings.Contains(lowerBody, "refresh_token_expired") || strings.Contains(lowerBody, "refresh token expired") {
-			h.cfg.Pool.Disable(uid, "上游 12153 明确吊销（refresh token revoked/invalid_grant），需重新登录")
+			realm := ""
+			if acct := h.cfg.Pool.AuthByUID(uid); acct != nil {
+				realm = acct.Realm()
+			}
+			// 先记域闸再禁本号：realmHealthy 要在本号仍计入可用数时算（与 VerifyDead 分支同序）。
+			if authHold, _, _ := h.holdsEnabled(); authHold {
+				h.hold401.note(realm, uid, h.realmHealthy(realm))
+			}
+			h.cfg.Pool.Disable(uid, "上游 12153 明确吊销（revoked/refresh_token_expired），需重新登录")
 			return
 		}
 		// 并发在途请求同时吃 401/12153 是同一事件（#438）：窗口内只让一个进入 refresh 求证与计数，

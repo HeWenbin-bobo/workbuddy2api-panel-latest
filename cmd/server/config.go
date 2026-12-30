@@ -365,6 +365,10 @@ type Config struct {
 		// 真机 5.13.x 令牌实测 22–30KB（#441），旧 4096 上限会误拒真令牌；可经本配置或 env
 		// WB2A_DEVICE_TOKEN_MAX_LEN 调整。仅校验门槛、不预分配内存；保存即热生效（含推送 body 上限同步跟随）。
 		DeviceTokenMaxLen int `json:"device_token_max_len"`
+		// DeviceTokenMaxAge 设备令牌超龄硬作废阈值（Go duration 字符串，如 "5m"；默认 "0" = 关闭）。
+		// 开启后 resolveDeviceTokenDetail 按 v3 内嵌签发时刻（无内嵌时刻退回来源更新时间）判超龄，
+		// 超龄或离线降级票宁缺毋滥停发且不回落更低优先级来源；保存即热生效。
+		DeviceTokenMaxAge string `json:"device_token_max_age"`
 		// PassthroughIP 是否透传客户端 IP 给上游（默认 false，反代安全边界）。
 		PassthroughIP bool `json:"passthrough_ip"`
 		// DumpDir 非空时把 chat 请求的出站报文 + 上游原始响应落盘（诊断用，见
@@ -1098,6 +1102,19 @@ func applyAuthDirDefault(c *Config) {
 }
 
 // Default 默认配置。
+// deviceTokenMaxAgeDur 把已校验的 upstream.device_token_max_age 字符串解析为 Duration（"0"/空/非法 → 0 关闭）。
+func deviceTokenMaxAgeDur(s string) time.Duration {
+	s = strings.TrimSpace(s)
+	if s == "" || s == "0" {
+		return 0
+	}
+	d, err := time.ParseDuration(s)
+	if err != nil || d < 0 {
+		return 0
+	}
+	return d
+}
+
 func Default() *Config {
 	c := &Config{
 		// 默认只绑回环：网关 + 面板 + 空/弱 api_key 同时暴露在公网是这份配置最危险的
@@ -1508,6 +1525,9 @@ func applyEnv(c *Config) {
 			c.Upstream.DeviceTokenMaxLen = n
 		}
 	}
+	if v := strings.TrimSpace(os.Getenv("WB2A_DEVICE_TOKEN_MAX_AGE")); v != "" {
+		c.Upstream.DeviceTokenMaxAge = v
+	}
 	if v := os.Getenv("WB2A_DUMP_UPSTREAM"); v != "" {
 		c.Upstream.DumpDir = v
 	}
@@ -1658,7 +1678,7 @@ func (c *Config) EnvironmentManagedFields() []string {
 		{"WB2A_CLIENT_VERSION", "upstream.client_version", ""}, {"WB2A_CLI_VERSION", "upstream.cli_version", ""},
 		{"WB2A_CLIENT_PLATFORM", "upstream.client_platform", ""},
 		{"WB2A_CLIENT_NAME", "upstream.client_name", ""}, {"WB2A_DEVICE_TOKEN", "upstream.device_token", ""},
-		{"WB2A_DEVICE_TOKEN_FILE", "upstream.device_token_file", ""}, {"WB2A_DEVICE_TOKEN_INTL", "upstream.device_token_intl", "bool"}, {"WB2A_DEVICE_TOKEN_SDK_DIR", "upstream.device_token_sdk_dir", ""}, {"WB2A_DEVICE_TOKEN_NODE", "upstream.device_token_node", ""}, {"WB2A_DEVICE_TOKEN_MAX_LEN", "upstream.device_token_max_len", "int"}, {"WB2A_PASSTHROUGH_IP", "upstream.passthrough_ip", "bool"},
+		{"WB2A_DEVICE_TOKEN_FILE", "upstream.device_token_file", ""}, {"WB2A_DEVICE_TOKEN_INTL", "upstream.device_token_intl", "bool"}, {"WB2A_DEVICE_TOKEN_SDK_DIR", "upstream.device_token_sdk_dir", ""}, {"WB2A_DEVICE_TOKEN_NODE", "upstream.device_token_node", ""}, {"WB2A_DEVICE_TOKEN_MAX_LEN", "upstream.device_token_max_len", "int"}, {"WB2A_DEVICE_TOKEN_MAX_AGE", "upstream.device_token_max_age", ""}, {"WB2A_PASSTHROUGH_IP", "upstream.passthrough_ip", "bool"},
 		{"WB2A_SANITIZE_FINGERPRINTS", "features.sanitize_blacklist_fingerprints", "bool"},
 		{"WB2A_SANITIZE_BRAND_SCOPE", "features.sanitize_brand_scope", ""},
 		{"WB2A_PROMPT_MODE", "prompt.mode", ""}, {"WB2A_PROMPT_FILE", "prompt.file", ""},
@@ -1812,6 +1832,16 @@ func (c *Config) normalize() error {
 	}
 	if c.Upstream.DeviceTokenMaxLen == 0 {
 		c.Upstream.DeviceTokenMaxLen = upstream.DefaultDeviceTokenMaxLen
+	}
+	// 设备令牌超龄硬作废阈值：缺键/空串归一 "0"（关闭）；非法格式或负时长拒绝启动/保存。
+	switch strings.TrimSpace(c.Upstream.DeviceTokenMaxAge) {
+	case "", "0", "0s":
+		c.Upstream.DeviceTokenMaxAge = "0"
+	default:
+		d, derr := time.ParseDuration(strings.TrimSpace(c.Upstream.DeviceTokenMaxAge))
+		if derr != nil || d < 0 {
+			return fmt.Errorf("upstream.device_token_max_age 须为非负 duration（如 \"5m\"，\"0\" 关闭），当前 %q", c.Upstream.DeviceTokenMaxAge)
+		}
 	}
 	switch v := strings.ToLower(strings.TrimSpace(c.Upstream.ClientPlatform)); v {
 	case "", "windows":

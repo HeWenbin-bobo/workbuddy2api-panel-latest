@@ -90,17 +90,18 @@ setTimeout(() => process.exit(134), 300);
 		t.Fatal(err)
 	}
 	fake := helper
+	nodePath := exec.Command("node").Path
 	if runtime.GOOS == "windows" {
 		fake = filepath.Join(work, "fake-node.cmd")
-		bat := "@echo off\r\n\"" + exec.Command("node").Path + "\" \"" + helper + "\"\r\n"
+		bat := "@echo off\r\n\"" + nodePath + "\" \"" + helper + "\"\r\n"
 		if err := os.WriteFile(fake, []byte(bat), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	} else {
-		// 上游原测试在非 Windows 直接把 0o600 的 .cjs 当可执行文件 fork/exec 会 permission denied
-		// （作者仅在 Windows 验证）；改经带执行位的 sh 包装调用真实 node，保持被测逻辑不变。
+		// 非 Windows 不能把 0o600 的 .cjs 当可执行文件 fork/exec（permission denied），
+		// 用带执行位的 sh 包装转发全部参数调用真实 node（与上游 9f0682d 同思路并保留 "$@"）。
 		fake = filepath.Join(work, "fake-node.sh")
-		sh := "#!/bin/sh\nexec \"" + exec.Command("node").Path + "\" \"" + helper + "\" \"$@\"\n"
+		sh := "#!/bin/sh\nexec \"" + nodePath + "\" \"" + helper + "\" \"$@\"\n"
 		if err := os.WriteFile(fake, []byte(sh), 0o755); err != nil {
 			t.Fatal(err)
 		}

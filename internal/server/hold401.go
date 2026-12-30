@@ -7,16 +7,19 @@
 //     同时作废」（上游批量注销 / 换端登录）：轮转会顺着池子把一个个号都送去 401，
 //     每个都记一次 session dead，最后整池被逐个禁用。这里加一道域级闸。
 //
-// 策略（用户口径，2026-12-02）：
-//   - 本域出现第一个「refresh 求证为死」的网关 401 → 暂停该域派发 hold401Base（1h）；
-//   - 暂停到期后、平静窗口（hold401Calm）内**另一个号**也 401 → 失效潮仍在继续，
-//     暂停翻倍（1h → 2h → 4h 封顶）；
-//   - 同一个号反复 401 不重复触发：那是它自己的 session dead 计数该处理的事。
-//     11-13 事故的教训：少数账号出事不能让整域反复停摆；
-//   - 距上次暂停结束超过 hold401Calm 没有新的号 401 → 判失效潮结束，计数清零；
-//   - 本域可用号 ≤1 时不触发（没有「其余账号」需要保护）。
+//	策略（用户口径，2026-12-02；12-30 补齐 12153 铁证与预刷新判死两条同源信号）：
+//	  - 本域出现第一个「token 被确认作废」的号（refresh 求证判死 VerifyDead、或响应带
+//	    revoked / refresh_token_expired 铁证直禁、或预刷新 RT 判死且 AT 不可用直禁）
+//	    → 暂停该域派发 hold401Base（1h），并立即停止当前请求的换号轮转；
+//	  - 暂停到期后、平静窗口（hold401Calm）内**另一个号**也确认作废 → 失效潮仍在继续，
+//	    暂停翻倍（1h → 2h → 4h 封顶）；
+//	  - 同一个号反复命中不重复触发：那是它自己的 session dead 计数该处理的事。
+//	    11-13 事故的教训：少数账号出事不能让整域反复停摆；
+//	  - 距上次暂停结束超过 hold401Calm 没有新的号确认作废 → 判失效潮结束，计数清零；
+//	  - 本域可用号 ≤1 时不触发（没有「其余账号」需要保护）。
 //
-// 与 11140 一样：只挂 chat 主链路；状态在进程内、重启清零；面板可手动恢复派发。
+// 只挂在 Handler.HoldsActive → pool.SetRealmHold（单回调，绝不能另调 SetRealmHold 覆盖）；
+// 状态在进程内、重启清零；面板「派发暂停」卡片可手动恢复派发（kind="gateway401"）。
 package server
 
 import (
@@ -121,7 +124,7 @@ func (g *hold401Gate) note(realm, uid string, healthy int) time.Duration {
 	}
 	st.until = now.Add(hold)
 	st.lastEnd = st.until
-	log.Printf("WARN: [server] gateway 401 wave realm=%q: acct=%s confirmed dead (refresh rejected), %d healthy accounts in realm; dispatch paused %s (until %s, streak=%d)",
+	log.Printf("WARN: [server] gateway 401 wave realm=%q: acct=%s token confirmed dead, %d healthy accounts in realm; dispatch paused %s (until %s, streak=%d)",
 		realm, logfmt.Label(uid, ""), healthy, hold, st.until.Format(time.RFC3339), st.streak)
 	return hold
 }

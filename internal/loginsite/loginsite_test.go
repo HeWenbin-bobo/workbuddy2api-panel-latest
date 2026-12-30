@@ -2,6 +2,7 @@ package loginsite
 
 import (
 	"net/url"
+	"os"
 	"regexp"
 	"testing"
 )
@@ -299,6 +300,20 @@ func TestEndpointHeaders(t *testing.T) {
 		if got := h["X-Request-ID"]; len(got) != 32 {
 			t.Errorf("%s X-Request-ID=%q want 32 hex", c.site.ID, got)
 		}
+		// 官方 proxy-env2 按 origin 给登录三端点也注入 X-Client-* 三件套（5.13.2 真机抓包实证）。
+		if got := h["X-Client-Version"]; got != c.site.Version {
+			t.Errorf("%s X-Client-Version=%q want %q", c.site.ID, got, c.site.Version)
+		}
+		if got := h["X-Client-Platform"]; got != "windows" {
+			t.Errorf("%s X-Client-Platform=%q want windows", c.site.ID, got)
+		}
+		wantProd := "WorkBuddy"
+		if c.site.Realm == RealmGlobal {
+			wantProd = "workbuddy-ai"
+		}
+		if got := h["X-Client-Product"]; got != wantProd {
+			t.Errorf("%s X-Client-Product=%q want %q", c.site.ID, got, wantProd)
+		}
 		for _, k := range []string{"Origin", "Referer", "X-Requested-With"} {
 			if v, ok := h[k]; ok {
 				t.Errorf("%s 不应出现 %s=%q（真机 node fetch 无此头）", c.site.ID, k, v)
@@ -334,7 +349,7 @@ func TestLoginEndpointHeaderVariants(t *testing.T) {
 	if got := tk["X-Domain"]; got != "" {
 		t.Errorf("auth/token 真机无 X-Domain，实际 %q", got)
 	}
-	for _, k := range []string{"X-No-Authorization", "X-No-User-Id", "X-No-Enterprise-Id", "X-No-Department-Info"} {
+	for _, k := range []string{"X-No-Authorization", "X-No-User-Id", "X-No-Enterprise-Id", "X-No-Department-Info", "X-No-Tenant-Id"} {
 		if tk[k] != "true" {
 			t.Errorf("auth/token %s=%q want true", k, tk[k])
 		}
@@ -350,12 +365,61 @@ func TestLoginEndpointHeaderVariants(t *testing.T) {
 	if got := ac["X-Domain"]; got != "www.workbuddy.cn" {
 		t.Errorf("login/account X-Domain=%q want www.workbuddy.cn", got)
 	}
-	if ac["X-No-Authorization"] != "" {
-		t.Errorf("login/account 已带 Bearer，不应发 X-No-Authorization")
+	if ac["X-No-Authorization"] != "" || ac["X-No-Tenant-Id"] != "" {
+		t.Errorf("login/account 已带 Bearer，不应发 X-No-Authorization / X-No-Tenant-Id: %v", ac)
 	}
 	for _, k := range []string{"X-No-User-Id", "X-No-Enterprise-Id", "X-No-Department-Info"} {
 		if ac[k] != "true" {
 			t.Errorf("login/account %s=%q want true", k, ac[k])
 		}
+	}
+}
+
+// TestAuthStateDeviceHeadersCNOnly 国内版 5.13.x /auth/state 带设备画像头（持久 device-id + 本机 hostname
+// 编码 + 可选真实 qimei36），国际版不发；同一环境多次请求 X-Device-Id 必须稳定不变（不伪造新设备）。
+func TestAuthStateDeviceHeadersCNOnly(t *testing.T) {
+	t.Setenv("CODEBUDDY_DEVICE_ID", "a1b2c3d4-1111-4222-8333-444455556666")
+	t.Setenv("CODEBUDDY_QIMEI36", "QIMEI1234567890abcdef")
+	cn := For(SiteCN).HeadersForState("tok")
+	id := cn["X-Device-Id"]
+	if id != "a1b2c3d4-1111-4222-8333-444455556666" || cn["X-Channel-Device-Id"] != id {
+		t.Fatalf("CN auth/state 设备头缺失或两 id 不一致: id=%q chan=%q", id, cn["X-Channel-Device-Id"])
+	}
+	// 连续多次调用必须同一 device-id（旧版每次随机 UUID 会被本条判红）。
+	cn2 := For(SiteCN).HeadersForState("tok")
+	if cn2["X-Device-Id"] != id {
+		t.Fatalf("X-Device-Id 跨请求漂移: %q vs %q（应持久稳定）", cn2["X-Device-Id"], id)
+	}
+	host, _ := os.Hostname()
+	if wantName := encodeDeviceName(host); cn["X-Device-Name"] != wantName {
+		t.Errorf("X-Device-Name=%q want %q（本机主机名 URL 编码，非写死 MacBook）", cn["X-Device-Name"], wantName)
+	}
+	// qimei36 真实来源时带 JSON 且只在 auth/state；关闭时不发。
+	if cn["X-Device-Id-List"] != `{"qimei36":"QIMEI1234567890abcdef"}` {
+		t.Errorf("X-Device-Id-List=%q 不符合 qimei36 JSON 形态", cn["X-Device-Id-List"])
+	}
+	if tk := For(SiteCN).HeadersForToken(); tk["X-Device-Id"] != "" || tk["X-Device-Id-List"] != "" || tk["X-Device-Name"] != "" {
+		t.Errorf("auth/token 不应带 device-report 头: %v", tk)
+	}
+	if ac := For(SiteCN).HeadersForAccount("AT"); ac["X-Device-Id"] != "" || ac["X-Device-Id-List"] != "" {
+		t.Errorf("login/account 不应带 device-report 头: %v", ac)
+	}
+	t.Setenv("CODEBUDDY_QIMEI36", "off")
+	if v := For(SiteCN).HeadersForState("tok")["X-Device-Id-List"]; v != "" {
+		t.Errorf("qimei36 设为 off 时不应发 X-Device-Id-List，实得 %q", v)
+	}
+	gl := For(SiteIntl).HeadersForState("tok")
+	if gl["X-Device-Id"] != "" || gl["X-Channel-Device-Id"] != "" || gl["X-Device-Name"] != "" || gl["X-Device-Id-List"] != "" {
+		t.Errorf("国际版不应发设备画像头: %v", gl)
+	}
+}
+
+// TestLinuxEndpointClientIdentity client_platform=linux 时 X-Client-Version / X-Client-Platform
+// 与运行期 Linux 身份同步为 5.11.8 / linux（不只换 UA 不换身份头）。
+func TestLinuxEndpointClientIdentity(t *testing.T) {
+	s := For(SiteCN).AsLinuxClient()
+	h := s.HeadersForToken()
+	if h["X-Client-Version"] != "5.11.8" || h["X-Client-Platform"] != "linux" || h["X-Client-Product"] != "WorkBuddy" {
+		t.Fatalf("Linux 身份三头不符: %q / %q / %q", h["X-Client-Version"], h["X-Client-Platform"], h["X-Client-Product"])
 	}
 }

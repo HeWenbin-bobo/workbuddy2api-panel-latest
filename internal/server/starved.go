@@ -151,8 +151,45 @@ func outputBudget(obj map[string]any) int {
 // 只认「有思考、正文 0、没工具分片」：三者缺一就可能是合法形态（真·空回复、
 // 工具轮），不猜。
 func (r *continueReader) emptiedByThinking() bool {
-	return r.finish == "stop" && r.text.Len() == 0 && r.reason.Len() > 0 && !r.toolSeen &&
+	return r.finish == "stop" && strings.TrimSpace(r.text.String()) == "" && strings.TrimSpace(r.reason.String()) != "" && !r.toolSeen &&
 		!bodyDeclaresUserDeliveryTool(r.body)
+}
+
+// nonStreamStarvedReasoningOnly 非流式是否属于「只输出思考就 stop 收尾、正文空白、无工具调用」：
+// 对齐流式 emptiedByThinking 的判据（dsh-connect #574 同源教训：有 thinking 块不代表给了用户答案）。
+func nonStreamStarvedReasoningOnly(resp map[string]any, body []byte) bool {
+	chs, _ := resp["choices"].([]any)
+	if len(chs) == 0 {
+		return false
+	}
+	c, _ := chs[0].(map[string]any)
+	if c == nil {
+		return false
+	}
+	if fr, _ := c["finish_reason"].(string); fr != "stop" {
+		return false
+	}
+	m, _ := c["message"].(map[string]any)
+	if m == nil {
+		return false
+	}
+	if s, _ := m["content"].(string); strings.TrimSpace(s) != "" {
+		return false
+	}
+	if tcs, _ := m["tool_calls"].([]any); len(tcs) > 0 {
+		return false
+	}
+	hasReason := false
+	for _, k := range []string{"reasoning_content", "reasoning"} {
+		if s, _ := m[k].(string); strings.TrimSpace(s) != "" {
+			hasReason = true
+			break
+		}
+	}
+	if !hasReason || bodyDeclaresUserDeliveryTool(body) {
+		return false
+	}
+	return true
 }
 
 func (r *continueReader) tryStarvedRetry() bool {
@@ -163,8 +200,8 @@ func (r *continueReader) tryStarvedRetry() bool {
 		// length = 额度用尽；emptiedByThinking = 上游思考完直接 stop（正文 0B）。
 		// 两者都是「这一轮什么都没产出」，救援动作相同。
 		return false
-	case r.text.Len() > 0:
-		// 有正文的截断是额度语义的正常结果，不救。
+	case strings.TrimSpace(r.text.String()) != "":
+		// 有正文的截断是额度语义的正常结果，不救（空白字符不算正文）。
 		return false
 	case r.atSegmentCap():
 		return false

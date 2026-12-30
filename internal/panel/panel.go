@@ -330,9 +330,19 @@ type loginSession struct {
 	// processing 该 state 正在落盘（含签到/余额校验等副作用）。前端每 3s 轮询，而成功
 	// 分支的副作用可能耗时数秒：没有这个闸门，第二个并发 poll 会把整段流程再跑一遍。
 	processing bool
-	// lastMsg 上一次落日志的上游结果。前端每 3s 一轮、最长 loginTTL，逐轮记日志会
-	// 把 15 分钟刷成 300 行，真正的一次性错误反被淹掉；只在结果变化时记一行。
+	// tok 已签发的 auth/token 结果缓存：取账号遇 12151 或短暂失败时下轮 poll 直接复用
+	// 它去取账号，绝不重新请求 /auth/token 丢弃已签发的一次性凭证。
+	tok *loginIssuedToken
+	// lastMsg 上一次落日志的上游结果。前端每 3s 一轮、最长 loginTTL，逐轮记日志会	// 把 15 分钟刷成 300 行，真正的一次性错误反被淹掉；只在结果变化时记一行。
 	lastMsg string
+}
+
+// loginIssuedToken 会话内缓存的已签发令牌（loginPoll 在 12151 等 account pending 间复用）。
+type loginIssuedToken struct {
+	AccessToken  string
+	RefreshToken string
+	ExpiresIn    int64
+	Domain       string
 }
 
 // New 构建面板。
@@ -451,6 +461,7 @@ func (p *Panel) routes() {
 	// 只做「读 + 领」——任务本身要客户端真实会话，服务端侧伪造不计数（见 docs/campaign-probe.md）。
 	p.mux.HandleFunc("GET /panel/api/campaign", p.campaignStatus)
 	p.mux.HandleFunc("POST /panel/api/campaign/claim", p.campaignClaim)
+	p.mux.HandleFunc("POST /panel/api/campaign/sweep", p.campaignSweep)
 	// 实时任务：直接向每个账号查一次任务表并按 TTL 缓存，供看板定时轮询。
 	// 与 tasks/jobs（后台作业结果）、tasks/scan_all（手动扫描）互补：那两个都要
 	// 有人先动一下，这里不需要。
@@ -2179,13 +2190,23 @@ func (p *Panel) usageConversations(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, rep)
 }
 
-// packages 返回全部账号的积分包构成，供「积分构成」视图对比。
+// packages 返回全部启用账号的积分包构成，供「积分构成」视图对比。
 //
 // 逐个账号向上游查（并发有上限，避免瞬时打满上游限流），失败只在对应账号上
 // 标 error，不影响其它账号——一个号 token 失效不该让整页空白。
 // 结果有短 TTL 缓存（packagesCacheTTL），?refresh=1 强制重查。
 func (p *Panel) packages(w http.ResponseWriter, r *http.Request) {
-	accts := p.cfg.Pool.List()
+	// 跳过已禁用账号（上游 #461/#463）：禁用号常因会话失效/风控查询报错，且上游
+	// 状态查询/积分包端点继续请求死号没有意义；暂停（未禁用）账号仍正常查询。
+	// 过滤放在算 packagesKeyFor 之前：禁用账号变更自然反映到缓存 key，不会吃到旧缓存。
+	all := p.cfg.Pool.List()
+	accts := make([]pool.Status, 0, len(all))
+	for _, s := range all {
+		if s.Disabled {
+			continue
+		}
+		accts = append(accts, s)
+	}
 	key := p.packagesKeyFor(accts)
 	refresh := r.URL.Query().Get("refresh") == "1"
 	if !refresh {

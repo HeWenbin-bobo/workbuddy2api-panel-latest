@@ -28,6 +28,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"reflect"
 	"log"
 	"strings"
 	"time"
@@ -222,6 +223,8 @@ type continueReader struct {
 	// 占用只取末段 prompt，记到账号 / 用量 / 预算上的必须是这一份。segUsage 当前段的 usage。
 	billed   map[string]any
 	segUsage map[string]any
+	// lastUsage 本段最近一次入账的 usage：用于识别 finish 之后的同值尾随重复 usage 帧。
+	lastUsage map[string]any
 	// narrationOff features.narration_enabled=false：整条预告式收尾救援不发起（issue #273）。
 	// 生产路径在 handler 建 reader 时按 livecfg 快照赋值；零值 = 开启。
 	narrationOff bool
@@ -421,10 +424,19 @@ func (r *continueReader) frame(payload string) {
 	// 避免 usage 双发（本层末尾会合成一条总计帧），同时兼容与 finish/delta
 	// 同帧的「bundled usage」形态（剥掉后内容照常透传）。
 	hasUsage := false
+	hadFinish := r.finish != "" // 进帧前本段是否已见 finish（区别「本帧才首次带 finish」）
+	frameHasFinish := false
 	rebuilt := false
 	if u, ok := obj["usage"].(map[string]any); ok {
-		r.mergeUsage(u)
-		r.noteSegmentUsage(u)
+		// 尾随重复 usage 帧去重：上游常在 stop(自带 usage) 后再发一条 choices:[] 的同值 usage。
+		// 对「finish 之后、无正文、与刚收到的 usage 数值完全相同」的重复报告只入账一次，
+		// 防 completion_tokens 被累加翻倍（12+12=24）；单段多帧的「不同增量 usage」不走这里、仍照常累加。
+		dupTailUsage := hadFinish && r.lastUsage != nil && !hasVisibleDelta(obj) && usagePayloadEqual(r.lastUsage, u)
+		if !dupTailUsage {
+			r.mergeUsage(u)
+			r.noteSegmentUsage(u)
+			r.lastUsage = u
+		}
 		delete(obj, "usage")
 		rebuilt = true
 		hasUsage = true
@@ -475,6 +487,7 @@ func (r *continueReader) frame(payload string) {
 			}
 			if fr, ok := c["finish_reason"].(string); ok && fr != "" {
 				r.finish = fr
+				frameHasFinish = true
 			}
 		}
 	}
@@ -482,6 +495,14 @@ func (r *continueReader) frame(payload string) {
 		if raw, err := json.Marshal(obj); err == nil {
 			payload = string(raw)
 		}
+	}
+	// 纯 usage 帧（无可见正文且非终态）已入账到 r.usage，不再下发也不入 tail。
+	// 必须在 r.finish 分支之前判：否则 finish 之后跟来的纯 usage 帧会被塞进 tail，
+	// 而 attachUsageToTerminal 又把合计 usage 并进 finish 帧 → 客户端既收到 finish+usage，
+	// 随后又收到 tail 里那条自带 usage 的重复帧（或剥 usage 后的空 delta 帧）。
+	// 注意「本帧自带 finish + usage」（frameHasFinish=true）绝不能吞：剥 usage 后终态照常入 tail。
+	if !deltaNonEmpty && !frameHasFinish && (hasUsage || hadFinish) {
+		return
 	}
 	// 空帧（各字段皆空的 no-op 帧、且非终态）→ 吞掉；这是残余的静默源，
 	// 按需补 keepalive（chat 路径注释帧直达；codex 路径的续写思考帧已改为
@@ -889,6 +910,7 @@ func (r *continueReader) decideNext(sawDone bool, from int) {
 				log.Printf("[continue] seg=%d model=%s text=%dB reason=%dB%s%s -> 续写",
 					r.seg, bareModelOf(r.body), r.text.Len(), r.reason.Len(), blindNote, starvedNote)
 				r.finish, r.tail = "", nil
+				r.lastUsage = nil
 				// 本段 usage 快照归零：下一段的思考/正文构成要重新测（见 segCompletion）。
 				r.segCompletion, r.segThink = 0, 0
 			}, func(status int, terr error) {
@@ -1210,6 +1232,27 @@ func (r *continueReader) continuationBodyWithNudge(nudge string) ([]byte, error)
 // 求和会把上下文重复计入 N 段倍，客户端按 usage 判断上下文占用时会被虚高
 // 值误触发压缩（与真实上下文长度无关地提前全量压缩）。total_tokens 按
 // 「末段 prompt + 累计 completion」重算，保持口径自洽。
+// hasVisibleDelta 报告 chunk 里是否有非空正文增量（供尾随重复 usage 去重判据）。
+func hasVisibleDelta(obj map[string]any) bool {
+	chs, _ := obj["choices"].([]any)
+	for _, ci := range chs {
+		c, _ := ci.(map[string]any)
+		d, _ := c["delta"].(map[string]any)
+		if d == nil {
+			continue
+		}
+		if s, _ := d["content"].(string); strings.TrimSpace(s) != "" {
+			return true
+		}
+		if tcs, ok := d["tool_calls"].([]any); ok && len(tcs) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func usagePayloadEqual(a, b map[string]any) bool { return reflect.DeepEqual(a, b) }
+
 func (r *continueReader) mergeUsage(u map[string]any) {
 	r.usage = mergeUsageInto(r.usage, u)
 	// 记账口径的段内合并与客户端可见的合计同一规则（段内多帧 usage 时与改动前记的一样），

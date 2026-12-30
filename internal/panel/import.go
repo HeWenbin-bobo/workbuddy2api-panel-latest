@@ -569,8 +569,14 @@ func (p *Panel) importFollowUp(ia importAcct) {
 		// 照常（企业额度走 get-enterprise-user-usage 口径）。
 		if !a.SupportsPersonalGrowth() {
 			log.Printf("panel: import 跳过签到 uid=%s（企业版/API Key 无个人成长体系）", uid)
+		} else if p.cfg.Pool.CheckinDoneToday(uid) {
+			// 今天已签（如重复导入同一批文件）：不再盲发 POST daily-checkin 写请求（cangshui 判据）。
+			log.Printf("panel: import 跳过签到 uid=%s（今天已签）", uid)
 		} else if err := p.cfg.Upstream.DailyCheckin(a); err != nil {
-			log.Printf("panel: import checkin uid=%s: %v", uid, err)
+			// 「今天已签到」幂等成功不算失败，不刷错误日志。
+			if !upstream.IsAlreadyCheckin(err) {
+				log.Printf("panel: import checkin uid=%s: %v", uid, err)
+			}
 		}
 	}
 	if rm, tt, err := p.cfg.Upstream.UserResource(a); err == nil {

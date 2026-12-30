@@ -71,6 +71,14 @@ func (c *Client) do(req *http.Request, a *auth.Auth, chat bool) (*http.Response,
 	// 按凭据换 Transport：同出口的两个账号绝不共用一条 TCP/TLS（理由见
 	// connpool.go 顶部）。a == nil 或功能关闭时 clientFor 原样返回。
 	client = c.clientFor(client, a)
+	// refresh 携带一次性 RT（X-Refresh-Token 头）：严禁跟随 3xx 重定向（Go 跨域只剥 Authorization，
+	// 不剥自定义 X-Refresh-Token，会把 RT 原样交给跳转目标！对照 niyouhub PR #277 _NoRefreshRedirect）。
+	// 不修改共享的 c.HTTP：浅拷贝 client 结构、复用同一 Transport 连接池与 uTLS 指纹，只改 CheckRedirect。
+	if strings.HasSuffix(req.URL.Path, "/plugin/auth/token/refresh") && client != nil && client.CheckRedirect == nil {
+		hc := *client
+		hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &hc
+	}
 	if c.ProxyPool == nil || a == nil {
 		return client.Do(req)
 	}

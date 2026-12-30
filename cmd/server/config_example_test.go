@@ -198,6 +198,9 @@ func TestConfigExampleIsValid(t *testing.T) {
 	if c.Upstream.DeviceTokenMaxLen != 131072 {
 		t.Errorf("device_token_max_len 示例应为默认 131072（128 KiB），实得 %d", c.Upstream.DeviceTokenMaxLen)
 	}
+	if c.Upstream.DeviceTokenMaxAge != "0" {
+		t.Errorf("device_token_max_age 示例应为默认 \"0\"（关闭超龄硬作废），实得 %q", c.Upstream.DeviceTokenMaxAge)
+	}
 	if c.Upstream.ClientPlatform != "" {
 		t.Errorf("client_platform 示例应为默认空（Windows），实得 %q", c.Upstream.ClientPlatform)
 	}

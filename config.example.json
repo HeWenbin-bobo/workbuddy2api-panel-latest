@@ -113,6 +113,7 @@
     "device_token_sdk_dir": "",
     "device_token_node": "",
     "device_token_max_len": 131072,
+    "device_token_max_age": "0",
     "_comment_device_token_file": "device_token_file：外部设备令牌文件或按号目录路径（目录模式读 <dir>/<uid>.txt，缺号严格不回退防串号；单文件读不到有效值才继续回落），5 秒热读缓存，单令牌上限由 device_token_max_len 决定（默认 131072=128 KiB，合法 1024..1048576，0/留空恢复默认，保存即热生效）且仅允许可见 ASCII。解析优先级：按号推送 > device_token_file > 全局推送（含内置供给器）> 账号凭证 device_token > 全局静态 device_token。device_token_intl 默认 false（GL/国际版不发 X-Device-Token，开启后才发）。",
     "passthrough_ip": false,
     "dump_dir": "",

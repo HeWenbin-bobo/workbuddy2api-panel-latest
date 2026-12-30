@@ -655,6 +655,15 @@ func stripToolCallNames(obj map[string]any, seen map[string]bool) {
 				}
 				continue
 			}
+			// 首现：空占位 name（""）一律删掉——客户端常用 `name ?? prev` 或对象合并处理分片，
+			// 空串不是 nullish，会把已收到的真实工具名覆盖成空串（对照 w3304 902509fe / hub #276）。
+			// 注意删空串不置 seen：后片才到的真实 name 仍照常透传。
+			if fn != nil {
+				if name, ok := fn["name"].(string); ok && name == "" {
+					delete(fn, "name")
+					continue
+				}
+			}
 			// 首现：只有真的放出了非空 name 才记 seen——首片只有 id/arguments
 			// （上游残缺形态）时名字在后片到达，照常透传，否则会被当重复分片删掉。
 			if fn != nil {

@@ -3071,6 +3071,7 @@ const CFG_MAP = {
   // 设备令牌（X-Device-Token）供给与 #441 长度上限：均在 upstream 段，保存即热生效。
   device_token_file: ['upstream', 'device_token_file'],
   device_token_max_len: ['upstream', 'device_token_max_len'],
+  device_token_max_age: ['upstream', 'device_token_max_age'],
   device_token_sdk_dir: ['upstream', 'device_token_sdk_dir'],
   device_token_node: ['upstream', 'device_token_node'],
   device_token_intl: ['upstream', 'device_token_intl'],
@@ -3583,6 +3584,10 @@ function openAdd() {
   api('proxies').then(d => { proxyData = d; fillAddProxyOptions(); }).catch(() => {});
   $('btnStartLogin').hidden = false; $('btnStartLogin').disabled = false;
   $('btnAddApiKey').hidden = true;
+  // 连续加号竞态（浏览器全细节 E2E 抓到）：上一号登录成功后排了 1.6s 延时 closeAdd，
+  // 若用户在这 1.6s 内重新点「+」开新弹窗，旧 timer 会把新弹窗关掉并 stopPoll 停掉新登录轮询。
+  // timer id 存在 #addVeil DOM 私有属性上（不用外部 let，保证 TestAppJS 切片沙箱兼容）。
+  if ($('addVeil')._closeTimer) { if (typeof clearTimeout === 'function') clearTimeout($('addVeil')._closeTimer); $('addVeil')._closeTimer = null; }
   stopPoll();
 }
 function switchAddTab(tab) {
@@ -3666,7 +3671,7 @@ async function pollLogin() {
       const via = r.proxy ? ' · 出口 ' + r.proxy : '';
       $('addDone').textContent = '已添加 ' + remarkText(r.uid, r.nickname || r.uid) + (r.realm === 'global' ? '（国际版）' : '') + (r.credits >= 0 ? ' · 积分 ' + r.credits + (r.credits_total > 0 ? '/' + r.credits_total : '') : '') + via + '，账号已载入池中' + warn;
       invalidatePackages(); // 凭据换新：缓存里的旧 401 行必须作废
-      setTimeout(() => { closeAdd(); loadOverview(true); }, 1600);
+      $('addVeil')._closeTimer = setTimeout(() => { $('addVeil')._closeTimer = null; closeAdd(); loadOverview(true); }, 1600);
     }
     // 浏览器侧一旦显示「登录失败」，这边只会一直 pending 到 15 分钟 TTL，用户盯着
     // 「等待中」不知道要不要重来。90s 后给一次可操作提示，别让他空等。
@@ -3695,6 +3700,7 @@ async function pollLogin() {
   }
 }
 function closeAdd() {
+  if ($('addVeil')._closeTimer) { if (typeof clearTimeout === 'function') clearTimeout($('addVeil')._closeTimer); $('addVeil')._closeTimer = null; }
   stopPoll(); loginState = null; $('addVeil').classList.remove('on');
   // 导入预览态一并清掉：关掉弹窗再打开时不该还挂着上一次的文件和「确认导入」。
   importPending = null;
@@ -4410,6 +4416,57 @@ $('taskBody').addEventListener('click', async ev => {
 let queueTimer = null, lastQueueSeq = 0;
 const GROWTH_TITLES = {}; // code → 展示名（扫描时从任务列表带出）
 $('btnSchoolVouchers').onclick = loadSchoolVouchers;
+$('btnCampaignSweep').onclick = async () => {
+  const btn = $('btnCampaignSweep'), box = $('campaignSweepBox');
+  if (!btn || btn.disabled) return;
+  btn.disabled = true;
+  box.hidden = false;
+  box.textContent = '正在预演当期活动（只读，不上报、不领奖、不抽奖）…';
+  try {
+    let list = (typeof lastAccountsList !== 'undefined' && lastAccountsList.length) ? lastAccountsList : [];
+    if (!list.length) {
+      const ov = await api('overview');
+      list = ov.accounts || [];
+    }
+    // 前端只按域与禁用态初筛候选，是否真具备个人活动资格由后端 campaignEligible 统一终判（判据同源）。
+    const uids = list.filter(s => !s.disabled && s.realm !== 'global').map(s => s.uid);
+    if (!uids.length) { box.textContent = '当前没有可参与活动的国内个人号（国际版/企业号/API Key 不参与）。'; return; }
+    const pre = await api('campaign/sweep', { method: 'POST', body: JSON.stringify({ uids, dry_run: true }), timeoutMs: 120000 });
+    const rows = pre.results || [];
+    const actSet = new Set();
+    let wr = 0, wc = 0;
+    for (const r of rows) {
+      (r.activities || []).forEach(c => actSet.add(c));
+      wr += (r.would_report || []).length;
+      wc += (r.would_claim || []).length;
+    }
+    const okGo = confirm('活动巡检将对 ' + uids.length + ' 个国内个人号执行：\n' +
+      '· 进行中活动：' + (actSet.size ? Array.from(actSet).join('、') : '未发现在期活动列表（仍可抽已有抽奖次数）') + '\n' +
+      '· 预演年报任务待上报 ' + wr + ' 项、达标免费奖励待领 ' + wc + ' 项\n' +
+      '· 自动跳过付费/开通类任务；按需同意活动协议并抽取转盘剩余次数\n\n确认执行吗？');
+    if (!okGo) { box.textContent = '已取消（预演未执行任何写操作）。'; return; }
+    box.textContent = '正在巡检与抽奖（逐号串行，账号多时约几十秒）…';
+    const r = await api('campaign/sweep', { method: 'POST', body: JSON.stringify({ uids, dry_run: false }), timeoutMs: 300000 });
+    box.textContent = '';
+    const title = document.createElement('div');
+    title.textContent = '活动巡检完成（处理 ' + (r.results || []).length + ' 个国内个人号）';
+    box.appendChild(title);
+    for (const row of (r.results || [])) {
+      const line = document.createElement('div');
+      const parts = [];
+      if (row.reported && row.reported.length) parts.push('年报任务已完成');
+      if (row.claimed && row.claimed.length) parts.push('领奖 ' + row.claimed.length + ' 项');
+      if (row.prizes && row.prizes.length) parts.push('抽奖：' + row.prizes.join('、'));
+      if (row.notes && row.notes.length) parts.push('备注：' + row.notes.join('；'));
+      line.textContent = '· ' + (row.nickname || row.uid) + '：' + (parts.length ? parts.join('；') : '无待办 / 次数已用完');
+      box.appendChild(line);
+    }
+  } catch (e) {
+    box.textContent = '活动巡检失败：' + (e && e.message ? e.message : String(e));
+  } finally {
+    btn.disabled = false;
+  }
+};
 $('btnVcClose').onclick = () => $('vcVeil').classList.remove('on');
 $('btnVcRefresh').onclick = loadSchoolVouchers;
 

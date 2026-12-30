@@ -1893,12 +1893,14 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
           <label class="sel-note">并发
             <select id="qcConc"><option value="1" selected>1</option><option value="2">2</option><option value="3">3</option></select>
           </label>
+          <button class="xs" id="btnCampaignSweep" title="对国内个人号执行活动巡检：浏览未读任务、领已达标的免费奖励、完成当期年度报告隐藏任务并抽取活动转盘（自动跳过付费任务）">活动巡检 / 年报抽奖</button>
           <button class="xs" id="btnSchoolVouchers" title="开学季抽奖抽中的第三方券码（活动已结束，历史券码仍可查）">查询券码</button>
           <button class="xs" id="btnScanAll">扫描待办</button>
           <button class="xs" id="btnTaskJobsReload">刷新进度</button>
           <button class="xs primary" id="btnRunQueue">执行全部待办</button>
         </header>
         <div class="state" id="taskJobsNote">新增国区账号后自动执行，每日按成长任务排程继续推进；可在账号任务中手动启动。</div>
+        <div class="state" id="campaignSweepBox" hidden></div>
         <div class="qprog" id="qProg" hidden>
           <div class="qbar"><i id="qBarFill"></i></div>
           <span class="note" id="qProgText"></span>
@@ -2751,6 +2753,9 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
               <label class="fld"><span class="lb">设备令牌长度上限（device_token_max_len）</span>
                 <input name="device_token_max_len" type="number" min="0" max="1048576" step="1" placeholder="131072">
                 <span class="hint">X-Device-Token 字节上限，默认 131072（128 KiB），合法 1024..1048576，填 0 恢复默认。官方 5.13.2 完整 v3 令牌实测 28–38 KB；推送请求体上限同步跟随。保存即热生效</span></label>
+              <label class="fld"><span class="lb">设备令牌超龄硬作废（device_token_max_age）</span>
+                <input name="device_token_max_age" placeholder="0（关闭，默认）；建议 5m（官方令牌约 5 分钟寿命）">
+                <span class="hint">Go 时长格式（如 <code>5m</code>），默认 <code>0</code> 关闭。开启后按 v3 内嵌签发时刻（无内嵌时刻退回文件 mtime / 推送时刻）判超龄，离线降级票与超龄票一律停发且<strong>不回退</strong>更低优先级的旧票；文件同时支持纯文本与 <code>{"token":"v3:..."}</code>。保存即热生效</span></label>
               <label class="fld"><span class="lb">内置 SDK 供给器目录（device_token_sdk_dir）</span>
                 <input name="device_token_sdk_dir" placeholder="留空 = 关闭（默认）；填本机 turing-sdk 目录路径">
                 <span class="hint">默认关闭。非空时进程周期调用本机自备的官方 turing-sdk 刷新全局内存令牌（4 分钟刷新 / 失败 1 分钟重试）；网关不下载、不分发 SDK；保存即热生效</span></label>
@@ -2772,7 +2777,7 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
                 </div>
                 <div class="grid2" style="align-items:end">
                   <label class="fld"><span class="lb">推送全局内存令牌（仅驻留内存、不落盘、不回显完整值）</span>
-                    <input id="dtPushToken" type="password" autocomplete="off" placeholder="粘贴 v3: 令牌（最长 64 KiB 可见 ASCII）"></label>
+                    <input id="dtPushToken" type="password" autocomplete="off" placeholder="粘贴 v3: 令牌（默认上限 128 KiB，受 device_token_max_len 控制）"></label>
                   <label class="fld"><span class="lb">TTL（秒，可空）</span>
                     <input id="dtPushTTL" type="number" min="0" max="86400" placeholder="留空或 0 = 不设硬过期（最长 86400 秒）"></label>
                 </div>

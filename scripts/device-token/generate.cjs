@@ -14,7 +14,9 @@
 //
 // 安全：令牌只写入文件或 HTTPS 请求头，永不打印到 stdout/stderr。
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
+const { execFileSync } = require('node:child_process');
 
 const envMax = Number(process.env.DEVICE_TOKEN_MAX_LEN);
 const MAX_LEN = Number.isFinite(envMax) && envMax >= 1024 && envMax <= 1048576 ? Math.floor(envMax) : 131072; // 默认 128 KiB（与网关默认 device_token_max_len 一致；网关推送按实例上限复检）
@@ -46,6 +48,131 @@ function validToken(tok) {
   return true;
 }
 
+// 宿主消息泵 C 源码：与 internal/upstream/device_token_pump.go 的
+// deviceTokenCFPumpSource / deviceTokenWinPumpSource 同源。
+// 原因：TuringShield 的异步完成回调挂在宿主 UI 循环（macOS CFRunLoop / Windows 消息队列）上，
+// 纯 node 由 libuv 驱动不会推这两个循环，独立脚本直接 `node generate.cjs` 在 macOS 上会空等超时
+// （对照 justinhub 428b4fa6）。现场编译成临时 .node 插件，15ms 推一次；没有编译器/编译失败自动回落无泵。
+const CF_PUMP_SOURCE = `#include <CoreFoundation/CoreFoundation.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct napi_env__* napi_env;
+typedef struct napi_value__* napi_value;
+typedef struct napi_callback_info__* napi_callback_info;
+typedef napi_value (*napi_callback)(napi_env, napi_callback_info);
+
+extern int napi_create_function(napi_env env, const char* utf8name, size_t length, napi_callback cb, void* data, napi_value* result);
+extern int napi_set_named_property(napi_env env, napi_value object, const char* utf8name, napi_value value);
+extern int napi_get_undefined(napi_env env, napi_value* result);
+
+static napi_value Pump(napi_env env, napi_callback_info info) {
+    (void)info;
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.02, false);
+    napi_value undef = NULL;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
+__attribute__((visibility("default")))
+napi_value napi_register_module_v1(napi_env env, napi_value exports) {
+    napi_value fn = NULL;
+    napi_create_function(env, "pump", 4, Pump, NULL, &fn);
+    napi_set_named_property(env, exports, "pump", fn);
+    return exports;
+}`;
+
+const WIN_PUMP_SOURCE = `#include <windows.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct napi_env__* napi_env;
+typedef struct napi_value__* napi_value;
+typedef struct napi_callback_info__* napi_callback_info;
+typedef napi_value (*napi_callback)(napi_env, napi_callback_info);
+
+typedef int (*napi_create_function_fn)(napi_env, const char*, size_t, napi_callback, void*, napi_value*);
+typedef int (*napi_set_named_property_fn)(napi_env, napi_value, const char*, napi_value);
+typedef int (*napi_get_undefined_fn)(napi_env, napi_value*);
+
+static napi_create_function_fn p_create_function = NULL;
+static napi_set_named_property_fn p_set_named_property = NULL;
+static napi_get_undefined_fn p_get_undefined = NULL;
+
+static void resolve_napi_from(HMODULE mod) {
+    if (!mod) return;
+    if (!p_create_function) {
+        p_create_function = (napi_create_function_fn)(void*)GetProcAddress(mod, "napi_create_function");
+    }
+    if (!p_set_named_property) {
+        p_set_named_property = (napi_set_named_property_fn)(void*)GetProcAddress(mod, "napi_set_named_property");
+    }
+    if (!p_get_undefined) {
+        p_get_undefined = (napi_get_undefined_fn)(void*)GetProcAddress(mod, "napi_get_undefined");
+    }
+}
+
+static void resolve_napi(void) {
+    resolve_napi_from(GetModuleHandleW(NULL));
+    if (!p_create_function) resolve_napi_from(GetModuleHandleW(L"node.dll"));
+}
+
+static napi_value Pump(napi_env env, napi_callback_info info) {
+    MSG msg;
+    int pumped = 0;
+    (void)info;
+    while (pumped < 256 && PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+        pumped++;
+    }
+    napi_value undef = NULL;
+    if (p_get_undefined) p_get_undefined(env, &undef);
+    return undef;
+}
+
+__declspec(dllexport)
+napi_value napi_register_module_v1(napi_env env, napi_value exports) {
+    napi_value fn = NULL;
+    resolve_napi();
+    if (p_create_function) p_create_function(env, "pump", 4, Pump, NULL, &fn);
+    if (p_set_named_property && fn) p_set_named_property(env, exports, "pump", fn);
+    return exports;
+}`;
+
+function compileMessagePump(workDir) {
+  try {
+    if (process.platform === 'darwin') {
+      const arch = process.arch === 'arm64' ? 'arm64' : (process.arch === 'x64' ? 'x86_64' : '');
+      if (!arch) return '';
+      const src = path.join(workDir, 'cfpump.c');
+      const out = path.join(workDir, 'pump.node');
+      fs.writeFileSync(src, CF_PUMP_SOURCE);
+      execFileSync('clang', ['-arch', arch, '-bundle', '-undefined', 'dynamic_lookup', '-O2',
+        '-framework', 'CoreFoundation', '-o', out, src],
+      { timeout: 20000, stdio: 'ignore', windowsHide: true });
+      if (fs.existsSync(out) && fs.statSync(out).size > 0) return out;
+    } else if (process.platform === 'win32') {
+      const src = path.join(workDir, 'winpump.c');
+      const out = path.join(workDir, 'pump.node');
+      fs.writeFileSync(src, WIN_PUMP_SOURCE);
+      const attempts = [
+        ['cl', ['/nologo', '/O2', '/LD', '/DUNICODE', '/D_UNICODE', '/Fe:' + out, src, 'user32.lib']],
+        ['clang-cl', ['/nologo', '/O2', '/LD', '/DUNICODE', '/D_UNICODE', '/Fe:' + out, src, 'user32.lib']],
+        // 兼容 Linux Wine 下跑 Windows node.exe：宿主 PATH 有 mingw 交叉编译器时同样能编出 PE 插件。
+        ['x86_64-w64-mingw32-gcc', ['-shared', '-O2', '-o', out, src]],
+      ];
+      for (const [bin, args] of attempts) {
+        try {
+          execFileSync(bin, args, { timeout: 20000, stdio: 'ignore', windowsHide: true });
+          if (fs.existsSync(out) && fs.statSync(out).size > 0) return out;
+        } catch {}
+      }
+    }
+  } catch {}
+  return '';
+}
+
 async function fetchToken({ sdkDir, channel, product, version, timeoutMs }) {
   // 与内置供给器同口径：优先官方 index.cjs；国内客户端可能只有原生模块（社区实测缺
   // index.cjs），此时直载 build/Release/turing_sdk.node。
@@ -63,16 +190,32 @@ async function fetchToken({ sdkDir, channel, product, version, timeoutMs }) {
   if (typeof binding.configure !== 'function' || typeof binding.fetchDeviceToken !== 'function') {
     throw new Error('SDK 缺少 configure / fetchDeviceToken');
   }
-  binding.configure(Number(channel), product, version);
-  const token = await binding.fetchDeviceToken({
-    usingCachedMessage: true,
-    includesOutdatedMessage: false,
-    includesDeviceInfo: true,
-    timeoutMs,
-  });
-  const t = typeof token === 'string' ? token.trim() : '';
-  if (!validToken(t)) throw new Error('SDK 返回空令牌或非法字符');
-  return t;
+  // 与内置供给器一致：第 4 参 false 关闭 SDK 系统钥匙串写入（不改写桌面端本机凭据）。
+  binding.configure(Number(channel), product, version, false);
+  const pumpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wb-turing-pump-'));
+  let timer = null;
+  try {
+    const pumpPath = compileMessagePump(pumpDir);
+    let pump = null;
+    if (pumpPath) { try { pump = require(pumpPath).pump; } catch {} }
+    if (typeof pump === 'function') {
+      timer = setInterval(() => { try { pump(); } catch {} }, 15);
+      if (typeof timer.unref === 'function') timer.unref();
+    }
+    const token = await binding.fetchDeviceToken({
+      usingCachedMessage: true,
+      includesOutdatedMessage: true,
+      includesDeviceInfo: true,
+      // 与内置供给器一致：SDK 内部超时比外层看门狗提前 2s，保证先拿到 SDK 错误返回。
+      timeoutMs: Math.max(1000, timeoutMs - 2000),
+    });
+    const t = typeof token === 'string' ? token.trim() : '';
+    if (!validToken(t)) throw new Error('SDK 返回空令牌或非法字符');
+    return t;
+  } finally {
+    if (timer) clearInterval(timer);
+    try { fs.rmSync(pumpDir, { recursive: true, force: true }); } catch {}
+  }
 }
 
 function writeAtomic(file, token) {
@@ -109,13 +252,25 @@ async function main() {
   if (args.push && !args['api-key']) throw new Error('--push 需要 --api-key');
 
   const timeoutMs = Number(args['timeout-ms'] || 15000);
-  const token = await fetchToken({
-    sdkDir,
-    channel: args.channel || process.env.WB_TURING_CHANNEL || '109144',
-    product: args.product || process.env.WB_TURING_PRODUCT || 'WorkBuddy',
-    version: args.version || process.env.WB_TURING_VERSION || '5.13.2',
-    timeoutMs,
-  });
+  // 进程级看门狗：SDK 内部 promise 若不 settle（例如无泵环境下回调悬挂），保证超时退出而非永久挂起。
+  // 注意绝不能 unref：await 一个悬挂 Promise 时事件循环没有任何活跃句柄，unref 后 Node 会立刻以 exit 0 假绿退出！
+  // 正常完成/失败在 finally 中 clearTimeout 取消看门狗，不拖慢正常退出。
+  const watchdog = setTimeout(() => {
+    process.stderr.write('device token failed: 超时（宿主消息泵不可用或 SDK 未在期限内回调）\n');
+    process.exit(2);
+  }, timeoutMs);
+  let token;
+  try {
+    token = await fetchToken({
+      sdkDir,
+      channel: args.channel || process.env.WB_TURING_CHANNEL || '109144',
+      product: args.product || process.env.WB_TURING_PRODUCT || 'WorkBuddy',
+      version: args.version || process.env.WB_TURING_VERSION || '5.13.2',
+      timeoutMs,
+    });
+  } finally {
+    clearTimeout(watchdog);
+  }
   let wrote = '';
   if (args.out) {
     writeAtomic(args.out, token);

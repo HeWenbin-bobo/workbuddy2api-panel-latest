@@ -59,6 +59,17 @@ func siteOrDefault(id string) loginSite { return siteResolver(id) }
 // 走 siteResolver 而非直接查表，使单测能把两站点都指到 httptest 服务器。
 func siteForRealm(realm string) loginSite { return siteResolver(loginsite.ForRealm(realm).ID) }
 
+// loginSite 登录链路实际使用的站点身份：upstream.client_platform=linux 时国内站换成
+// Linux 包的版本段（#462：授权页 version 与设备码 UA 必须与运行期同一个身份）。
+// 之后 poll 按 sess.site 重解析也走这里，避免 auth/state 与 token/account 两个身份。
+func (p *Panel) loginSite(id string) loginSite {
+	s := siteResolver(id)
+	if p.cfg.Upstream != nil && p.cfg.Upstream.ClientPlatform == "linux" {
+		return s.AsLinuxClient()
+	}
+	return s
+}
+
 // loginEndpointsFor 按站点返回设备授权三端点（auth/state、token、account）+ Origin。
 func loginEndpointsFor(s loginSite) (state, token, account, origin string) { return s.Endpoints() }
 
@@ -168,8 +179,14 @@ func tokenHeaders(site loginSite, deviceToken string) map[string]string {
 }
 
 // accountHeaders GET /v2/plugin/login/account 的头族（带 Bearer，x-no-authorization 缺席）。
-func accountHeaders(site loginSite, accessToken string) map[string]string {
-	return site.HeadersForAccount(accessToken)
+// 官方统一出站头提供者（device-token.js 按 origin 注入）在取账号这一步同样带 X-Device-Token
+// （yreidev docs/official-client.md 源码链路与 todsh loginJson 一致），取不到则不伪造。
+func accountHeaders(site loginSite, accessToken string, deviceToken ...string) map[string]string {
+	h := site.HeadersForAccount(accessToken)
+	if len(deviceToken) > 0 && deviceToken[0] != "" {
+		h["X-Device-Token"] = deviceToken[0]
+	}
+	return h
 }
 
 // validUID 校验上游返回的 uid 是否可安全用于拼文件名。
@@ -274,12 +291,12 @@ func loginDeviceNonce() string {
 //	CODEBUDDY_LOGIN_DEVICE_TOKEN 环境变量
 //	CODEBUDDY_LOGIN_DEVICE_TOKEN_FILE 指向的文件（宿主从桌面端落盘处导出）
 func loginDeviceTokenMax(maxLen int) string {
-	if v := strings.TrimSpace(os.Getenv("CODEBUDDY_LOGIN_DEVICE_TOKEN")); upstream.ValidDeviceToken(v) && len(v) <= maxLen {
+	if v, err := upstream.ParseDeviceTokenContent(os.Getenv("CODEBUDDY_LOGIN_DEVICE_TOKEN"), maxLen); err == nil {
 		return v
 	}
 	if p := strings.TrimSpace(os.Getenv("CODEBUDDY_LOGIN_DEVICE_TOKEN_FILE")); p != "" {
 		if b, err := os.ReadFile(p); err == nil {
-			if v := strings.TrimSpace(string(b)); upstream.ValidDeviceToken(v) && len(v) <= maxLen {
+			if v, err := upstream.ParseDeviceTokenContent(string(b), maxLen); err == nil {
 				return v
 			}
 		}
@@ -433,7 +450,7 @@ func bindLoginProxy(m *proxypool.Manager, uid, proxyID string, auto bool, region
 // 兼容老前端 {"realm":"global"} → 旧桌面端 workbuddy.ai（零回归）。
 // state 会话记站点，poll 用同一站点取 token/落盘。
 func (p *Panel) loginStart(w http.ResponseWriter, r *http.Request) {
-	site := siteOrDefault("")
+	site := p.loginSite("")
 	proxyChoice := ""
 	if r.Body != nil {
 		var reqBody struct {
@@ -445,9 +462,9 @@ func (p *Panel) loginStart(w http.ResponseWriter, r *http.Request) {
 			proxyChoice = reqBody.Proxy
 			if reqBody.Site != "" {
 				// site 显式优先（官方国际站走 site=intl）。
-				site = siteOrDefault(strings.ToLower(strings.TrimSpace(reqBody.Site)))
+				site = p.loginSite(strings.ToLower(strings.TrimSpace(reqBody.Site)))
 			} else {
-				site = siteForRealm(reqBody.Realm)
+				site = p.loginSite(loginsite.ForRealm(reqBody.Realm).ID)
 			}
 		}
 	}
@@ -519,6 +536,13 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 	}
 	p.loginMu.Lock()
 	sess, known := p.logins[state]
+	if known && !sess.processing && !sess.created.IsZero() && time.Since(sess.created) > loginTTL {
+		// 超时回收：410 让前端立即停止轮询（注释与前端契约本就这么写，旧代码漏了检查）。
+		delete(p.logins, state)
+		p.loginMu.Unlock()
+		writeErr(w, http.StatusGone, "login session 已过期，请关闭后重新添加账号")
+		return
+	}
 	if known && sess.processing {
 		p.loginMu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]any{"done": false, "message": "正在写入凭据…"})
@@ -545,7 +569,7 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		}
 		p.loginMu.Unlock()
 	}()
-	pollSite := siteOrDefault(sess.site)
+	pollSite := p.loginSite(sess.site)
 	_, epToken, epAcct, _ := loginEndpointsFor(pollSite)
 	// 与 loginStart 同一条出口：auth/state 在 A 出口签发、token/account 从 B 出口取，
 	// 在上游看来是两次无关的访问（同一 state 换了来源 IP）。
@@ -555,36 +579,51 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 	//   11217（RetryFetchToken）→ 还没登完，继续轮询；
 	//   12005/11212/11216（席位满/许可证过期/试用到期）→ 终态，立刻把上游 msg
 	//   抛给前端并停轮询（官方 SignLicenseError 行为），不再空转到 TTL。
-	tokRaw, _, err := doJSON(route, http.MethodGet, epToken+state, tokenHeaders(pollSite, p.deviceTokenFor(pollSite)), nil, pollSite)
-	if err != nil {
-		var envErr *loginEnvelopeError
-		if errors.As(err, &envErr) && loginCodeFatal(envErr.Code) {
-			p.loginMu.Lock()
-			delete(p.logins, state)
-			p.loginMu.Unlock()
-			log.Printf("panel: 登录被上游拒绝 state=%s... code=%d msg=%s", state[:min(8, len(state))], envErr.Code, envErr.Msg)
-			writeJSON(w, http.StatusOK, map[string]any{
-				"done":    false,
-				"fatal":   true,
-				"code":    envErr.Code,
-				"message": fmt.Sprintf("登录被上游拒绝（code=%d）：%s", envErr.Code, envErr.Msg),
-			})
-			return
-		}
-		// pending（11217/12151）或其它可重试错误：面板前端继续轮询。
-		p.logPollOnce(state, err.Error())
-		writeJSON(w, http.StatusOK, map[string]any{"done": false, "message": err.Error()})
-		return
-	}
+	// 状态机关键约束（对照 yreidev LoginFetchAccount 与官方状态机）：一旦 auth/token 已签发
+	// accessToken 并缓存进会话，后续 poll（例如 login/account 返回 12151「账号信息落库中」）只重试
+	// 取账号、绝不重新请求 /auth/token 丢弃已签发凭证（旧实现每轮 poll 都重取 token 并丢弃上次 tok）。
 	var tok struct {
 		AccessToken  string `json:"accessToken"`
 		RefreshToken string `json:"refreshToken"`
 		ExpiresIn    int64  `json:"expiresIn"`
 		Domain       string `json:"domain"`
 	}
-	if err := json.Unmarshal(tokRaw, &tok); err != nil || tok.AccessToken == "" {
-		writeJSON(w, http.StatusOK, map[string]any{"done": false, "message": "waiting for login"})
-		return
+	if sess.tok != nil && sess.tok.AccessToken != "" {
+		tok.AccessToken, tok.RefreshToken, tok.ExpiresIn, tok.Domain =
+			sess.tok.AccessToken, sess.tok.RefreshToken, sess.tok.ExpiresIn, sess.tok.Domain
+	} else {
+		tokRaw, _, err := doJSON(route, http.MethodGet, epToken+state, tokenHeaders(pollSite, p.deviceTokenFor(pollSite)), nil, pollSite)
+		if err != nil {
+			var envErr *loginEnvelopeError
+			if errors.As(err, &envErr) && loginCodeFatal(envErr.Code) {
+				p.loginMu.Lock()
+				delete(p.logins, state)
+				p.loginMu.Unlock()
+				log.Printf("panel: 登录被上游拒绝 state=%s... code=%d msg=%s", state[:min(8, len(state))], envErr.Code, envErr.Msg)
+				writeJSON(w, http.StatusOK, map[string]any{
+					"done":    false,
+					"fatal":   true,
+					"code":    envErr.Code,
+					"message": fmt.Sprintf("登录被上游拒绝（code=%d）：%s", envErr.Code, envErr.Msg),
+				})
+				return
+			}
+			// pending（11217/12151）或其它可重试错误：面板前端继续轮询。
+			p.logPollOnce(state, err.Error())
+			writeJSON(w, http.StatusOK, map[string]any{"done": false, "message": err.Error()})
+			return
+		}
+		if err := json.Unmarshal(tokRaw, &tok); err != nil || tok.AccessToken == "" {
+			writeJSON(w, http.StatusOK, map[string]any{"done": false, "message": "waiting for login"})
+			return
+		}
+		// 缓存已签发 token 到会话（供 12151 等后续轮询复用）。
+		p.loginMu.Lock()
+		if s, ok := p.logins[state]; ok {
+			s.tok = &loginIssuedToken{AccessToken: tok.AccessToken, RefreshToken: tok.RefreshToken, ExpiresIn: tok.ExpiresIn, Domain: tok.Domain}
+			p.logins[state] = s
+		}
+		p.loginMu.Unlock()
 	}
 
 	// 完成：取 uid/nickname。官方 12151（RetryFetchAccount）是「token 已发但账号信息
@@ -595,7 +634,7 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		EnterpriseID string `json:"enterpriseId"`
 		Nickname     string `json:"nickname"`
 	}
-	acctRaw, _, errAcct := doJSON(route, http.MethodGet, epAcct+state, accountHeaders(pollSite, tok.AccessToken), nil, pollSite)
+	acctRaw, _, errAcct := doJSON(route, http.MethodGet, epAcct+state, accountHeaders(pollSite, tok.AccessToken, p.deviceTokenFor(pollSite)), nil, pollSite)
 	if errAcct == nil {
 		_ = json.Unmarshal(acctRaw, &acct)
 	} else {
@@ -622,7 +661,10 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if acct.UID == "" {
-		writeErr(w, http.StatusBadGateway, "login done but no uid（token 已发但账号信息获取失败，请重试）")
+		// 本轮 tok 已缓存在 sess.tok，前端重试只重试 account，不会重取 token；这里仍留 pending 语义
+		// 让前端按既有 poll 循环继续（不返回 502 触发网络错误重试计数）。
+		p.logPollOnce(state, "login done but account uid still empty")
+		writeJSON(w, http.StatusOK, map[string]any{"done": false, "message": "账号信息仍在同步（未返回 uid），稍后自动重试"})
 		return
 	}
 	// UID 来自上游响应，未经校验就用于拼文件名会被路径穿越利用
@@ -668,6 +710,12 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.cfg.Pool.Revive(acct.UID) // 全新登录 = 人工恢复口径：清掉旧号遗留的禁用/冷却/熔断
+
+	// 凭证已落盘入池即宣告登录成功：立即摘除 state（此后任何签到/余额副作用慢或失败，
+	// 都不会让下一次 poll 再进流程重复消费一次性 token / 重复 Add）。
+	p.loginMu.Lock()
+	delete(p.logins, state)
+	p.loginMu.Unlock()
 
 	// 出口随号落定：这次登录用的节点立刻写成该号的固定绑定，下面的注册激活/签到/
 	// 余额刷新以及之后的一切任务都跟着它走。顺序不能挪到这些调用之后——它们本身就
@@ -721,8 +769,14 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		// 操作」，静态 API Key（ck_/pt_）根本没有个人账号身份——发了只会把错误写进登录
 		// 返回。判据与 import / 签到端点 / 成长任务同一把闸（SupportsPersonalGrowth），
 		// 不再单看 IsEnterprise 而漏掉 API Key。下方 UserResource 余额查询照常。
-		if err := p.cfg.Upstream.DailyCheckin(a); err != nil {
-			checkinMsg = err.Error()
+		if p.cfg.Pool.CheckinDoneToday(a.UID) {
+			// 今天已在池里签过（如重复登录同一个号）：不再盲发写请求（cangshui 5da33588 判据）。
+			log.Printf("panel: 登录后签到跳过 uid=%s（今天已签）", a.UID)
+		} else if err := p.cfg.Upstream.DailyCheckin(a); err != nil {
+			// 「今天已签到」是幂等成功，不算签到失败（与调度器 checkinOne 判据同源）。
+			if !upstream.IsAlreadyCheckin(err) {
+				checkinMsg = err.Error()
+			}
 		}
 	}
 	balanceErr := ""
@@ -737,9 +791,6 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 		log.Printf("panel: 登录后余额校验失败 uid=%s: %v", acct.UID, err)
 	}
 
-	p.loginMu.Lock()
-	delete(p.logins, state)
-	p.loginMu.Unlock()
 	if isNewAccount {
 		p.StartNewAccountTasks(acct.UID)
 	}

@@ -14,9 +14,14 @@
 package upstream
 
 import (
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,7 +33,14 @@ import (
 var (
 	errDeviceTokenTooLarge = errors.New("device token too large (exceeds device_token_max_len)")
 	errDeviceTokenInvalid  = errors.New("device token must be single-line visible ASCII")
+	// deviceTokenSecretRe 匹配 v3:/v4: 开头的完整令牌串（供票子进程报错文本可能把令牌原文夹带在 stderr 里）。
+	deviceTokenSecretRe = regexp.MustCompile(`v\d+:[A-Za-z0-9+/=._-]{16,}`)
 )
+
+// redactDeviceTokenSecret 把错误文本里夹带的完整令牌替换为 <redacted>，防泄漏进日志与面板 lastErr。
+func redactDeviceTokenSecret(s string) string {
+	return deviceTokenSecretRe.ReplaceAllString(s, "<redacted>")
+}
 
 // deviceTokenFileTTL 外部文件热读缓存：社区口径 5 秒（供给器 3–4 分钟刷新一次）。
 const deviceTokenFileTTL = 5 * time.Second
@@ -71,6 +83,114 @@ func (c *Client) SetDeviceTokenMaxLen(n int) {
 	c.dtCfgMu.Unlock()
 }
 
+// DeviceTokenMaxAgeValue 当前生效的令牌超龄上限（<=0 表示关闭超龄硬作废，默认关闭）。
+func (c *Client) DeviceTokenMaxAgeValue() time.Duration {
+	if c == nil {
+		return 0
+	}
+	c.dtCfgMu.RLock()
+	d := c.deviceTokenMaxAge
+	c.dtCfgMu.RUnlock()
+	if d < 0 {
+		return 0
+	}
+	return d
+}
+
+// SetDeviceTokenMaxAge 运行时热设令牌超龄上限（启动装配 + saveConfig 调用；0 = 关闭）。
+func (c *Client) SetDeviceTokenMaxAge(d time.Duration) {
+	if c == nil {
+		return
+	}
+	if d < 0 {
+		d = 0
+	}
+	c.dtCfgMu.Lock()
+	c.deviceTokenMaxAge = d
+	c.dtCfgMu.Unlock()
+}
+
+// v3 令牌外层明文结构（社区拆解 + 官方令牌签发样本核对，格式规范非代码复制）：
+//   形如 "v3:<base64 首段>[#...]"，取首个 '#' 之前的部分按标准 base64 解码：
+//   - 首字节 0x00（在线签发）：第 1..8 字节为大端 uint64 Unix 毫秒签发时刻（issuedAt）；
+//   - 首字节 0x01（离线降级载荷）：解码总长 >= 273（1 模式字节 + 256 RSA 密文块 + 16 载荷）视为离线降级票。
+// 时间戳区间限定在 [2020-01-01, 2100-01-01)：防测试串/脏数据解出小正整数（如 1970 年）被误判超龄永停。
+const (
+	v3MinValidTimestampMs int64 = 1577836800000 // 2020-01-01 00:00:00 UTC
+	v3MaxValidTimestampMs int64 = 4102444800000 // 2100-01-01 00:00:00 UTC
+	v3DowngradedMinRawLen       = 273
+)
+
+// ParseDeviceTokenHeader 解析 v3 令牌首段的签发时刻与离线降级标志；解析不出时返回零值/false。
+func ParseDeviceTokenHeader(tok string) (issuedAt time.Time, downgraded bool) {
+	if !strings.HasPrefix(tok, "v3:") {
+		return time.Time{}, false
+	}
+	seg, _, _ := strings.Cut(tok[3:], "#")
+	if len(seg) < 12 {
+		return time.Time{}, false
+	}
+	raw, err := base64.StdEncoding.DecodeString(seg)
+	if err != nil || len(raw) < 9 {
+		return time.Time{}, false
+	}
+	switch raw[0] {
+	case 0x00:
+		ms := int64(binary.BigEndian.Uint64(raw[1:9]))
+		if ms < v3MinValidTimestampMs || ms >= v3MaxValidTimestampMs {
+			return time.Time{}, false
+		}
+		return time.UnixMilli(ms), false
+	case 0x01:
+		return time.Time{}, len(raw) >= v3DowngradedMinRawLen
+	}
+	return time.Time{}, false
+}
+
+// deviceTokenExpired 判断令牌在给定 maxAge 下是否已超龄（maxAge<=0 恒 false）。
+// 优先用 v3 内嵌签发时刻 issuedAt（防外部供给器刚刷新文件却写入几分钟前的缓存旧票导致「续命」）；
+// 离线降级票在开启超龄检查时一律判不合格（宁缺毋滥）；无内嵌时刻的退回来源更新时间 updated。
+func deviceTokenExpired(tok string, updated time.Time, maxAge time.Duration, now time.Time) bool {
+	if maxAge <= 0 || tok == "" {
+		return false
+	}
+	issued, downgraded := ParseDeviceTokenHeader(tok)
+	if downgraded {
+		return true
+	}
+	if !issued.IsZero() {
+		return now.Sub(issued) > maxAge
+	}
+	if !updated.IsZero() {
+		return now.Sub(updated) > maxAge
+	}
+	return false
+}
+
+// ParseDeviceTokenContent 解析文件/文本里的令牌内容：支持纯文本或 {"token":"v3:..."} JSON 包装
+// （外部供给器常落盘 JSON；纯文本文件只是碰巧以 '{' 开头但 JSON 非法或 token 为空时必须报错，
+// 绝不能把 JSON 原文当 X-Device-Token 发出去——紧凑 {"foo":"bar"} 全是可见 ASCII 能过 ValidDeviceToken）。
+func ParseDeviceTokenContent(raw string, maxLen int) (string, error) {
+	tok := strings.TrimSpace(raw)
+	if strings.HasPrefix(tok, "{") {
+		var obj struct {
+			Token string `json:"token"`
+		}
+		if err := json.Unmarshal([]byte(tok), &obj); err != nil || strings.TrimSpace(obj.Token) == "" {
+			return "", errDeviceTokenInvalid
+		}
+		tok = strings.TrimSpace(obj.Token)
+	}
+	maxLen = normalizeDeviceTokenMaxLen(maxLen)
+	if len(tok) > maxLen {
+		return "", errDeviceTokenTooLarge
+	}
+	if !ValidDeviceToken(tok) {
+		return "", errDeviceTokenInvalid
+	}
+	return tok, nil
+}
+
 func normalizeDeviceTokenMaxLen(n int) int {
 	if n <= 0 {
 		return DefaultDeviceTokenMaxLen
@@ -93,6 +213,7 @@ const (
 // dtFileEntry 单个文件路径的读取缓存。
 type dtFileEntry struct {
 	token  string
+	mtime  time.Time
 	readAt time.Time
 }
 
@@ -104,22 +225,30 @@ var dtFileCache = struct {
 // readDeviceTokenFile 读取并缓存 device token 文件；5 秒内复用上次结果。
 // 缓存键带 maxLen：上限热改后立即换槽重读，不复用旧上限下的结果。
 // 返回空串表示无可用 token（读失败 / 过长 / 非可见 ASCII / 空白）。
-func readDeviceTokenFile(path string, maxLen int) string {
+func readDeviceTokenFileMeta(path string, maxLen int) (string, time.Time) {
 	if path == "" {
-		return ""
+		return "", time.Time{}
 	}
 	now := time.Now()
 	key := path + "\x00" + strconv.Itoa(maxLen)
 	dtFileCache.mu.Lock()
 	defer dtFileCache.mu.Unlock()
 	if e, ok := dtFileCache.entries[key]; ok && now.Sub(e.readAt) < deviceTokenFileTTL {
-		return e.token
+		return e.token, e.mtime
 	}
 	tok, err := readTrimmedFile(path, maxLen)
+	mtime := time.Time{}
 	if err != nil {
 		tok = ""
+	} else if fi, serr := os.Stat(path); serr == nil {
+		mtime = fi.ModTime()
 	}
-	dtFileCache.entries[key] = dtFileEntry{token: tok, readAt: now}
+	dtFileCache.entries[key] = dtFileEntry{token: tok, mtime: mtime, readAt: now}
+	return tok, mtime
+}
+
+func readDeviceTokenFile(path string, maxLen int) string {
+	tok, _ := readDeviceTokenFileMeta(path, maxLen)
 	return tok
 }
 
@@ -179,22 +308,15 @@ func readTrimmedFile(path string, maxLen int) (string, error) {
 	if info.IsDir() {
 		return "", errors.New("device token path is a directory")
 	}
-	// 留 64B 余量给尾部换行/空白，trim 后再按 token 长度判上限。
-	if info.Size() > int64(maxLen)+64 {
+	// 留 512B 余量给 JSON {"token":"..."} 包装、缩进换行与尾部空白；解析出纯 token 后再严格按 maxLen 判上限。
+	if info.Size() > int64(maxLen)+512 {
 		return "", errDeviceTokenTooLarge
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return "", err
 	}
-	tok := strings.TrimSpace(string(raw))
-	if len(tok) > maxLen {
-		return "", errDeviceTokenTooLarge
-	}
-	if !ValidDeviceToken(tok) {
-		return "", errDeviceTokenInvalid
-	}
-	return tok, nil
+	return ParseDeviceTokenContent(string(raw), maxLen)
 }
 
 // readDeviceTokenSource 解析 upstream.device_token_file：
@@ -203,27 +325,37 @@ func readTrimmedFile(path string, maxLen int) (string, error) {
 //   - 普通文件：直接热读。
 //
 // isDir 让调用方区分「目录模式缺号」与「未配置文件」。
-func readDeviceTokenSource(path, uid string, maxLen int) (tok string, isDir bool) {
+func readDeviceTokenSourceMeta(path, uid string, maxLen int) (tok string, mtime time.Time, isDir bool) {
 	info, err := os.Stat(path)
 	if err != nil {
-		return "", false
+		return "", time.Time{}, false
 	}
 	if !info.IsDir() {
-		return readDeviceTokenFile(path, maxLen), false
+		t, mt := readDeviceTokenFileMeta(path, maxLen)
+		return t, mt, false
 	}
 	name := "default"
 	if uid != "" {
 		name = sanitizeDeviceTokenUID(uid)
 		if name == "" {
-			return "", true
+			return "", time.Time{}, true
 		}
 	}
 	for _, cand := range []string{filepath.Join(path, name+".txt"), filepath.Join(path, name)} {
 		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
-			return readDeviceTokenFile(cand, maxLen), true
+			t, mt := readDeviceTokenFileMeta(cand, maxLen)
+			if mt.IsZero() {
+				mt = fi.ModTime()
+			}
+			return t, mt, true
 		}
 	}
-	return "", true
+	return "", time.Time{}, true
+}
+
+func readDeviceTokenSource(path, uid string, maxLen int) (tok string, isDir bool) {
+	t, _, d := readDeviceTokenSourceMeta(path, uid, maxLen)
+	return t, d
 }
 
 // pushedDeviceToken 一条内存推送令牌（仅驻留进程内存，绝不落盘）。
@@ -241,6 +373,7 @@ func (p *pushedDeviceToken) expired(now time.Time) bool {
 // pushedSnapshot 解析所需的推送态快照（持锁一次取齐）。
 type pushedSnapshot struct {
 	perUID     string
+	perUIDAt   time.Time
 	global     string
 	globalAt   time.Time
 	globalExp  time.Time
@@ -269,6 +402,7 @@ func (c *Client) snapshotPushed(uid string, now time.Time) pushedSnapshot {
 	if uid != "" {
 		if v := c.dtPushByUID[uid]; v != nil {
 			s.perUID = v.token
+			s.perUIDAt = v.updatedAt
 		}
 	}
 	if g := c.dtPushGlobal; g != nil {
@@ -336,17 +470,35 @@ func (c *Client) resolveDeviceTokenDetail(a *auth.Auth) (tok, source, reason str
 		uid = a.UID
 	}
 	snap := c.snapshotPushed(uid, time.Now())
+	maxAge := c.DeviceTokenMaxAgeValue()
+	now := time.Now()
+	// finish 统一收敛非空来源的超龄判定（判据同源，供出站与面板诊断共用）：
+	// 一旦某优先级来源取到了令牌但超龄，立即返回空且不再往下回落低优先级来源——
+	// 否则按号令牌过期后切回全池共用的账号/静态旧令牌，反而制造串用与过期票重放。
+	finish := func(t, src, why string, updated time.Time) (string, string, string) {
+		if t != "" && maxAge > 0 && deviceTokenExpired(t, updated, maxAge, now) {
+			issued, downgraded := ParseDeviceTokenHeader(t)
+			detail := "已超过 device_token_max_age 阈值"
+			if downgraded {
+				detail = "属于离线降级载荷（0x01），device_token_max_age 开启时按宁缺毋滥停发"
+			} else if !issued.IsZero() {
+				detail = fmt.Sprintf("签发时间 %s 距现在已超过 device_token_max_age", issued.Local().Format("15:04:05"))
+			}
+			return "", "expired", src + "（" + why + "）：" + detail + "，已停发且不回退更低优先级来源"
+		}
+		return t, src, why
+	}
 	// 1) 按号推送
 	if snap.perUID != "" {
-		return snap.perUID, "push_uid", "命中按号 HTTP 推送的设备令牌（仅内存，不落盘）"
+		return finish(snap.perUID, "push_uid", "命中按号 HTTP 推送的设备令牌（仅内存，不落盘）", snap.perUIDAt)
 	}
 	// 2) 外部文件 / 按号目录
 	if cfgFile != "" {
-		if t, isDir := readDeviceTokenSource(cfgFile, uid, c.DeviceTokenMaxLenValue()); t != "" {
+		if t, mt, isDir := readDeviceTokenSourceMeta(cfgFile, uid, c.DeviceTokenMaxLenValue()); t != "" {
 			if isDir {
-				return t, "dir_uid", "命中按号目录文件（<dir>/<uid>.txt）"
+				return finish(t, "dir_uid", "命中按号目录文件（<dir>/<uid>.txt）", mt)
 			}
-			return t, "file", "命中全局 device_token_file 单文件"
+			return finish(t, "file", "命中全局 device_token_file 单文件", mt)
 		} else if isDir && uid != "" {
 			return "", "dir_missing_uid", "按号目录模式未找到该账号的有效文件（<dir>/<uid>.txt），严格不回退全局以防串号"
 		}
@@ -354,9 +506,9 @@ func (c *Client) resolveDeviceTokenDetail(a *auth.Auth) (tok, source, reason str
 	// 3) 全局推送（含内置供给器）
 	if snap.global != "" {
 		if snap.globalAuto {
-			return snap.global, "push_global", "命中内置 SDK 供给器生成的全局令牌（内存）"
+			return finish(snap.global, "push_global", "命中内置 SDK 供给器生成的全局令牌（内存）", snap.globalAt)
 		}
-		return snap.global, "push_global", "命中全局 HTTP 推送的内存令牌"
+		return finish(snap.global, "push_global", "命中全局 HTTP 推送的内存令牌", snap.globalAt)
 	}
 	// 按号推送生效且无全局推送：已知 uid 不回退静态兜底（防串用）。
 	if uid != "" && snap.perUIDOnly {
@@ -365,12 +517,14 @@ func (c *Client) resolveDeviceTokenDetail(a *auth.Auth) (tok, source, reason str
 	// 4) 账号凭证
 	if a != nil {
 		if at := a.DeviceTokenValue(); at != "" {
-			return at, "account", "命中账号凭证文件里保存的 device_token"
+			// 凭证里的 device_token 无独立更新时间：静态票没有 v3 签发时刻时不判超龄；
+			// 登录落盘的 v3 票带签发时刻，maxAge 开启后能精准识别超龄停发。
+			return finish(at, "account", "命中账号凭证文件里保存的 device_token", time.Time{})
 		}
 	}
 	// 5) 配置静态全局
 	if cfgTok != "" {
-		return cfgTok, "config", "命中全局静态 upstream.device_token 兜底"
+		return finish(cfgTok, "config", "命中全局静态 upstream.device_token 兜底", time.Time{})
 	}
 	return "", "none", "未配置任何可用设备令牌来源（出站不发送 X-Device-Token）"
 }
@@ -383,15 +537,35 @@ func (c *Client) LoginDeviceToken() string {
 	}
 	cfgTok, cfgFile, _ := c.deviceTokenConfig()
 	snap := c.snapshotPushed("", time.Now())
+	maxAge := c.DeviceTokenMaxAgeValue()
+	now := time.Now()
+	// 与 resolveDeviceTokenDetail 同一超龄口径：超龄即停发、不回落更低优先级来源。
+	ok := func(t string, updated time.Time) bool {
+		return t != "" && !deviceTokenExpired(t, updated, maxAge, now)
+	}
 	if cfgFile != "" {
-		if tok, _ := readDeviceTokenSource(cfgFile, "", c.DeviceTokenMaxLenValue()); tok != "" {
-			return tok
+		if t, mt, isDir := readDeviceTokenSourceMeta(cfgFile, "", c.DeviceTokenMaxLenValue()); isDir {
+			if ok(t, mt) {
+				return t
+			}
+			// 目录模式存在或按号规则：超龄停发；缺文件时与 resolveDeviceTokenDetail 一致回落全局推送/静态。
+			if t != "" {
+				return ""
+			}
+		} else if ok(t, mt) {
+			return t
 		}
 	}
-	if snap.global != "" {
+	if ok(snap.global, snap.globalAt) {
 		return snap.global
 	}
-	return cfgTok
+	if snap.global != "" && maxAge > 0 {
+		return "" // 全局推送超龄：不回落账号/静态兜底
+	}
+	if ok(cfgTok, time.Time{}) {
+		return cfgTok
+	}
+	return ""
 }
 
 // SetPushedDeviceToken 写入一条内存推送令牌（uid 空 = 全局）。ttl=0 不设硬过期。
@@ -594,6 +768,10 @@ type DeviceTokenAccountInfo struct {
 	TokenPrefix string `json:"token_prefix,omitempty"`
 	TokenLen    int    `json:"token_len"`
 	Reason      string `json:"reason"`
+	// IssuedAt / Downgraded / Expired 帮助面板定位「令牌超龄或离线降级」而非来源缺失。
+	IssuedAt   string `json:"issued_at,omitempty"`
+	Downgraded bool   `json:"downgraded,omitempty"`
+	Expired    bool   `json:"expired,omitempty"`
 }
 
 // ExplainDeviceToken 用与出站请求完全相同的 resolveDeviceTokenDetail 解释某账号的令牌来源与原因。
@@ -612,6 +790,12 @@ func (c *Client) ExplainDeviceToken(a *auth.Auth) DeviceTokenAccountInfo {
 	if tok != "" {
 		info.TokenLen = len(tok)
 		info.TokenPrefix = maskDeviceToken(tok)
+		issued, downgraded := ParseDeviceTokenHeader(tok)
+		if !issued.IsZero() {
+			info.IssuedAt = issued.UTC().Format(time.RFC3339)
+		}
+		info.Downgraded = downgraded
 	}
+	info.Expired = source == "expired"
 	return info
 }

@@ -35,6 +35,16 @@ func Truncate(s string, n int) string {
 	return s
 }
 
+// OneLine 把多行/多空白错误文本压成单行（strings.Fields 折叠 \r\n \t 与连续空格为单个空格）。
+func OneLine(s string) string { return strings.Join(strings.Fields(s), " ") }
+
+// TruncateOneLine 先压单行再按 UTF-8 rune 边界截断到 n 字节（去掉截断处可能留下的尾空格）。
+// 用途：上游 APISIX 401/403 HTML 错误页是多行文本，直接塞进 *Error.Msg 会把日志、面板冷却原因
+// 和 state.json 刷成碎片多行；调用方须在分类/判据之后调用（Classify 用未压平原文）。
+func TruncateOneLine(s string, n int) string {
+	return strings.TrimRight(Truncate(OneLine(s), n), " ")
+}
+
 // UID8 返回 uid 的前 8 位；空 uid 返回 "-"（与 server.uidPrefix 对齐）。
 //
 // 用于调度类与非调度类日志行，把 <task> <full-uid>: ... 改为 <task> <uid8>: ...

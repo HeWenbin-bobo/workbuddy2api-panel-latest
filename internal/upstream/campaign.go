@@ -54,6 +54,9 @@ type CampaignTask struct {
 	CompletedAt string `json:"completed_at,omitempty"`
 	ClaimedAt   string `json:"claimed_at,omitempty"`
 	Status      string `json:"status,omitempty"` // pending / done / claimed
+	// ClaimMode / MutexGroup 用于识别付费/开通类任务（auto 扣费、paid_once 购买），自动巡检绝不碰。
+	ClaimMode  string `json:"claim_mode,omitempty"`
+	MutexGroup string `json:"mutex_group,omitempty"`
 }
 
 // CampaignStage 分阶段任务（邀请类：clicked → logged_in → joined）。
@@ -199,12 +202,16 @@ func (c *Client) CampaignTasks(a *auth.Auth, module, code string) (CampaignSnaps
 			InPeriod bool   `json:"in_period"`
 			ServerAt string `json:"server_time"`
 		} `json:"config"`
+		FlatInPeriod *bool `json:"in_period"` // 兼容部分活动 /config 直接平铺返回 in_period（无 config 外壳）
 	}
 	if err := c.campaignJSON(a, http.MethodGet, campaignBase(module)+"/config?"+q.Encode(), &cfg); err == nil {
 		snap.Title = cfg.Config.Title
 		snap.StartAt = cfg.Config.StartAt
 		snap.EndAt = cfg.Config.EndAt
 		snap.InPeriod = cfg.Config.InPeriod
+		if snap.Title == "" && cfg.Config.Code == "" && cfg.FlatInPeriod != nil {
+			snap.InPeriod = *cfg.FlatInPeriod
+		}
 		snap.ServerAt = cfg.Config.ServerAt
 	}
 
@@ -327,10 +334,30 @@ func (c *Client) CampaignBannerCodes(a *auth.Auth) ([]string, error) {
 // claimed_at 优先于 status：status 只有注释里的一种取值约定、从未逐账号实测，而 claimed_at
 // 是服务端给的领奖时间戳（回读验证也用它）。
 func CampaignTaskReady(t CampaignTask) bool {
-	if t.Target <= 0 || strings.TrimSpace(t.ClaimedAt) != "" || strings.EqualFold(strings.TrimSpace(t.Status), "claimed") {
+	if strings.TrimSpace(t.ClaimedAt) != "" || strings.EqualFold(strings.TrimSpace(t.Status), "claimed") {
 		return false
 	}
-	return t.Progress >= t.Target
+	// 服务端显式标了 completed_at 即为完成（兼容 target_count=0 或进度计数延迟的特殊任务）。
+	if strings.TrimSpace(t.CompletedAt) != "" {
+		return true
+	}
+	return t.Target > 0 && t.Progress >= t.Target
+}
+
+// CampaignTaskIsPaid 报告任务是否是付费/开通/购买类（自动巡检绝不触发，防误扣费）。
+// 借鉴 L0NE-6/WorkBuddy-Daily v71 _campaign_task_is_paid：claim_mode=auto、mutex_group=paid_once、
+// 或标题含「开通/升级/加购/付费/购买/续费/会员」均只读跳过。
+func CampaignTaskIsPaid(t CampaignTask) bool {
+	if strings.EqualFold(strings.TrimSpace(t.ClaimMode), "auto") ||
+		strings.EqualFold(strings.TrimSpace(t.MutexGroup), "paid_once") {
+		return true
+	}
+	for _, kw := range []string{"开通", "升级", "加购", "付费", "购买", "续费", "会员"} {
+		if strings.Contains(t.Title, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 // CampaignViewTask 标记任务已看。need_view 的任务必须先调，否则 claim 会拒绝。
