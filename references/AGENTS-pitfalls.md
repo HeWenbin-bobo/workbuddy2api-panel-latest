@@ -1,10 +1,10 @@
 # AGENTS 参考资料：踩过的坑（Bug 教训，勿重蹈）
 
-> 本文件从 `AGENTS.md` 拆出（2026-12-24）。**排查 / 回写历史缺陷教训时读这里**；编号是历史交叉引用的稳定标识，不因整理而重排，新增从最大编号 +1 开始（当前下一条为 72）。
+> 本文件从 `AGENTS.md` 拆出（2026-12-24）。**排查 / 回写历史缺陷教训时读这里**；编号是历史交叉引用的稳定标识，不因整理而重排，新增从最大编号 +1 开始（当前下一条为 79）。
 
 ## 踩过的坑（Bug 教训，勿重蹈）
 
-> 编号是历史交叉引用的稳定标识，不因整理而重排。新增教训从当前最大编号 +1 开始（当前下一条为 72）。按函数名、提交号或错误文本全文检索。
+> 编号是历史交叉引用的稳定标识，不因整理而重排。新增教训从当前最大编号 +1 开始（当前下一条为 79）。按函数名、提交号或错误文本全文检索。
 >
 > **分段索引**（按编号查主题）：
 >
@@ -231,3 +231,8 @@
   - 本仓 `reasoning_mirror.go` 自己就注明 Kimi/GLM/MiniMax/MiMo 系按 `reasoning` 字段读历史，但出站聚合/流式只认 `reasoning_content`：`normalizeFrame` 白名单把 `reasoning` 键直接剥掉、`Aggregate` 不进 reasoning builder、`frameHasClientOutput` 不认 → 思考段整段消失，纯思考零正文的回合还会被当「零产出」触发饥饿重发。**修法是用单一 `reasoningOf`/`ReasoningOf`（reasoning_content 优先、空则回落 reasoning）在 Aggregate delta / message 快照 / normalizeFrame / messageDeltaState 前缀差分 / frameHasClientOutput / withDeltaFromMessage / continueReader.frame 七处同源读取**，不在某一层另写映射表。
   - `finish_reason="error"`（部分上游/中转用它表达本回合失败，不另发 error 帧）零产出时，聚合会产出「`content:""` + `finish_reason:error`」的假成功回执——应在 `Aggregate` 升级为 `StreamFrameError`（文案说明零产出 error 终态、不编造业务码，上层 `ErrNone` 走只换号不罚号分支），但**已有正文/推理/工具调用时绝不为它丢内容**；`EmptyCompletion` 对 `content_filter`/`error` 终态不得判普通空完成（原因要留给客户端）。同时核对流式路径：本仓 `StreamHint` 已原样透传 error 终态，不必再改——修聚合侧即可。
   - 教训同族：改协议字段/终态支持时，把「字段别名（reasoning vs reasoning_content）」「终态枚举值（error/content_filter）」「是否零产出」一起列进验收清单，别只盯新字段名。
+
+- **75. 不能把「独立审查未回报告」当作「已审查」；子代理交付以最终文字结论为准**（2026-12-31，批次④实测）：先派出的调研/审查子代理可能在主线程收尾后才回结果，且 idle 状态不等于报告已送达（部分结果会被截断，需 `SendMessage` 索要）。主线程必须明确「完成即回、无发现也回报」并在 idle 后主动收敛，不能在子代理尚未回复时宣称「独立审查通过」；但如果独立审查随后指出真缺陷，也不能以「已提交/已跑过测试」拒绝返修。正确节奏是「主线程实现 → 独立审查/复核 → 全部问题修净 → 最终全量与 E2E → 提交」；若因等待成本先提交，必须追加修复提交并重新做提交快照复验。
+- **76. 终态不是只改聚合函数：`finish_reason=error` 要同时贯穿错误分类、首帧否决、协议终态与用量记账**（2026-12-31，Reviewer A/Verifier 实证）：只在 `Aggregate` 把零产出 error 升级为错误还不够——合成错误帧若被 `Classify(400)` 归 `ErrClient` 会喂 `NoteFailures`；流式首帧否决不认它仍会 flush 假成功；Responses 会映成 `response.completed`、Messages 会映成 `end_turn`；失败分支若记零 usage 还会把失败段的 prompt/completion/credit 漏账。修法是「合成错误帧 `FrameKind` 返回 `ErrNone` + 零产出 `HeadVetoError` + Responses `response.failed` + Messages `error` + 失败段 `stats.Usage()/stats.Credit()`」，并分别写零产出与已有正文的回归测试，不能只测「有正文时 StreamHint 原样透传」。
+- **77. 为识别格式而预读流后，失败路径把 reader 读完但不拼回，会把正常 SSE 变成空流**（2026-12-31，internal/server 既有测试当场抓到）：`wrapJSONChatCompletionAsSSE` 用 `io.ReadAll` 探测单帧 JSON，解析失败后若 `respBody = resp.Body`（已被读空）而不是 `io.MultiReader(bytes.NewReader(raw), body)`，下游只能拿到 EOF，表现为配额窗口测试连续 4 个 `no_healthy_account`。此外 `writeFrame` 要的是**不含** `data: ` 前缀的 JSON 文本，传入 `"data: "+json` 会让解析失败且有效帧为 0。格式探测必须同时满足「合法 JSON + object=chat.completion/chunk + 非空 choices + message/delta + 无 error」，不能把 Content-Type 为 application/json 的 SSE 也吞成 JSON。
+- **78. `client_platform=linux` 的身份一致性不能只修授权链接版本：桌面上报、技能分享、登录三腿与运行期必须同一套**（2026-12-31，上游 #462 / Switch2api #18 对照）：运行期 chat 已是 Linux 5.11.8 时，`desktopUAFor`（/v2/report、skill_share）仍发 5.13.2、`loginStart` 仍发 `X-Device-Token`，会形成同进程内互相矛盾的双身份。需要把 `desktopUAFor` 改为 Client 方法并接入 `linuxClientFor`，`deviceTokenFor` 在 linux 返回空串，`loginsite.HeadersForState` 在 `Version==ClientVersionLinuxCN` 时删 token 补 `LinuxDeviceTokenError`；常量只存一份供登录链路与运行期共用。测试必须同时断言 linux CN、非 linux CN、global 三条路径，证明只影响实验开关而不误伤现有部署。
