@@ -878,6 +878,38 @@ func hasFinishErrorTerminal(obj map[string]any) bool {
 	return false
 }
 
+// parseSingleChatCompletionJSON 识别「以 { 开头的单行合法 chat.completion JSON」
+//（上游以 application/json 单帧回应 stream:true，ithtelab #632）。
+// 只在能解析为合法 chat.completion（object 为 chat.completion/chunk、非空 choices、
+// message 或 delta 存在、error 缺失）时返回 ok=true；否则返回 ok=false（不伪造成功）。
+func parseSingleChatCompletionJSON(line string) (map[string]any, bool) {
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(line), &obj); err != nil {
+		return nil, false
+	}
+	objType, _ := obj["object"].(string)
+	if objType != "chat.completion" && objType != "chat.completion.chunk" {
+		return nil, false
+	}
+	choices, _ := obj["choices"].([]any)
+	if len(choices) == 0 {
+		return nil, false
+	}
+	if _, hasErr := obj["error"]; hasErr {
+		return nil, false
+	}
+	c0, _ := choices[0].(map[string]any)
+	if c0 == nil {
+		return nil, false
+	}
+	_, hasMsg := c0["message"]
+	_, hasDelta := c0["delta"]
+	if !hasMsg && !hasDelta {
+		return nil, false
+	}
+	return obj, true
+}
+
 // streamErrorPayload 把内嵌失败帧改写成标准 error 帧：客户端据此看到真实失败，
 // 而不是一个空 chunk。code/message 原样带上，requestId 有则带上（排障靠它对上游工单），
 // 其余字段不编造。
@@ -1701,6 +1733,31 @@ readLoop:
 				return werr
 			}
 		case trimmed != "":
+			// 上游以 application/json 单帧 chat.completion 回应 stream:true（ithtelab #632）：
+			// 该行以 { 开头且能解析为合法 chat.completion 时，当作一帧 data 帧处理（计入 validFrames），
+			// 而不是原样透传（否则 validFrames 恒 0 被判空流换号）。
+			if strings.HasPrefix(trimmed, "{") {
+				if obj, ok := parseSingleChatCompletionJSON(trimmed); ok {
+					// 走与 data: 帧相同的首帧否决窗口逻辑：零产出时攒着不写，有产出时 flush。
+					if headOpen {
+						if !frameHasClientOutput(obj) {
+							pending = append(pending, trimmed)
+							continue
+						}
+						headOpen = false
+						if werr := flushPending(); werr != nil {
+							return werr
+						}
+					}
+					// writeFrame 接收不含 data: 前缀的 payload（它自己负责加 data: 前缀写出）。
+					n, werr := writeFrame(trimmed)
+					validFrames += n
+					if werr != nil {
+						return werr
+					}
+					continue
+				}
+			}
 			// 注释/其他行：原样透传，并**补回帧分隔空行**。
 			// shortcut: 这一行就提交了响应头，首帧否决窗口随之关闭（首帧即注释的
 			// 形态罕见，不为此缓冲整段头部）。

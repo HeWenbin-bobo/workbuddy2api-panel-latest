@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
+	"github.com/misakano7545/workbuddy2api-panel/internal/loginsite"
 	"github.com/misakano7545/workbuddy2api-panel/internal/session"
 )
 
@@ -110,7 +111,9 @@ func originRefererFor(a *auth.Auth) string {
 const (
 	defaultClientVersionLinux = "5.11.8"
 	defaultCliVersionLinux    = "2.176.0"
-	linuxDeviceTokenError     = "Turing SDK is only supported on desktop macOS and Windows (curre"
+	// linuxDeviceTokenError 与 loginsite.LinuxDeviceTokenError 同值（登录链路与运行期
+	// 共用同一份常量，避免两份字符串漂移）。
+	linuxDeviceTokenError = loginsite.LinuxDeviceTokenError
 	// linuxClientSDKVersion Linux 5.11.8 内置 CLI 的 openai-node 版本（Windows 5.13.2 是 7.39.0）。
 	linuxClientSDKVersion = "6.25.0"
 )

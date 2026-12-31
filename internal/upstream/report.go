@@ -425,7 +425,7 @@ func (c *Client) ReportChatActivityModel(a *auth.Auth, conversationID, requestID
 	req.Header.Set("Content-Type", "application/json;charset=UTF-8")
 	req.Header.Set("X-Request-ID", session.NewMessageID())
 	req.Header.Set("X-Product", "SaaS")
-	req.Header.Set("User-Agent", desktopUAFor(a))
+	req.Header.Set("User-Agent", c.desktopUAFor(a))
 	if at := a.AccessTokenValue(); at != "" {
 		req.Header.Set("Authorization", "Bearer "+at)
 	}

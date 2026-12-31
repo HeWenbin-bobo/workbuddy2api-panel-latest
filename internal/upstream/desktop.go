@@ -83,10 +83,15 @@ func (c *Client) desktopBase(a *auth.Auth) string { return c.chatBase(a) }
 // CN 5.13.2 → `WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0`；
 // global 5.13.4 → `workbuddy-ai/5.13.4 workbuddy-ai/5.13.4 CLI/2.185.0`（版本段按当前
 // 分发包走，内置 CLI 两侧都是 2.185.0）。
-func desktopUAFor(a *auth.Auth) string {
+// Linux 实验性客户端（client_platform=linux）时走 5.11.8 / CLI 2.176.0（与 chat 同源）。
+func (c *Client) desktopUAFor(a *auth.Auth) string {
 	ver, _, _ := desktopTriple(a)
 	brand := uaBrandFor(a)
 	cli := defaultCliVersionFor(a)
+	if c.linuxClientFor(a) {
+		ver = defaultClientVersionLinux
+		cli = defaultCliVersionLinux
+	}
 	return brand + "/" + ver + " " + brand + "/" + ver + " CLI/" + cli
 }
 
@@ -202,7 +207,7 @@ func (c *Client) ReportDesktopEvent(a *auth.Auth, events ...DesktopEvent) error 
 	//
 	// 旧实现在 UA 取「RPC 族」的同时又补了 X-Requested-With，等于把两族的头各取一半
 	// 拼成第三族——两族都不像，比少一个头更显眼。
-	req.Header.Set("User-Agent", desktopUAFor(a))
+	req.Header.Set("User-Agent", c.desktopUAFor(a))
 	// Accept-Encoding：真机 /v2/report 与 chat / billing 同族，四段全声明
 	// （夹具 official_report_cn_head.txt，cn 抓包 report 族 1/1 命中该值）。
 	// 显式声明会关闭 net/http 透明解压，响应由 doJSON→decodeResponseBody 解。
@@ -315,7 +320,7 @@ func (c *Client) SetAppearanceTheme(a *auth.Auth, resourceKey string) error {
 	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
 	req.Header.Set("Accept", "application/json, text/plain, */*")
 	req.Header.Set("Content-Type", "application/json;charset=UTF-8")
-	req.Header.Set("User-Agent", desktopUAFor(a))
+	req.Header.Set("User-Agent", c.desktopUAFor(a))
 	req.Header.Set("X-Product", "SaaS")
 	if a.UID != "" {
 		req.Header.Set("X-User-Id", a.UID)
@@ -527,7 +532,7 @@ func (c *Client) marketExpertList(a *auth.Auth, body map[string]any) ([]MarketEx
 	}
 	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", desktopUAFor(a))
+	req.Header.Set("User-Agent", c.desktopUAFor(a))
 	req.Header.Set("X-Domain", c.chatBase(a))
 	req.Header.Set("X-Product", "SaaS")
 	// 2026-12-25 双版本真机抓包（CN 5.13.2 7/7、GL 5.13.4 6/6）补齐三头：

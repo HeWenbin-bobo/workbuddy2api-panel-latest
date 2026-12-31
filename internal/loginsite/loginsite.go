@@ -60,6 +60,10 @@ const (
 	// 证据：2026-12-22 真机抓包（cv-superding/WorkBuddy-Switch2api#18）。
 	ClientVersionLinuxCN         = "5.11.8"
 	ClientVersionBuiltinCLILinux = "2.176.0"
+	// LinuxDeviceTokenError 官方 Linux 客户端（5.11.8）无 turing-sdk，登录链路不发
+	// X-Device-Token、改发该报错原文（与运行期 internal/upstream/headers.go 的
+	// linuxDeviceTokenError 同值；app.asar sanitizeTuringHeaderValue 截 64 字符）。
+	LinuxDeviceTokenError = "Turing SDK is only supported on desktop macOS and Windows (curre"
 )
 
 // 站点标识（对外 API 取值）。
@@ -341,6 +345,13 @@ func (s Site) HeadersForState(deviceToken string) map[string]string {
 	}
 	if deviceToken != "" {
 		h["X-Device-Token"] = deviceToken
+	}
+	// Linux 实验性客户端（AsLinuxClient，Version=5.11.8）：官方 Linux 包无 turing-sdk，
+	// 登录链路不发 X-Device-Token、改发 X-Device-Token-Error（与运行期 resolveDeviceTokenDetail
+	// 同源；否则同进程登录腿与业务腿自相矛盾）。
+	if s.Version == ClientVersionLinuxCN {
+		delete(h, "X-Device-Token")
+		h["X-Device-Token-Error"] = LinuxDeviceTokenError
 	}
 	// 国内版 5.13.x /auth/state 附加的设备画像头（国际版不发；仅 auth/state 端点带，
 	// auth/token 与 login/account 不带这组头——见 device_report.go 取证说明）。

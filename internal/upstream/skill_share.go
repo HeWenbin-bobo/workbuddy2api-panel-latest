@@ -53,7 +53,7 @@ func (c *Client) doSkillShareJSON(a *auth.Auth, url string, body any, isChannel 
 	req.Header.Set("Authorization", "Bearer "+a.AccessTokenValue())
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/plain, */*")
-	req.Header.Set("User-Agent", desktopUAFor(a))
+	req.Header.Set("User-Agent", c.desktopUAFor(a))
 	req.Header.Set("X-Domain", c.desktopHost(a))
 	req.Header.Set("X-Product", "SaaS")
 	if a.UID != "" {

@@ -323,6 +323,12 @@ func (p *Panel) deviceTokenFor(site loginSite) string {
 		}
 		return ""
 	}
+	// Linux 实验性客户端（client_platform=linux）：官方 Linux 包无 turing-sdk，登录链路
+	// 也不发 X-Device-Token（与运行期 resolveDeviceTokenDetail 同源；HeadersForState 会补
+	// X-Device-Token-Error）。否则同进程登录腿与业务腿自相矛盾。
+	if p.cfg.Upstream.ClientPlatform == "linux" {
+		return ""
+	}
 	if v := loginDeviceTokenMax(p.cfg.Upstream.DeviceTokenMaxLenValue()); v != "" {
 		return v
 	}
@@ -746,11 +752,24 @@ func (p *Panel) loginPoll(w http.ResponseWriter, r *http.Request) {
 			bound = "直连"
 		}
 	} else if route.proxyID != "" {
-		if err := bindLoginProxy(p.cfg.ProxyPool, acct.UID, route.proxyID, sess.proxyAuto, sess.proxyRegion); err != nil {
-			log.Printf("panel: 登录出口绑定失败 uid=%s proxy=%s: %v", acct.UID, route.proxyID, err)
-		} else {
-			bound = p.loginRouteLabel(route)
-			log.Printf("panel: 登录出口已绑定 uid=%s → %s（此后任务/聊天共用该出口）", acct.UID, bound)
+		// 重登已有绑定账号时保留旧 fixed 出口（hub PR #290：登录与任务/聊天同出口），
+		// 不把账号改绑到本次登录随机挑到的新节点。仅当「非新号 && 用户选了 auto &&
+		// 旧 fixed 绑定存在」时跳过覆盖；显式 direct/指定节点仍尊重用户选择。
+		keepOldFixed := false
+		if !isNewAccount && sess.proxyAuto && p.cfg.ProxyPool != nil {
+			if old, ok := p.cfg.ProxyPool.Snapshot().Bindings[acct.UID]; ok && old.Mode == "fixed" && old.ProxyID != "" {
+				keepOldFixed = true
+				bound = old.ProxyID
+				log.Printf("panel: 重登保留旧固定出口 uid=%s → %s（不覆盖为新随机节点）", acct.UID, bound)
+			}
+		}
+		if !keepOldFixed {
+			if err := bindLoginProxy(p.cfg.ProxyPool, acct.UID, route.proxyID, sess.proxyAuto, sess.proxyRegion); err != nil {
+				log.Printf("panel: 登录出口绑定失败 uid=%s proxy=%s: %v", acct.UID, route.proxyID, err)
+			} else {
+				bound = p.loginRouteLabel(route)
+				log.Printf("panel: 登录出口已绑定 uid=%s → %s（此后任务/聊天共用该出口）", acct.UID, bound)
+			}
 		}
 	}
 

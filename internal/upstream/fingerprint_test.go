@@ -303,10 +303,10 @@ func TestDesktopReportFingerprintPerRealm(t *testing.T) {
 // TestDesktopUAPerRealm 桌面端 UA 的品牌段与客户端版本都跟着 realm 走。
 func TestDesktopUAPerRealm(t *testing.T) {
 	cn := &auth.Auth{UID: "u-c", AccessToken: "at"}
-	if got, want := desktopUAFor(cn), "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0"; got != want {
+	if got, want := (&Client{}).desktopUAFor(cn), "WorkBuddy/5.13.2 WorkBuddy/5.13.2 CLI/2.185.0"; got != want {
 		t.Errorf("CN desktop UA=%q want %q", got, want)
 	}
-	if got, want := desktopUAFor(globalAuth()), "workbuddy-ai/5.13.4 workbuddy-ai/5.13.4 CLI/2.185.0"; got != want {
+	if got, want := (&Client{}).desktopUAFor(globalAuth()), "workbuddy-ai/5.13.4 workbuddy-ai/5.13.4 CLI/2.185.0"; got != want {
 		t.Errorf("global desktop UA=%q want %q", got, want)
 	}
 	// RPC 层 UA 与 desktop 同形（首段即品牌 slug），chat 层则由 userAgent 覆盖。

@@ -592,8 +592,11 @@ func hasBusinessCode(body, want string) bool {
 	walk = func(value any) bool {
 		switch node := value.(type) {
 		case map[string]any:
-			if code, ok := node["code"]; ok && strings.TrimSpace(fmt.Sprint(code)) == want {
-				return true
+			// code / errorCode / errCode / error_code 别名（ithtelab #617/#647：部分上游用别名键写业务码）。
+			for _, key := range []string{"code", "errorCode", "errCode", "error_code"} {
+				if code, ok := node[key]; ok && strings.TrimSpace(fmt.Sprint(code)) == want {
+					return true
+				}
 			}
 			for _, child := range node {
 				if walk(child) {
@@ -708,18 +711,27 @@ func IsProviderOverloaded(body string) bool { return hasBusinessCode(body, "1113
 func parseQueueRetryAfter(body []byte) (time.Duration, bool) {
 	var env struct {
 		Data struct {
-			RetryAfter int64 `json:"retry_after"`
+			RetryAfter flexInt `json:"retry_after"`
 		} `json:"data"`
 		RetryPolicy struct {
-			RetryAfter int64 `json:"retry_after"`
+			RetryAfter flexInt `json:"retry_after"`
 		} `json:"retry_policy"`
+		Error struct {
+			RetryPolicy struct {
+				RetryAfter flexInt `json:"retry_after"`
+			} `json:"retry_policy"`
+		} `json:"error"`
 	}
 	if err := json.Unmarshal(body, &env); err != nil {
 		return 0, false
 	}
-	secs := env.Data.RetryAfter
+	secs := int64(env.Data.RetryAfter)
 	if secs <= 0 {
-		secs = env.RetryPolicy.RetryAfter
+		secs = int64(env.RetryPolicy.RetryAfter)
+	}
+	if secs <= 0 {
+		// error.retry_policy.retry_after（ithtelab #617：14003 嵌套 error 信封的频控口径）。
+		secs = int64(env.Error.RetryPolicy.RetryAfter)
 	}
 	if secs <= 0 {
 		return 0, false
@@ -863,6 +875,83 @@ func looksLikeRateLimitBody(body string) bool {
 		return true
 	}
 	return false
+}
+
+// bodyHasRealOutputChoices 报告 body 是否含「有可见内容的 choices」（用于区分
+// 「纯频控信封」与「正常回答里恰好带业务码」）：choices 数组里任一项的 message.content
+// 或 delta.content 非空即视为有真实输出。
+func bodyHasRealOutputChoices(body string) bool {
+	var env struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+			Delta struct {
+				Content string `json:"content"`
+			} `json:"delta"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal([]byte(body), &env); err != nil {
+		return false
+	}
+	for _, c := range env.Choices {
+		if c.Message.Content != "" || c.Delta.Content != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// wrapJSONChatCompletionAsSSE 把上游以 application/json 单帧 chat.completion 回应 stream:true
+// 的 body 包装成 `data: <json>\n\ndata: [DONE]\n\n` 的 SSE 流（ithtelab #632 0118 补丁同语义）。
+// 只在 body 能解析为合法 chat.completion（object 为 chat.completion/chunk、非空 choices、
+// message 存在、error 缺失）时改写；否则返回 ok=false **且把已读内容拼回 body**（不吞字节）。
+func wrapJSONChatCompletionAsSSE(body io.Reader) (io.ReadCloser, bool) {
+	raw, err := io.ReadAll(io.LimitReader(body, 1<<20+1))
+	if err != nil {
+		return nil, false
+	}
+	// 剥 BOM 与首尾空白（上游偶发 BOM/CRLF）。
+	raw = bytes.TrimPrefix(raw, []byte{0xef, 0xbb, 0xbf})
+	raw = bytes.TrimSpace(raw)
+	if len(raw) == 0 {
+		return nil, false
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		// 解析失败：把已读内容拼回 body（不吞字节），让 StreamHint 按原 SSE 处理。
+		return io.NopCloser(io.MultiReader(bytes.NewReader(raw), body)), false
+	}
+	objType, _ := obj["object"].(string)
+	if objType != "chat.completion" && objType != "chat.completion.chunk" {
+		return io.NopCloser(io.MultiReader(bytes.NewReader(raw), body)), false
+	}
+	choices, _ := obj["choices"].([]any)
+	if len(choices) == 0 {
+		return io.NopCloser(io.MultiReader(bytes.NewReader(raw), body)), false
+	}
+	if _, hasErr := obj["error"]; hasErr {
+		return io.NopCloser(io.MultiReader(bytes.NewReader(raw), body)), false
+	}
+	// 必须有 message（单帧完整回执）或 delta（chunk 形态）。
+	c0, _ := choices[0].(map[string]any)
+	if c0 == nil {
+		return io.NopCloser(io.MultiReader(bytes.NewReader(raw), body)), false
+	}
+	_, hasMsg := c0["message"]
+	_, hasDelta := c0["delta"]
+	if !hasMsg && !hasDelta {
+		return io.NopCloser(io.MultiReader(bytes.NewReader(raw), body)), false
+	}
+	// 已是 data: 前缀的 SSE 形态（不应走到这里，防御）则原样返回。
+	if bytes.HasPrefix(raw, []byte("data:")) || bytes.HasPrefix(raw, []byte("event:")) || bytes.HasPrefix(raw, []byte(":")) {
+		return io.NopCloser(io.MultiReader(bytes.NewReader(raw), body)), true
+	}
+	var buf bytes.Buffer
+	buf.WriteString("data: ")
+	buf.Write(raw)
+	buf.WriteString("\n\ndata: [DONE]\n\n")
+	return io.NopCloser(&buf), true
 }
 
 // structuredResetEpoch 从 body 里提取结构化 resetAt / reset_at / resetAtMs / reset_at_ms
@@ -1074,6 +1163,14 @@ func Classify(status int, body string) ErrKind {
 		if strings.Contains(lower, strings.ToLower(m)) || strings.Contains(body, m) {
 			return ErrHardCredit
 		}
+	}
+	// 14003「模型请求繁忙/普通频控」：ithtelab/workbuddy-manager #617 实测同码也用于普通频控
+	//（400/200 嵌套 error.code 字符串形态、无「too many requests」文案、无 choices 输出）。
+	// 不归 ErrSoftRate 会落 ErrClient → 全池轮转喂连败（每个健康号白记一笔，5 次达阈降权）。
+	// 判在 softRateMarkers 之前：有真实 choices 输出时不能误判限流（那是正常回答里的业务码）。
+	if (status == http.StatusBadRequest || status == http.StatusTooManyRequests || (status >= 200 && status < 300)) &&
+		hasBusinessCode(body, "14003") && !bodyHasRealOutputChoices(body) {
+		return ErrSoftRate
 	}
 	for _, m := range softRateMarkers {
 		if strings.Contains(lower, strings.ToLower(m)) || strings.Contains(body, m) {
@@ -2674,7 +2771,17 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 			// 成功分支：cancel 所有权交给 monitorBody（其 Close 会 cancel）；
 			// IdleTimeout<=0 时 monitorBody 原样返回底流、无人调 cancel——可接受：
 			// 取消传播由 http.Transport 在 body Close / 父 ctx 取消时处理，连接正常清理。
-			body := c.dumpUpstream(monitorBody(resp.Body, c.IdleTimeoutFor(meta.Model, effort), cancel), prepared, a)
+			respBody := resp.Body
+			// 上游以 application/json 单帧 chat.completion 回应 stream:true（ithtelab #632）：
+			// 不能当空流（StreamHint 只认 data: 前缀，单帧 JSON 会被判空流换号）。
+			// 能解析为合法 chat.completion 时包装成 data: <json>\n\ndata: [DONE]\n\n 的 SSE 流；
+			// 否则 wrapJSONChatCompletionAsSSE 返回 ok=false 但**已把已读内容拼回 body**（不吞字节），
+			// 该拼接 body 仍应继续使用（而不是回到已被读完的原始 resp.Body）。
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type"))), "application/json") {
+				wrapped, _ := wrapJSONChatCompletionAsSSE(respBody)
+				respBody = wrapped
+			}
+			body := c.dumpUpstream(monitorBody(respBody, c.IdleTimeoutFor(meta.Model, effort), cancel), prepared, a)
 			return body, resp.StatusCode, nil, nil
 		}
 		return nil, 0, nil, errors.New("chat_stream: stale connection retry exhausted")
