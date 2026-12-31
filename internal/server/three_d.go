@@ -295,7 +295,7 @@ func (h *Handler) threeDGenerations(w http.ResponseWriter, r *http.Request) {
 			lastErr = err
 			var ue *upstream.Error
 			if errors.As(err, &ue) {
-				h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, "hy-3d", ue)
+				h.applyErrorPolicy(a.UID, ue.Kind, ue.RawBody(), "hy-3d", ue)
 				if h.noteRestriction(a, ue.Kind, ue.RawBody()) {
 					stCode := ue.Status
 					if stCode < 400 {

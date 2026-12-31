@@ -156,7 +156,7 @@ func (h *Handler) fetchInRealm(w http.ResponseWriter, r *http.Request, target, r
 		var ue *upstream.Error
 		if errors.As(ferr, &ue) {
 			// 与 search/images 同一套失败处置（冷却/熔断/模型负缓存/12153 计数）。
-			h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, "", ue)
+			h.applyErrorPolicy(a.UID, ue.Kind, ue.RawBody(), "", ue)
 			if h.noteRestriction(a, ue.Kind, ue.RawBody()) {
 				// 11140 就地停手；不再触发跨域兜底换号连撞，直接透传上游原文。
 				st := ue.Status

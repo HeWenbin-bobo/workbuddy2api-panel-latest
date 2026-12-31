@@ -944,6 +944,11 @@ func Classify(status int, body string) ErrKind {
 	if hasBusinessCode(body, "6020") || hasBusinessCode(body, "6021") {
 		return ErrUpstreamBusy
 	}
+	// 裸 i18n key 文案变体：HTTP 429 但无数字 code:6020/6021，只有 queue.waiting.title / queue.full.title
+	// （BargainProxy BP P2-7 实测）——同属渠道排队容量信号，同样不能掉去 429 ErrSoftRate 冻结账号。
+	if isBareQueueEnvelope(status, body) {
+		return ErrUpstreamBusy
+	}
 	// 11134「the model provider is temporarily unavailable, please retry later or
 	// switch to another model」：模型供应商侧过载，与账号健康无关（2026-11-07 生产实测
 	// 15 分钟内跨 6 个不同账号同时返回，issue #188）。
@@ -3883,12 +3888,12 @@ func (c *Client) enterpriseResource(a *auth.Auth, soon time.Duration) (remain, t
 	}
 	// 兼容上游两套字段命名（桌面端两条解析路径分别读 camelCase 与 snake_case）。
 	var resp struct {
-		Credit         float64   `json:"credit"`
+		Credit         flexFloat `json:"credit"`
 		LimitNum       flexFloat `json:"limitNum"`
 		LimitNumSnake  flexFloat `json:"limit_num"`
-		UsedNum        float64   `json:"used_num"`
-		CycleEndTime   string    `json:"cycleEndTime"`
-		CycleResetTime string    `json:"cycleResetTime"`
+		UsedNum        flexFloat `json:"used_num"`
+		CycleEndTime   flexText  `json:"cycleEndTime"`
+		CycleResetTime flexText  `json:"cycleResetTime"`
 	}
 	if uerr := json.Unmarshal(data, &resp); uerr != nil {
 		return 0, 0, 0, time.Time{}, 0, fmt.Errorf("enterprise resource parse: %w", uerr)
@@ -3897,9 +3902,9 @@ func (c *Client) enterpriseResource(a *auth.Auth, soon time.Duration) (remain, t
 	if limitF == 0 && resp.LimitNumSnake != 0 {
 		limitF = float64(resp.LimitNumSnake)
 	}
-	used := resp.Credit
+	used := float64(resp.Credit)
 	if used == 0 && resp.UsedNum != 0 {
-		used = resp.UsedNum
+		used = float64(resp.UsedNum)
 	}
 	// 不限量：池内无对应状态位，用大剩余量让路由权重与 credit_floor 都不构成限制。
 	if limitF < 0 {
@@ -3917,9 +3922,9 @@ func (c *Client) enterpriseResource(a *auth.Auth, soon time.Duration) (remain, t
 	total = limit
 	// 周期到期批次：cycleEndTime 优先，缺失回落 cycleResetTime。
 	now := time.Now()
-	end, ok := parsePackageEndTime(resp.CycleEndTime)
+	end, ok := parsePackageEndTime(string(resp.CycleEndTime))
 	if !ok {
-		end, ok = parsePackageEndTime(resp.CycleResetTime)
+		end, ok = parsePackageEndTime(string(resp.CycleResetTime))
 	}
 	if ok && remain > 0 && end.After(now) {
 		earliestAt, earliestRemaining = end, remain

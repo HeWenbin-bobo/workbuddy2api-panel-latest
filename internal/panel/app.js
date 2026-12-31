@@ -4033,6 +4033,8 @@ const AUTO_TASKS = {
   'first_buddy': '上报解锁 → 同意协议 → 领取第一只 Buddy',
   'RichMeow_Chat': '桌面指纹事件链上报（已验证可点亮）',
   'Buddy_App': '上报「进入 Buddy 应用」事件链（已验证可点亮）',
+  'Buddy_APP_Click': '上报「体验发现应用」Buddy 五连事件（5.13.2 指纹，+50 分 +5 能）',
+  'skill_share': '技能市场选技能 → 创建真实分享链接并上报成功事件（会在账号下生成一条分享链接，+100 分 +5 能）',
   'automation_1': '上报「定时任务创建」事件（已验证可点亮）',
   'Library_read': '上报「读资料库介绍」事件（已验证可点亮）',
   'template_5': '上报「使用模板创建任务」事件组 ×5（三账号实测点亮）',
@@ -6139,6 +6141,13 @@ function renderPackages(d, detailLimit) {
         '<span class="realm">' + esc(a.realm || '') + '</span></div>' +
         '<div class="err">查询失败：' + esc(a.error) + '</div></div>';
     }
+    if (a.note) {
+      return '<div class="pk-card"><div class="who"><span class="nm">' +
+        remarkName(a.uid, esc(a.nickname || a.uid.slice(0, 8))) + '</span>' +
+        '<span class="realm">' + esc(a.realm || '') + '</span></div>' +
+        '<div class="big">' + fmtTok(a.remain) + '</div>' +
+        '<div class="sub">' + esc(a.note) + '</div></div>';
+    }
     const srcs = pkBySource(a.packages || []);
     const total = Math.max(1, Number(a.size || 0));
     const bar = srcs.map(s =>
@@ -6166,7 +6175,7 @@ function renderPackages(d, detailLimit) {
 
   // 逐包明细：每个账号一个表，包的**面额**列是重点
   $('pkDetail').innerHTML = list.map(a => {
-    if (a.error) return '';
+    if (a.error || a.note) return '';
     const groups = pkDetailGroups(a.packages || [], detailLimit);
     const rowOf = (p, rowGroup) => {
       const k = (p.package_code || '') + '|' + (p.name || '(未命名)');

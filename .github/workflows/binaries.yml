@@ -136,6 +136,8 @@ jobs:
               sys.exit(0)
 
           # 兜底：取上一 v* 标签到当前标签之间的提交写中文 history，仍写不全则判红不发空壳。
+          # prev 标签选取：version:refname 对 v<年>.<不补零月>.<不补零日>.<不补零时><两位分> 等价十进制单调序
+          # （H*100+MM 单调），切勿改 creatordate（秒级精度同秒创建的标签 tie-break 会乱序）。
           tags = [t for t in run("git", "tag", "--list", "v*", "--sort=-version:refname").splitlines() if t != tag]
           prev = tags[0] if tags else ""
           rng = f"{prev}..{tag}" if prev else tag

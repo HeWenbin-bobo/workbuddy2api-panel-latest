@@ -229,6 +229,13 @@ func (c *Client) globalUserResource(a *auth.Auth, soon time.Duration) (remain, t
 		if !isCreditUnit(d.CapacityUnit) {
 			continue
 		}
+		// summary 之外的残留套餐码兜底过滤（cc-switch #11134 实测明细接口可能带回升级前已替换的旧包）：
+		// 只请求了 sum.Packages 里的码，响应若混回其它码也不能把它的剩余塞进到期桶破坏「到期 ⊆ 余额」。
+		if d.PackageCode != "" {
+			if _, ok := remainByCode[d.PackageCode]; !ok {
+				continue
+			}
+		}
 		end, fromCycle, ok := packageEndAtEx(d.DeductionEndTime, d.ExpiredTime, d.CycleEndTime)
 		if !ok || !end.After(now) {
 			continue

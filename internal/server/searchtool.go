@@ -316,7 +316,7 @@ func (h *Handler) probeOnce(ctx context.Context, realm, model string, body []byt
 			lastErr = err
 			var ue *upstream.Error
 			if errors.As(err, &ue) {
-				h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, model, ue)
+				h.applyErrorPolicy(a.UID, ue.Kind, ue.RawBody(), model, ue)
 				if h.noteRestriction(a, ue.Kind, ue.RawBody()) {
 					return nil, ue // 11140 就地停手，不再探测下一个号
 				}
@@ -368,7 +368,7 @@ func (h *Handler) searchText(ctx context.Context, realm, model, query string) (s
 		if err != nil {
 			var ue *upstream.Error
 			if errors.As(err, &ue) {
-				h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, model, ue)
+				h.applyErrorPolicy(a.UID, ue.Kind, ue.RawBody(), model, ue)
 				if h.noteRestriction(a, ue.Kind, ue.RawBody()) {
 					return "", nil, false // 11140 就地停手，不再换号检索
 				}

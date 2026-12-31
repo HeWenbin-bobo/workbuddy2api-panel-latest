@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"log"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
@@ -100,12 +101,30 @@ func (p *Panel) accountTaskAccept(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "task_codes required")
 		return
 	}
-	if err := p.cfg.Upstream.AcceptTasks(a, body.TaskCodes); err != nil {
-		writeErr(w, http.StatusBadGateway, "accept: "+err.Error())
+	// 过滤空白码并去重（全空码按 400 拒绝，防返回 ok:true accepted:0 假成功）
+	codes := make([]string, 0, len(body.TaskCodes))
+	seen := map[string]bool{}
+	for _, raw := range body.TaskCodes {
+		c := strings.TrimSpace(raw)
+		if c != "" && !seen[c] {
+			seen[c] = true
+			codes = append(codes, c)
+		}
+	}
+	if len(codes) == 0 {
+		writeErr(w, http.StatusBadRequest, "task_codes required")
 		return
 	}
-	log.Printf("panel: 接受任务 uid=%s codes=%v", uid, body.TaskCodes)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	accepted, failed := p.acceptChunkedDetailed(a, codes, false)
+	if failed == nil {
+		failed = []string{}
+	}
+	if accepted == 0 && len(failed) > 0 {
+		writeErr(w, http.StatusBadGateway, "accept: 所选任务均被上游拒绝（如前置任务未完成），未接受任何任务")
+		return
+	}
+	log.Printf("panel: 接受任务 uid=%s 成功=%d 失败=%d", uid, accepted, len(failed))
+	writeJSON(w, http.StatusOK, map[string]any{"ok": len(failed) == 0, "accepted": accepted, "failed": failed})
 }
 
 // taskAcceptAll 接受该账号全部尚未接受的任务（跳过已 accepted/claimed 的）。
@@ -135,52 +154,19 @@ func (p *Panel) taskAcceptAll(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadGateway, "list tasks: "+err.Error())
 		return
 	}
-	var codes []string
-	for _, t := range tasks {
-		// 跳过已完成/已领取/已接受的；locked 的也不碰（上游未开放）。
-		if t.Claimed || t.Locked || t.AcceptStatus == "accepted" || t.AcceptStatus == "completed" {
-			continue
-		}
-		codes = append(codes, t.TaskCode)
-	}
+	// 与补领清扫/成长队列同源复用 acceptPendingCodes（同时排除已达标与空码，减少被拒概率）
+	codes := acceptPendingCodes(tasks)
 	if len(codes) == 0 {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "accepted": 0, "message": "所有任务均已接受"})
 		return
 	}
-	const batch = 20
-	accepted := 0
-	var failed []string
-	for i := 0; i < len(codes); i += batch {
-		end := i + batch
-		if end > len(codes) {
-			end = len(codes)
-		}
-		if err := p.cfg.Upstream.AcceptTasks(a, codes[i:end]); err != nil {
-			log.Printf("panel: 批量接受失败 uid=%s codes=%v err=%v", uid, codes[i:end], err)
-			failed = append(failed, codes[i:end]...)
-			continue
-		}
-		accepted += end - i
-		time.Sleep(acceptBatchGap) // 批间节流（对齐脚本 1.05s 口径）
-	}
-	// 小程序口径任务单独批量接受（默认列表不含 mp 码，accept 也要求 mp 头）。
+	accepted, failed := p.acceptChunkedDetailed(a, codes, false)
+	// 小程序口径任务单独分片批量接受（默认列表不含 mp 码，accept 也要求 mp 头；同样按 ≤20 分片）。
 	if mpTasks, mpErr := p.cfg.Upstream.ListTasksMP(a); mpErr == nil {
-		var mpCodes []string
-		for _, t := range mpTasks {
-			if t.Claimed || t.Locked || t.AcceptStatus == "accepted" || t.AcceptStatus == "completed" {
-				continue
-			}
-			mpCodes = append(mpCodes, t.TaskCode)
-		}
-		if len(mpCodes) > 0 {
-			if err := p.cfg.Upstream.AcceptTasksMP(a, mpCodes); err != nil {
-				log.Printf("panel: mp 批量接受失败 uid=%s err=%v", uid, err)
-				failed = append(failed, mpCodes...)
-			} else {
-				accepted += len(mpCodes)
-				time.Sleep(acceptBatchGap)
-			}
-		}
+		mpCodes := acceptPendingCodes(mpTasks)
+		mpAcc, mpFail := p.acceptChunkedDetailed(a, mpCodes, true)
+		accepted += mpAcc
+		failed = append(failed, mpFail...)
 	}
 	log.Printf("panel: 全部接受 uid=%s 接受=%d 失败=%d", uid, accepted, len(failed))
 	resp := map[string]any{"ok": true, "accepted": accepted, "failed": failed}
@@ -233,4 +219,40 @@ func (p *Panel) accountTaskClaim(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Printf("panel: 领取任务奖励 uid=%s code=%s +%d分 +%d能", uid, body.TaskCode, credit, energy)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "credit": credit, "energy": energy})
+}
+
+// acceptChunkedDetailed 按 ≤20 分片调用 AcceptTasksDetailed（mp=true 走 mp 头），汇总真实接受数与失败码列表。
+// 外层批失败整片记失败；err==nil 但逐项被拒时按回执精确归属失败码（不按个数切片防错配）。片间节流 acceptBatchGap。
+func (p *Panel) acceptChunkedDetailed(a *auth.Auth, codes []string, mp bool) (accepted int, failed []string) {
+	const batch = 20
+	for i := 0; i < len(codes); i += batch {
+		end := i + batch
+		if end > len(codes) {
+			end = len(codes)
+		}
+		chunk := codes[i:end]
+		res, err := p.cfg.Upstream.AcceptTasksDetailed(a, chunk, mp)
+		if err != nil {
+			log.Printf("panel: 批量接受失败 uid=%s mp=%v chunk=%v err=%v", a.UID, mp, chunk, err)
+			failed = append(failed, chunk...)
+		} else {
+			accepted += len(res.Accepted)
+			if len(res.Failed) > 0 {
+				log.Printf("WARN: 批量接受部分被拒 uid=%s mp=%v 失败明细（码:原因）=%v", a.UID, mp, res.Failed)
+			}
+			okSet := make(map[string]bool, len(res.Accepted))
+			for _, c := range res.Accepted {
+				okSet[c] = true
+			}
+			for _, c := range chunk {
+				if !okSet[c] {
+					failed = append(failed, c)
+				}
+			}
+		}
+		if end < len(codes) {
+			time.Sleep(acceptBatchGap)
+		}
+	}
+	return accepted, failed
 }

@@ -294,7 +294,7 @@ func (h *Handler) search(w http.ResponseWriter, r *http.Request) {
 		var ue *upstream.Error
 		if errors.As(err, &ue) {
 			// 与 chat/images 同一套失败处置（冷却/熔断/模型负缓存/12153 计数）。
-			h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, "", ue)
+			h.applyErrorPolicy(a.UID, ue.Kind, ue.RawBody(), "", ue)
 			if h.noteRestriction(a, ue.Kind, ue.RawBody()) {
 				break // 11140 就地停手不换号，计入域连坐
 			}

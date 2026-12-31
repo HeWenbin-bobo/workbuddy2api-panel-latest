@@ -27,6 +27,7 @@ import (
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/debugcap"
 	"github.com/misakano7545/workbuddy2api-panel/internal/logfmt"
+	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 )
 
 // responsesWebsocketUnsupported 回应 Codex 的 WS 升级探测（GET /v1/responses）。
@@ -1053,6 +1054,19 @@ func convertContent(c any) any {
 					"type":      "image_url",
 					"image_url": map[string]any{"url": imageURLFrom(m)},
 				})
+			case "input_file", "file":
+				// OpenAI/Codex 系常把图片套在 file / input_file 外壳里下发：魔数确认是真图则转 image_url；
+				// 非图片附件（文本/PDF/file_id）也保留原 part 交给下游 normalizeContentPartTypes 统一转
+				// 可读文本或 [attachment:] 占位，绝不静默丢掉用户的附件。
+				hasNonText = true
+				if u := upstream.ImageFileDataURL(m); u != "" {
+					parts = append(parts, map[string]any{
+						"type":      "image_url",
+						"image_url": map[string]any{"url": u},
+					})
+				} else {
+					parts = append(parts, m)
+				}
 			}
 		}
 		if !hasNonText {
@@ -1138,6 +1152,14 @@ func chatCompletionToResponse(obj map[string]any, meta *responsesMeta) map[strin
 			})
 		}
 		content, _ := msg["content"].(string)
+		// refusal 拒答文本若未随 content 给出则并入 output_text（Codex 必渲染），
+		// 避免 Codex 收到空 output_text 的 completed 或误判 reasoning_only。
+		if rf, _ := msg["refusal"].(string); rf != "" && !strings.Contains(content, rf) {
+			if content != "" {
+				content += "\n"
+			}
+			content += rf
+		}
 		tcs, _ := msg["tool_calls"].([]any)
 		if content != "" || len(tcs) == 0 {
 			phase := "final_answer"
@@ -1429,6 +1451,8 @@ type streamState struct {
 	messageIdx            int
 	msgID                 string
 	messageText           strings.Builder
+	bodyText              strings.Builder
+	refusalStarted        bool
 	tools                 map[int]*toolAcc
 	toolOrder             []int
 	usage                 map[string]any
@@ -1704,17 +1728,26 @@ func (w *responsesWriter) handleChunk(obj map[string]any) error {
 			}
 		}
 		if txt, ok := delta["content"].(string); ok && txt != "" {
-			if err := w.ensureMessageText(); err != nil {
+			w.x.bodyText.WriteString(txt)
+			if err := w.emitOutputTextDelta(txt); err != nil {
 				return err
 			}
-			w.x.messageText.WriteString(txt)
-			if err := w.emit("response.output_text.delta", map[string]any{
-				"item_id":       w.x.msgID,
-				"output_index":  w.x.messageIdx,
-				"content_index": 0,
-				"delta":         txt,
-			}); err != nil {
-				return err
+		}
+		if rf, ok := delta["refusal"].(string); ok && rf != "" {
+			// rf 已是增量分片：只对「本帧 content 同段文本」去重，跨帧增量不子串误杀、不插换行；
+			// 首次从非空正文切到 refusal 时补一次换行（与 chatCompletionToResponse 的 "\n" 拼接对齐）。
+			frameContent, _ := delta["content"].(string)
+			if !strings.Contains(frameContent, rf) {
+				add := rf
+				if !w.x.refusalStarted {
+					if w.x.bodyText.Len() > 0 && !strings.HasSuffix(w.x.bodyText.String(), "\n") {
+						add = "\n" + rf
+					}
+					w.x.refusalStarted = true
+				}
+				if err := w.emitOutputTextDelta(add); err != nil {
+					return err
+				}
 			}
 		}
 		if tcs, ok := delta["tool_calls"].([]any); ok {
@@ -1789,6 +1822,22 @@ func (w *responsesWriter) ensureReasoning() error {
 		"output_index":  w.x.reasoningIdx,
 		"summary_index": 0,
 		"part":          map[string]any{"type": "summary_text"},
+	})
+}
+
+func (w *responsesWriter) emitOutputTextDelta(txt string) error {
+	if txt == "" {
+		return nil
+	}
+	if err := w.ensureMessageText(); err != nil {
+		return err
+	}
+	w.x.messageText.WriteString(txt)
+	return w.emit("response.output_text.delta", map[string]any{
+		"item_id":       w.x.msgID,
+		"output_index":  w.x.messageIdx,
+		"content_index": 0,
+		"delta":         txt,
 	})
 }
 

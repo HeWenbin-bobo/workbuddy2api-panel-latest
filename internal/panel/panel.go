@@ -2260,6 +2260,8 @@ type packageRow struct {
 	Plan         pool.PlanKind `json:"plan"`
 	PlanEvidence string        `json:"plan_evidence,omitempty"`
 	Error        string        `json:"error,omitempty"`
+	// Note 非空表示该行不展示 CN 逐包口径（国际版/企业版/静态 API Key），Remain/Size 为池内余额快照而非逐包求和。
+	Note string `json:"note,omitempty"`
 }
 
 // packagesKeyFor 按账号列表 + 凭据快照构造缓存键：账号增删、重登换 token
@@ -2311,6 +2313,21 @@ func (p *Panel) collectPackages(accts []pool.Status) []packageRow {
 			a := p.cfg.Pool.AuthByUID(s.UID)
 			if a == nil {
 				it.Error = "account not loaded"
+				out[i] = it
+				return
+			}
+			// 企业版/静态 API Key 的 CN get-user-resource 恒回空 Accounts（UsesEnterpriseBilling 口径），
+			// 国际版无 CN 逐包形态——对它们打 CN 包端点只会拿回空包假 0 让积分构成页显示「0」（池里其实有几千分）。
+			// 改为展示池内最新余额快照 + note 说明，并跳过无意义的 CN 包端点请求。
+			if a.UsesEnterpriseBilling() || s.Realm == "global" {
+				it.Remain = s.Credits
+				it.Size = s.Credits
+				it.Packages = []upstream.CreditPackage{}
+				if a.UsesEnterpriseBilling() {
+					it.Note = "企业版/静态 API Key 无个人积分包，此处显示池内最新额度快照（见账号池）"
+				} else {
+					it.Note = "国际版无 CN 逐包口径，此处显示池内最新余额快照（到期分布见「积分到期提醒」页）"
+				}
 				out[i] = it
 				return
 			}

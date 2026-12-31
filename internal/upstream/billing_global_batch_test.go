@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
 )
 
 // globalBatchRow 一条 paid/free 明细夹具；created 用 any 以兼容数字/字符串 CreateTime。
@@ -181,5 +183,41 @@ func TestGlobalExpirySingleCycleManyBatchesStillBorrowsSummary(t *testing.T) {
 	}
 	if len(buckets) != 1 || buckets[0].Remain != 45 {
 		t.Fatalf("单周期多批明细自报 0 时应借一次 summary 余额 45，实际 %+v（周期口径被批次数误关）", buckets)
+	}
+}
+
+// R5-A3：国际版明细响应若带回 summary 之外的升级前残留包码（cc-switch #11134 实案多算 500 今天到期），
+// 到期桶与 expiring 只认 summary Packages 白名单内的码，不破坏「到期额度 ⊆ 当前余额」不变量。
+func TestGlobalExpiryIgnoresStaleDetailOutsideSummary(t *testing.T) {
+	futureMs := time.Now().Add(2 * 24 * time.Hour).UnixMilli()
+	summary := `{"code":0,"data":{"Packages":[{"PackageCode":"code_007","CycleTotalCapacity":"3000","CycleRemainCapacity":"2393"}],"IsPaidUser":true}}`
+	paid := `{"code":0,"data":{"Accounts":[],"TotalCount":0}}`
+	free := `{"code":0,"data":{"Accounts":[` +
+		`{"PackageCode":"code_007","PackageName":"Pro","CapacityUnit":"credits","CycleCapacityRemain":"2393","CycleCapacitySize":"3000","DeductionEndTime":` + fmt.Sprint(futureMs) + `},` +
+		`{"PackageCode":"code_008","PackageName":"Legacy","CapacityUnit":"credits","CycleCapacityRemain":"500","CycleCapacitySize":"500","DeductionEndTime":` + fmt.Sprint(futureMs) + `}` +
+		`],"TotalCount":2}}`
+	c := testClient(func(r *http.Request) (*http.Response, error) {
+		p := r.URL.Path
+		switch {
+		case strings.Contains(p, "get-user-resource-summary"):
+			return jsonResp(200, summary), nil
+		case strings.Contains(p, "get-user-resource-paid-packages"):
+			return jsonResp(200, paid), nil
+		case strings.Contains(p, "get-user-resource-free-packages"):
+			return jsonResp(200, free), nil
+		}
+		return jsonResp(200, `{"code":0,"data":{}}`), nil
+	})
+	remain, total, expiring, _, _, _, err := c.globalUserResource(&auth.Auth{UID: "g-whitelist-1", AccessToken: "at", Domain: "www.workbuddy.ai"}, 7*24*time.Hour)
+	if err != nil {
+		t.Fatalf("globalUserResource err=%v", err)
+	}
+	// remain 与 total 始终以 summary 为准
+	if remain != 2393 || total != 3000 {
+		t.Fatalf("summary 权威 remain/total 被改动：remain=%d total=%d want 2393/3000", remain, total)
+	}
+	// expiring 只算白名单内 code_007 的 2393，绝不把 summary 外残留包 code_008 的 500 算进去（2393+500=2893 或误显 500）
+	if expiring != 2393 {
+		t.Fatalf("expiring 不应混入 summary 外残留包：got %d want 2393", expiring)
 	}
 }

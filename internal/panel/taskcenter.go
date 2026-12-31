@@ -522,21 +522,17 @@ func (p *Panel) acceptPendingTasks(a *auth.Auth) int {
 	if err != nil {
 		return 0
 	}
-	var codes []string
-	for _, t := range tasks {
-		if !t.Claimed && !t.Locked && t.AcceptStatus != "accepted" && t.AcceptStatus != "completed" {
-			codes = append(codes, t.TaskCode)
-		}
-	}
+	codes := acceptPendingCodes(tasks)
 	if len(codes) == 0 {
 		return 0
 	}
-	if err := p.cfg.Upstream.AcceptTasks(a, codes); err != nil {
-		log.Printf("panel: 队列 accept uid=%s: %v（不阻塞）", a.UID, err)
-		return 0
+	accN, failed := p.acceptChunkedDetailed(a, codes, false)
+	if len(failed) > 0 {
+		log.Printf("panel: 队列 accept uid=%s: 接受 %d 个、%d 个未成功（不阻塞）", a.UID, accN, len(failed))
+		return accN
 	}
-	log.Printf("panel: 队列 accept uid=%s: 已接受 %d 个任务", a.UID, len(codes))
-	return len(codes)
+	log.Printf("panel: 队列 accept uid=%s: 已接受 %d 个任务", a.UID, accN)
+	return accN
 }
 
 // runGrowthQueued 与单任务和 auto_all 共用完成判据（executeAutoTask），

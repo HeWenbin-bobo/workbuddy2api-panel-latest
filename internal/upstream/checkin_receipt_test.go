@@ -199,3 +199,37 @@ func TestCheckinCode1002WithAlreadyMsgIsAlreadyNotInactive(t *testing.T) {
 		})
 	}
 }
+
+// ithtelab PR #638 对齐：HTTP 200 code=0 信封若带显式拒绝标记（ok:false / success:false / 非空 error /
+// 非 0 errcode），绝不判「本次签到成功」记 CheckinChecked（否则 Pool.NoteCheckinDone 落盘今天已签、跳过补签）。
+func TestCheckinExplicitRejectMarkers(t *testing.T) {
+	shortBillingRetry(t)
+	rejectBodies := []string{
+		`{"code":0,"ok":false,"msg":"稍后重试"}`,
+		`{"code":0,"success":false,"data":{}}`,
+		`{"code":0,"errcode":6020,"msg":"Too many requests"}`,
+		`{"code":0,"error":"denied"}`,
+		`{"code":0,"error_code":"5001","msg":"failed code"}`,
+	}
+	for _, b := range rejectBodies {
+		c := testClient(func(r *http.Request) (*http.Response, error) { return jsonResp(200, b), nil })
+		rec, err := c.CheckinReceipt(&auth.Auth{AccessToken: "at"})
+		if rec.State != CheckinFailed || err == nil {
+			t.Errorf("显式拒绝回执 %s 应判 CheckinFailed 且返回 error，实际 state=%q err=%v", b, rec.State, err)
+		}
+	}
+	// 正向对照：缺 code/success 的真机平铺成功、正常 code=0、ok:true+errcode:0 都不得误杀
+	okBodies := []string{
+		`{"credit":100,"streak_days":5}`,
+		`{"code":0,"data":{"credit":25}}`,
+		`{"code":0,"ok":true,"success":true,"errcode":0,"data":{"credit":50}}`,
+		`{"code":0,"msg":"ok","error":null}`,
+	}
+	for _, b := range okBodies {
+		c := testClient(func(r *http.Request) (*http.Response, error) { return jsonResp(200, b), nil })
+		rec, err := c.CheckinReceipt(&auth.Auth{AccessToken: "at"})
+		if rec.State != CheckinChecked || err != nil {
+			t.Errorf("正常成功回执 %s 被误杀：state=%q err=%v", b, rec.State, err)
+		}
+	}
+}

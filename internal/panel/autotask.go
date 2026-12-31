@@ -16,8 +16,9 @@
 //     判据同 Expert_lighthouse，专家 id 取自任务 jump_url
 //   - Hp_Appearance：appearance/set + appearance_skin_apply 事件（两账号实测）
 //
-// 仍未破解：skill_1（疑似要求真实 Skill 工具调用）。
-// 不做：Expert_lighthouse（需真实连接器授权）、Expert_Philanthropy（真实捐款）。
+// 需真实交互/付费的事项（如真实捐赠）不做纯 API 伪造；历史不可自动项（Expert_Philanthropy 等）
+// 与下架项以官方当前任务列表是否下发为准——未下发的任务由 runAutoAllObserved 按实时任务表自动跳过，
+// 不在下方硬编码分母（历史上 17/18 的分母对应 2026-09 快照，含已下架码，不再沿用）。
 // 已下架（上游列表里没有，动作代码一并删除）：Model_chat_GLM5.2 / Buddy_App_QQ /
 // create_canvas / black_cat。
 //
@@ -50,7 +51,10 @@ type autoAction struct {
 	// 执行器看到 progress 已达标直接 claim；未达标则跳过（"没有可执行的自动动作"），
 	// 不消耗对话配额、不发任何上游动作请求。
 	ClaimOnly bool
-	run       func(p *Panel, a *auth.Auth) (string, error)
+	// NonIdempotent 非幂等写动作（如创建真实分享渠道）：失败后绝不因 429 整段重跑 act.run，
+	// 避免在账号下重复生成真实外部资产。
+	NonIdempotent bool
+	run           func(p *Panel, a *auth.Auth) (string, error)
 }
 
 const globalTaskWriteMessage = "国际区任务暂仅支持查询，请在官方客户端操作"
@@ -93,6 +97,17 @@ var autoActions = []autoAction{
 		TaskCode: "Buddy_App",
 		Desc:     "上报「进入 Buddy 应用」事件链（已验证：纯 API 可点亮）",
 		run:      runBuddyApp,
+	},
+	{
+		TaskCode: "Buddy_APP_Click",
+		Desc:     "上报「体验发现应用」Buddy 五连事件（5.13.2 指纹，+50c+5e）",
+		run:      runBuddyApp,
+	},
+	{
+		TaskCode:      "skill_share",
+		Desc:          "技能市场选取技能 → 官方 Open Platform 创建真实分享渠道并上报成功事件（+100c+5e）",
+		NonIdempotent: true,
+		run:           runSkillShare,
 	},
 	{
 		TaskCode: "automation_1",
@@ -903,9 +918,18 @@ func (p *Panel) executeAutoTask(a *auth.Auth, act *autoAction) (out autoTaskOutc
 		out.Message = "该任务没有可执行的自动动作"
 		return out
 	}
+	// 非 MP 任务未接取（not_accepted / 空）时不 accept 直接上报行为事件上游不归账：
+	// 单点「一键完成」/队列入口在执行动作前 best-effort 补一次默认口径 accept（幂等；
+	// 失败仅 WARN 不阻塞动作，兼容上游 auto 类无需报名提示与既有调用契约，最终进度由回读判真伪）。
+	if !isMPTaskCode(act.TaskCode) && (before.AcceptStatus == "not_accepted" || before.AcceptStatus == "") {
+		if err := p.cfg.Upstream.AcceptTasks(a, []string{act.TaskCode}); err != nil {
+			log.Printf("WARN: autotask %s %s 执行前补 accept 失败（继续执行并回读进度核验）: %v",
+				logfmt.Label(a.UID, a.NicknameValue()), act.TaskCode, err)
+		}
+	}
 	message, err := act.run(p, a)
 	// 软限流（429）时动作根本没被执行，等窗口过去重发一次；任务动作幂等，重发不加重。
-	if err != nil && isSoftRateErr(err) {
+	if err != nil && isSoftRateErr(err) && !act.NonIdempotent {
 		d := softRateWait(err, 1)
 		log.Printf("autotask %s: 动作 %s 撞上游软限流，等 %s 后重试一次",
 			logfmt.Label(a.UID, a.NicknameValue()), act.TaskCode, d.Round(time.Second))
@@ -1070,7 +1094,7 @@ func runBuddyApp(p *Panel, a *auth.Auth) (string, error) {
 	if err := p.cfg.Upstream.ReportDesktopEvent(a, events...); err != nil {
 		return "", err
 	}
-	return "已上报 buddyapp 进入五连事件（同时覆盖 Buddy_App 与 Buddy_App_QQ）", nil
+	return "已上报 buddyapp 发现→进入→授权五连事件链", nil
 }
 
 // runAutomationCreate 完成 automation_1（设置自动化任务）。
@@ -1500,20 +1524,39 @@ func (p *Panel) runAutoAllObserved(ctx context.Context, a *auth.Auth, observe fu
 			codes := acceptPendingCodes(tasks)
 			if len(codes) > 0 && ctx.Err() == nil {
 				emit(autoTaskRunEvent{Kind: "phase", TaskCode: "(批量接受)"})
+				accOK := 0
+				for i := 0; i < len(codes) && ctx.Err() == nil; i += 20 {
+					end := i + 20
+					if end > len(codes) {
+						end = len(codes)
+					}
+					if res, err := p.cfg.Upstream.AcceptTasksDetailed(a, codes[i:end], false); err != nil {
+						log.Printf("WARN: autotask %s 阶段0分片 accept 失败: %v", logfmt.Label(a.UID, a.NicknameValue()), err)
+					} else {
+						accOK += len(res.Accepted)
+					}
+					if end < len(codes) {
+						waitForContext(ctx, acceptBatchGap)
+					}
+				}
 				if ctx.Err() != nil {
 					return out
 				}
-				if err := p.cfg.Upstream.AcceptTasks(a, codes); err != nil {
+				if accOK == 0 {
 					result := map[string]any{
 						"task_code": "(批量接受)", "status": "error",
-						"message": "接受任务失败（不阻塞后续）: " + err.Error(),
+						"message": fmt.Sprintf("接受任务失败（不阻塞后续）：0/%d 个被上游接受", len(codes)),
 					}
 					out = append(out, result)
 					emit(autoTaskRunEvent{Kind: "result", TaskCode: "(批量接受)", Result: result})
 				} else {
+					msg := fmt.Sprintf("已接受 %d 个任务", accOK)
+					if accOK < len(codes) {
+						msg = fmt.Sprintf("已接受 %d / %d 个任务（%d 个未被上游接受）", accOK, len(codes), len(codes)-accOK)
+					}
 					result := map[string]any{
 						"task_code": "(批量接受)", "status": "accepted",
-						"message": fmt.Sprintf("已接受 %d 个任务", len(codes)),
+						"message": msg,
 					}
 					out = append(out, result)
 					emit(autoTaskRunEvent{Kind: "result", TaskCode: "(批量接受)", Result: result})
@@ -1523,7 +1566,7 @@ func (p *Panel) runAutoAllObserved(ctx context.Context, a *auth.Auth, observe fu
 		}
 	}
 
-	// 阶段 0b：小程序口径任务单独接受（默认列表不含 mp 码；失败不阻塞）。
+	// 阶段 0b：小程序口径任务单独接受（默认列表不含 mp 码；失败不阻塞，按 ≤20 分片与逐项回执计数）。
 	if ctx.Err() == nil {
 		emit(autoTaskRunEvent{Kind: "phase", TaskCode: "(批量接受-mp)"})
 		if ctx.Err() == nil {
@@ -1532,20 +1575,39 @@ func (p *Panel) runAutoAllObserved(ctx context.Context, a *auth.Auth, observe fu
 				mpCodes := acceptPendingCodes(mpTasks)
 				if len(mpCodes) > 0 && ctx.Err() == nil {
 					emit(autoTaskRunEvent{Kind: "phase", TaskCode: "(批量接受-mp)"})
+					mpOK := 0
+					for i := 0; i < len(mpCodes) && ctx.Err() == nil; i += 20 {
+						end := i + 20
+						if end > len(mpCodes) {
+							end = len(mpCodes)
+						}
+						if res, err := p.cfg.Upstream.AcceptTasksDetailed(a, mpCodes[i:end], true); err != nil {
+							log.Printf("WARN: autotask %s 阶段0b分片 accept(mp) 失败: %v", logfmt.Label(a.UID, a.NicknameValue()), err)
+						} else {
+							mpOK += len(res.Accepted)
+						}
+						if end < len(mpCodes) {
+							waitForContext(ctx, acceptBatchGap)
+						}
+					}
 					if ctx.Err() != nil {
 						return out
 					}
-					if err := p.cfg.Upstream.AcceptTasksMP(a, mpCodes); err != nil {
+					if mpOK == 0 {
 						result := map[string]any{
 							"task_code": "(批量接受-mp)", "status": "error",
-							"message": "接受小程序任务失败（不阻塞后续）: " + err.Error(),
+							"message": fmt.Sprintf("接受小程序任务失败（不阻塞后续）：0/%d 个被上游接受", len(mpCodes)),
 						}
 						out = append(out, result)
 						emit(autoTaskRunEvent{Kind: "result", TaskCode: "(批量接受-mp)", Result: result})
 					} else {
+						msg := fmt.Sprintf("已接受 %d 个小程序任务", mpOK)
+						if mpOK < len(mpCodes) {
+							msg = fmt.Sprintf("已接受 %d / %d 个小程序任务（%d 个未被上游接受）", mpOK, len(mpCodes), len(mpCodes)-mpOK)
+						}
 						result := map[string]any{
 							"task_code": "(批量接受-mp)", "status": "accepted",
-							"message": fmt.Sprintf("已接受 %d 个小程序任务", len(mpCodes)),
+							"message": msg,
 						}
 						out = append(out, result)
 						emit(autoTaskRunEvent{Kind: "result", TaskCode: "(批量接受-mp)", Result: result})

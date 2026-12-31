@@ -1640,6 +1640,7 @@ func (c *Client) MioraPollTask(ctx context.Context, a *auth.Auth, taskID string,
 		deadline = dl
 	}
 	failCount := 0
+	reauthTried := false
 	for {
 		delay := last.NextPollDelay()
 		if rem := time.Until(deadline); rem < delay {
@@ -1670,6 +1671,36 @@ func (c *Client) MioraPollTask(ctx context.Context, a *auth.Auth, taskID string,
 				return last, &MioraTaskFailure{TaskID: taskID, Submitted: true,
 					Credit: last.ActualCredit, HasCredit: last.HasCredit,
 					Err: fmt.Errorf("miora 轮询超时或查询失败: %w", cause)}
+			}
+			// 非超时查询失败按错误性质分流（官方 describeMioraError 处置表 + dsh #586 口径）：
+			// 401/会话失效与参数/审核/下线/额度等非瞬时 4xx 不代表「查询抖动」，绝不能在重试后主动 cancel
+			// 上游可能正在正常生成且已扣费的任务；只有网络错、5xx、429/408 才走下方瞬时容忍与超时取消。
+			var ue *Error
+			if errors.As(err, &ue) {
+				if ue.Kind == ErrSessionDead || ue.Status == http.StatusUnauthorized {
+					if !reauthTried {
+						reauthTried = true
+						// AT 被上游提前作废时往往 ExpiresAt 未到期，必须用强制刷新（非 NeedsRefresh 门控）换票；
+						// 刷新瞬时失败但原 AT 非空仍可带当前最新 AT 原地再查一次。
+						if rerr := c.RefreshToken(a); rerr == nil || a.AccessTokenValue() != "" {
+							failCount = 0
+							last.NextPollAfterMs = 500
+							continue
+						}
+					}
+					return last, &MioraTaskFailure{TaskID: taskID, Submitted: true,
+						Credit: last.ActualCredit, HasCredit: last.HasCredit,
+						Err: fmt.Errorf("miora 轮询鉴权失败，保留上游在跑任务未取消: %w", err)}
+				}
+				// 非瞬时 4xx 排除包装成 HTTP 400 的软限流/排队（ErrSoftRate/ErrUpstreamBusy：如 400+code:6021），
+				// 它们属于瞬时容量抖动必须走下方有界退避重查；ErrBadParams 只在真 HTTP 4xx 下判非瞬时
+				// （避免 200 信封 code=10001 这类通用业务错误被当永久参数错误放弃在跑任务）。
+				if (ue.Status >= 400 && ue.Status < 500 && ue.Status != http.StatusTooManyRequests && ue.Status != http.StatusRequestTimeout &&
+					ue.Kind != ErrSoftRate && ue.Kind != ErrUpstreamBusy) || ue.Kind == ErrContentBlocked || ue.Kind == ErrModelMissing {
+					return last, &MioraTaskFailure{TaskID: taskID, Submitted: true,
+						Credit: last.ActualCredit, HasCredit: last.HasCredit,
+						Err: fmt.Errorf("miora 任务查询返回非瞬时拒绝，保留上游在跑任务未取消: %w", err)}
+				}
 			}
 			failCount++
 			if failCount > mioraMaxBatchPollErrors {

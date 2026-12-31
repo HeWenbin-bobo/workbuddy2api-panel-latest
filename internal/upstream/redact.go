@@ -459,7 +459,7 @@ func restoreAggregateMessage(message map[string]any, sess *RedactSession) {
 	if !sess.active() {
 		return
 	}
-	for _, k := range []string{"content", "reasoning_content", "reasoning"} {
+	for _, k := range []string{"content", "reasoning_content", "reasoning", "refusal"} {
 		if s, ok := message[k].(string); ok {
 			message[k] = restoreText(s, sess)
 		}

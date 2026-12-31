@@ -176,7 +176,7 @@ func (h *Handler) speech(w http.ResponseWriter, r *http.Request) {
 		}
 		var ue *upstream.Error
 		if errors.As(err, &ue) {
-			h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, "", ue)
+			h.applyErrorPolicy(a.UID, ue.Kind, ue.RawBody(), "", ue)
 			if h.noteRestriction(a, ue.Kind, ue.RawBody()) {
 				break // 11140 就地停手不换号，计入域连坐
 			}
@@ -290,7 +290,7 @@ func (h *Handler) transcriptions(w http.ResponseWriter, r *http.Request) {
 		}
 		var ue *upstream.Error
 		if errors.As(err, &ue) {
-			h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, "", ue)
+			h.applyErrorPolicy(a.UID, ue.Kind, ue.RawBody(), "", ue)
 			if h.noteRestriction(a, ue.Kind, ue.RawBody()) {
 				break // 11140 就地停手不换号，计入域连坐
 			}

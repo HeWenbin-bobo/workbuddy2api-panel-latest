@@ -1,10 +1,10 @@
 # AGENTS 参考资料：踩过的坑（Bug 教训，勿重蹈）
 
-> 本文件从 `AGENTS.md` 拆出（2026-12-24）。**排查 / 回写历史缺陷教训时读这里**；编号是历史交叉引用的稳定标识，不因整理而重排，新增从最大编号 +1 开始（当前下一条为 68）。
+> 本文件从 `AGENTS.md` 拆出（2026-12-24）。**排查 / 回写历史缺陷教训时读这里**；编号是历史交叉引用的稳定标识，不因整理而重排，新增从最大编号 +1 开始（当前下一条为 72）。
 
 ## 踩过的坑（Bug 教训，勿重蹈）
 
-> 编号是历史交叉引用的稳定标识，不因整理而重排。新增教训从当前最大编号 +1 开始（当前下一条为 68）。按函数名、提交号或错误文本全文检索。
+> 编号是历史交叉引用的稳定标识，不因整理而重排。新增教训从当前最大编号 +1 开始（当前下一条为 72）。按函数名、提交号或错误文本全文检索。
 >
 > **分段索引**（按编号查主题）：
 >
@@ -208,3 +208,13 @@
 - **67. 先剥 `cn:`/`global:` 前缀再判跨域，会让 H-5 跨域守卫永远收不到信号成死代码；本地配额降级循环 break 后不做终态检查会把超额模型发出去**（2026-12-31，对照 `haohaomin` `b0984e3e2a` 核实本仓源码与 RED）：
   - ① `handler.go` `fallbackTo` 原先 `_, toBare := resolveModel(to); to = toBare` 先把 `global:glm-5.3` 剥成裸名 `glm-5.3`，下游 `setOutboundModel` 靠 `strings.HasPrefix(to, "global:")` 判 H-5 跨域——永远为 false，结果拿 CN 账号把 `glm-5.3` 发到 CN 主机（RED 实测 `up seen=[deepseek-v4.1-flash glm-5.3] status=200`），注释里 `_ = toRealm // 域见下` 更是自欺。**任何「先规范化/剥前缀、再按原始标记判权限/域」的写法都是把下游守卫变死代码**，必须在剥前缀之前判 `explicitCrossRealm`，同域判据（`allowedModel`/`hiddenModel`/去重）再统一用裸名。
   - ② 本地配额 `case ActionDegrade` 循环里目标被白名单拒绝直接 `break`、或降到目标 B 后 `d.Action` 变成 B 的 `ActionHold` 后 `break`，循环外**没有终态判断**就继续往选号走（一旦池侧本地配额过滤未拦或口径差异就会把超额模型发出去）；且 `applyFallback` 返回值没检查、未成功先打 `model limit degrade` 假日志。**降级/重试链路的循环出口必须统一检查终态 `d.Action`**：仍非空就回与 `ActionHold` 同一实现（`writeModelLimitHold` 闭包）的 429 `model_limit_hold` + `Retry-After`，副作用日志严格放在动作成功之后。
+
+- **68. 改错误判据输入源时只改相邻两行中的一行（`noteRestriction` 改 `RawBody()` 漏了紧邻的 `applyErrorPolicy`）会把活号铁证误永禁**（2026-12-31，Reviewer/R3 实证）：
+  - `doJSONRaw` 把 HTTP ≥400 的 `Error.Msg` 做成 `truncate(raw,200)` 并**拼接 `(WWW-Authenticate: ...)` 诊断头**，200 业务错误又把 `Msg` 格式化成非 JSON `code=.. msg=..`；上一轮把 `noteRestriction` 改传 `ue.RawBody()`，却漏了上一行同一语义的 `applyErrorPolicy` 仍传 `ue.Msg`（13 处非 chat 调用点）。结果：裸 HTML 401 若代理头 `WWW-Authenticate` 带 `revoked`，拼进 `Msg` 后被 `applyErrorPolicy` 当「吊销铁证」直接 `Disable` 并触发 `hold401` 停整域 1h，**0 次 refresh 求证**（容器实测 refresh 200 活号下 `disabledCN=1, refreshCalls=0`）；同时 200 字节截断让 11140 漏禁用、非 JSON `code=` 串让 `IsModelRateLimit` 判不出 6004。**教训**：① `applyErrorPolicy` 与 `noteRestriction` 的报文实参必须统一为 `RawBody()`（或 chat 原始 `respBody`/`Payload`），已用 AST 守卫 `TestApplyErrorPolicyNeverTakesMsgFieldAST` 禁传 `.Msg`；② 构造 `*Error` 时 `Raw` 必须填原始未截断报文（`speech.go` TTS 错误帧与 ASR 200 信封曾漏填/填合成串，导致 `RawBody()` 回落仍错）。
+- **69. 当年绕过上游审核的「安全缩写产物」会变成新版官方客户端的真实黑名单指纹；预检探针放宽成公共前缀会把普通文本误 `TrimSpace`**（2026-12-31，Agent2API #685）：
+  - 早年为破坏逐字匹配把 `x-anthropic-billing-header` 缩写成 `x-anthropic-billing-hdr`，后来官方 Claude 客户端直接改发 `-hdr`——于是 `-hdr` 本身成了上游保留指纹，而本仓漏洗 `-hdr`、还把残留 `-header` 主动改写成 `-hdr`（自我制造 11-128）。脱敏替换词必须是不含上游保留前缀的中性词（如 `anthropic-header`），并核对「上次净化产物是否已被官方采用」；正则改 `(?:header|hdr)` 后预检不能用公共前缀 `x-anthropic-billing-h`（`sanitizeTextWith` 末尾无条件 `TrimSpace`，近似前缀未命中正则也会把用户文本首尾空白裁掉），热路径用两个完整字面量 `containsFoldASCII` 精确零误命中；测试输入键名不要复用内部预检探针变量拼字符串（探针改前缀会让测试自己拼出不完整键名，掩盖问题）。
+- **70. 「可见产出/终态」语义在流式链上有七八处平行判据点，只改其中一两处必打架（refusal 与思考回显两轮独立审查教训）**（2026-12-31，Reviewer A/Verifier 实证）：
+  - 链路上「什么算已交付给客户端的可见内容」至少有：`StreamHint` 首帧否决窗口 `frameHasClientOutput`（漏 `refusal` 会把拒答扣在 pending，遇迟到 error 返回 `HeadVetoError` 丢拒答并换号重发）、`AggregateWithSession`/`EmptyCompletion`、续写层 `continueReader.frame`（`deltaNonEmpty` 决定是否吞帧/塞 tail——`message.refusal` 同帧 usage 漏置会被吞）与饥饿救援/续写（`emptiedByThinking`/`tryStarvedRetry`/`canContinue`）、`decideNext`/`finishStream`（含 `pseudo` 伪流式断流分支与 `errSeen` error 终态分支！）、`SynthesizeStream`（伪流式聚合后重新合成 SSE 漏写 `refusal` 会把拒答静默变空回执）、以及 `messages.go`/`responses.go` 三协议回程映射。**改任何新字段（refusal、回显剥离等）必须按这份清单逐点 grep 核对，包括 `pseudo` 与 `errSeen` 分支**。
+  - 另两条细教训：① `continueReader` 在 `StreamHint` **上游**读原始流，下游新加的「思考回显剥离」改变了最终正文却没同步上游层 `r.text` 判空（纯回显剥后变空 stop 却跳过饥饿救援）——跨层判断「有效正文」要用同一剥离函数（`EffectiveBodyText`）；② 流式 `delta` 分片到适配器层**已是增量**（`message` 快照也已被 `messageDeltaState` 差分），做去重绝不能拿「正文+已发分片累计串」对每片 `strings.Contains`（会把恰好是前文子串的增量 `"b"` 整片丢掉、在相邻分片间乱插 `\n`），只能对**同帧 content 内同段文本**判重并只在「正文→拒答」首次切换时加分隔；`SynthesizeStream`/`finishStream` 还必须维持「error 是最后一条数据帧」不变量（先 flush 扣留缓冲再写 error，且 error 后不再追加 finish）。
+- **71. 非幂等建外部资产的动作禁止套用普通任务的外层 429 自动整段重跑；轮询查不到任务状态不等于该取消在跑付费任务；批量 accept 外层 code=0 不代表逐项成功**（2026-12-31，Reviewer B/R4）：
+  - ① `executeAutoTask` 对 `act.run` 遇 429 会 sleep 后整段重跑一次——对会在账号下**创建真实外部资产**（如 `skill_share` 建 Open Platform 分享渠道）的动作，「渠道已建、上报遇 429」时整段重跑会**重复创建第二条真实分享链接**；非幂等动作必须显式标 `NonIdempotent` 跳过整段重跑。② miora 轮询 `batch-get` 遇 401（本地 AT 过期）或非瞬时 4xx 时，若按通用重试耗尽逻辑调 `cancelAndReconcile`，等于网关**亲手 cancel 掉上游正在正常生成且可能已扣费的付费任务**；401 先单次强制 `RefreshToken`（不能用受 `NeedsRefresh` 门控的 `RefreshTokenIfNeeded`——AT 未到期却已被上游作废时它是 no-op）换票自救，失败/非瞬时 4xx 立即返回 `Submitted:true`（既保留上游任务不 cancel，也守住上层绝不换号重提红线）；同时 4xx 判据要排除包装成 HTTP 400 的 `RATE_LIMITED`/`UPSTREAM_BUSY`（它们该走有界退避）。③ 上游批量 accept 外层 `code:0` 时 `data.results[]` 单项可为 `error` 或原因写在 `status`（`message` 为空）——只读外层 err 会报「接受 N 个」假绿、漏 `accept` 直接上报事件会「0 次 accept 喷 5 次 report 全不归账」、清扫失败不返回 err 会报「出错 0」假绿；但**不要**为毒码在自动 15 分钟清扫里加逐码循环重试（放大无人值守写请求撞风控）。

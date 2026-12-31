@@ -72,6 +72,9 @@ func ParseSubscription(text string) ([]SubEntry, error) {
 	// 刻意**不** TrimSpace 原文：行号是面板回填输入框的索引（无效行会被原样放回
 	// 文本框让用户改），前面少几行就会错位——实测「首行是空行」的输入因此把第 2 行
 	// 报成第 1 行。只在判空时 Trim。
+	// 先去 UTF-8 BOM（Windows 记事本/PowerShell 默认写带 BOM 的 txt；TrimSpace 不剥 U+FEFF）。
+	// 只剥开头 1 个 BOM 不动后续空白，保持原文件行号与面板回填行索引一致。
+	text = strings.TrimPrefix(text, "\uFEFF")
 	if strings.TrimSpace(text) == "" {
 		return nil, nil
 	}
@@ -95,7 +98,8 @@ func decodeBase64Body(text string) (string, bool) {
 	if strings.Contains(text, "://") || strings.Contains(strings.ToLower(text), "proxies:") {
 		return "", false
 	}
-	compact := strings.Join(strings.Fields(text), "")
+	// \uFEFF 不是 base64 字符：前置空白后再遇 BOM 时 Fields 拼接也会残留它，一并剔除不误伤合法 base64。
+	compact := strings.ReplaceAll(strings.Join(strings.Fields(text), ""), "\uFEFF", "")
 	if compact == "" {
 		return "", false
 	}
@@ -133,7 +137,7 @@ func hasClashProxies(text string) bool {
 // 字面量 "[]"，于是这种写法整体落到 URI 行解析，产出一个既无 type 也无 server 的
 // 空条目：节点被静默丢掉，还不报错。
 func isClashProxiesKey(line string) bool {
-	t := strings.TrimSpace(line)
+	t := strings.TrimPrefix(strings.TrimSpace(line), "\uFEFF") // 前置空行后再遇 BOM 也识别，不动行号
 	if !strings.HasPrefix(t, "proxies:") {
 		return false
 	}

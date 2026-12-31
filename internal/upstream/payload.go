@@ -201,6 +201,7 @@ func prepareBodyOptSessBudget(src []byte, sanitize, brandGlobal bool, efforts ma
 	normalizeToolPatterns(obj)
 	normalizeRoles(obj)
 	normalizeMessageContent(obj)
+	normalizeContentPartTypes(obj) // 图片套 file 外壳转 image_url、非白名单附件/Responses 段别名归一（防撞 11101）
 	normalizeImageURL(obj)
 	normalizeStop(obj)
 	dropReasoningContentParts(obj)

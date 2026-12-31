@@ -680,6 +680,8 @@ func chatCompletionToMessage(obj map[string]any) map[string]any {
 		}
 	}
 	content := []any{}
+	hasTools := false
+	hasRefusal := false
 	if msg != nil {
 		// 上游 reasoning_content 无 signature，作为 thinking 块下发（Claude Code 展示用）；
 		// 客户端回传的 thinking 块在 blocksToMessages 里被丢弃，不会触发签名校验。
@@ -693,12 +695,20 @@ func chatCompletionToMessage(obj map[string]any) map[string]any {
 		if text != "" {
 			content = append(content, map[string]any{"type": "text", "text": text})
 		}
+		if rf, _ := msg["refusal"].(string); rf != "" {
+			hasRefusal = true
+			// 客户端普遍渲染 text 块；把拒答原因作为可见文本块给出（与正文不重复时）。
+			if !strings.Contains(text, rf) {
+				content = append(content, map[string]any{"type": "text", "text": rf})
+			}
+		}
 		if tcs, ok := msg["tool_calls"].([]any); ok {
 			for _, tci := range tcs {
 				tc, _ := tci.(map[string]any)
 				if tc == nil {
 					continue
 				}
+				hasTools = true
 				fn, _ := tc["function"].(map[string]any)
 				name, args := "", any(nil)
 				if fn != nil {
@@ -720,7 +730,7 @@ func chatCompletionToMessage(obj map[string]any) map[string]any {
 		"role":          "assistant",
 		"model":         model,
 		"content":       content,
-		"stop_reason":   anthropicStop(fr),
+		"stop_reason":   anthropicStopReason(fr, hasTools, hasRefusal),
 		"stop_sequence": nil,
 		"usage":         anthropicUsage(obj["usage"]),
 	}
@@ -767,6 +777,26 @@ func anthropicStop(fr string) string {
 	default:
 		return "end_turn"
 	}
+}
+
+// anthropicStopReason 在 anthropicStop 基础上结合本轮实际产出修正 stop/end_turn：
+//   - 拒答（refusal）在 end_turn 时标 refusal（Anthropic 标准 stop_reason），客户端可辨拒答；
+//   - 已产出 tool_use 块但上游漏给 finish_reason="tool_calls"（发成 stop）时标 tool_use，
+//     否则按 stop_reason 驱动工具循环的客户端会不执行工具直接收工。
+//
+// 截断（max_tokens）与 content_filter 显式结果绝不覆盖（残缺参数不能标成可自动执行）。
+func anthropicStopReason(fr string, hasTools, hasRefusal bool) string {
+	s := anthropicStop(fr)
+	if s != "end_turn" {
+		return s
+	}
+	if hasRefusal {
+		return "refusal"
+	}
+	if hasTools {
+		return "tool_use"
+	}
+	return s
 }
 
 func anthropicUsage(v any) map[string]any {
@@ -875,6 +905,9 @@ type anthState struct {
 	tools                 map[int]*anthTool
 	toolOrder             []int
 	usage                 map[string]any
+	sawRefusal            bool // 本轮收到过非空 refusal 分片（stop_reason 标 refusal）
+	bodyText              strings.Builder
+	refusalStarted        bool
 	fed                   bool // 已出过内容（thinking 或 text）
 	full                  bool // 已收过整条 message，后续 delta 不再重复拼
 }
@@ -1046,8 +1079,28 @@ func (w *messagesWriter) handleChunk(obj map[string]any) error {
 			if err := w.emitThinking(think); err != nil {
 				return err
 			}
+			w.x.bodyText.WriteString(body)
 			if err := w.emitText(body); err != nil {
 				return err
+			}
+		}
+		if rf, ok := d["refusal"].(string); ok && rf != "" {
+			w.x.sawRefusal = true
+			// rf 到本层已是增量分片（上游 delta 增量，或 message 快照经 messageDeltaState 差分）：
+			// 只对「本帧 content 同时携带了同段文本」去重防单帧重复；跨帧增量不做子串误杀、不插换行。
+			// 仅在从「非空正文」首次切换到 refusal 时补一次换行分隔（与响应非流式拼接对齐）。
+			frameContent, _ := d["content"].(string)
+			if !strings.Contains(frameContent, rf) {
+				add := rf
+				if !w.x.refusalStarted {
+					if w.x.bodyText.Len() > 0 && !strings.HasSuffix(w.x.bodyText.String(), "\n") {
+						add = "\n" + rf
+					}
+					w.x.refusalStarted = true
+				}
+				if err := w.emitText(add); err != nil {
+					return err
+				}
 			}
 		}
 		if tcs, ok := d["tool_calls"].([]any); ok && len(tcs) > 0 {
@@ -1339,8 +1392,15 @@ func (w *messagesWriter) closeAndStop() error {
 			acc.closed = true
 		}
 	}
+	hasTools := false
+	for _, acc := range w.x.tools {
+		if acc != nil && acc.opened {
+			hasTools = true
+			break
+		}
+	}
 	if err := w.emit("message_delta", map[string]any{
-		"delta": map[string]any{"stop_reason": anthropicStop(w.x.stop), "stop_sequence": nil},
+		"delta": map[string]any{"stop_reason": anthropicStopReason(w.x.stop, hasTools, w.x.sawRefusal), "stop_sequence": nil},
 		"usage": anthropicUsage(w.x.usage),
 	}); err != nil {
 		return err

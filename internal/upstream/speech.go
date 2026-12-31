@@ -116,7 +116,7 @@ func (c *Client) Speech(ctx context.Context, a *auth.Auth, text, voice string) (
 		// 掉到 "completed without audio"，把上游的原因咽掉。
 		if ev.Error != nil && (ev.Error.Message != "" || ev.Error.Code != nil) {
 			return nil, &Error{Kind: Classify(http.StatusBadGateway, payload), Status: http.StatusBadGateway,
-				Msg: fmt.Sprintf("tts stream error: %s", truncate(ev.Error.Message, 160))}
+				Raw: payload, Msg: fmt.Sprintf("tts stream error: %s", truncate(ev.Error.Message, 160))}
 		}
 		switch ev.Type {
 		case "speech.audio.delta":
@@ -200,7 +200,7 @@ func (c *Client) Transcribe(ctx context.Context, a *auth.Auth, filename, content
 	if env.Code != 0 {
 		// 把业务码按 CodeMarker 认的形态一起交给 Classify：有些码（15053）只能靠码本身判。
 		mark := fmt.Sprintf(`"code":%d %s`, env.Code, env.Msg)
-		return "", &Error{Kind: Classify(resp.StatusCode, mark), Status: resp.StatusCode, Raw: mark,
+		return "", &Error{Kind: Classify(resp.StatusCode, mark), Status: resp.StatusCode, Raw: string(raw),
 			Msg: fmt.Sprintf("asr code=%d msg=%s", env.Code, truncate(env.Msg, 160))}
 	}
 	return env.Text, nil

@@ -48,7 +48,8 @@ func (p *Panel) RunTaskSweepNow() (int, string) {
 		swept, busy, accepted, claimed, failed)
 }
 
-// sweepAccount 单账号清扫，返回 (接受数, 领奖数, 列表失败错误)。
+// sweepAccount 单账号清扫，返回 (接受数, 领奖数, 错误)。err 非空表示列表拉取失败，或存在未被上游
+// 成功接受的任务（此时 accept/claim 均已完成，由 RunTaskSweepNow 统一计一次异常账号并打一条 WARN）。
 //
 // 领奖判据只用 progress（Task.Claimable）而不是 accept_status：后者会在回读时短暂转
 // completed 随后被整体回滚（见 autotask.go），据此领奖会误领。领奖本身幂等（重复领
@@ -64,20 +65,21 @@ func (p *Panel) sweepAccount(a *auth.Auth) (accepted, claimed int, err error) {
 		log.Printf("WARN: 补领清扫 %s mp 列表: %v", label, mpErr)
 	}
 
-	// 端标记不同，两种口径分开提交（缺 mp 头 accept 返回 task not found）。
+	// 端标记不同，两种口径分开分片提交（缺 mp 头 accept 返回 task not found）。
+	// 诚实汇总：未成功接受的码数记为非 nil err 返回，让 RunTaskSweepNow 的「出错」计数真实反映失败，
+	// 不再出现「接受 0 · 出错 0」的假绿摘要；领奖流程不受 accept 失败中断照常执行。
+	unacceptedTotal := 0
 	if codes := acceptPendingCodes(tasks); len(codes) > 0 {
-		if err := p.cfg.Upstream.AcceptTasks(a, codes); err != nil {
-			log.Printf("WARN: 补领清扫 %s 接受: %v", label, err)
-		} else {
-			accepted += len(codes)
-		}
+		accN, failedCodes := p.acceptChunkedDetailed(a, codes, false)
+		accepted += accN
+		unacceptedTotal += len(failedCodes)
+
 	}
 	if codes := acceptPendingCodes(mp); len(codes) > 0 {
-		if err := p.cfg.Upstream.AcceptTasksMP(a, codes); err != nil {
-			log.Printf("WARN: 补领清扫 %s 接受(mp): %v", label, err)
-		} else {
-			accepted += len(codes)
-		}
+		accN, failedCodes := p.acceptChunkedDetailed(a, codes, true)
+		accepted += accN
+		unacceptedTotal += len(failedCodes)
+
 	}
 
 	// mp 列表是默认口径的超集，按 task_code 去重（否则同一任务领两次）。
@@ -111,15 +113,18 @@ func (p *Panel) sweepAccount(a *auth.Auth) (accepted, claimed int, err error) {
 		}
 		claimed++
 	}
+	if unacceptedTotal > 0 {
+		return accepted, claimed, fmt.Errorf("有 %d 个任务未被上游接受（详情见上方 WARN）", unacceptedTotal)
+	}
 	return accepted, claimed, nil
 }
 
-// acceptPendingCodes 待接受的任务码：未领、未达标、未锁定、状态还不是 accepted/completed。
+// acceptPendingCodes 待接受的任务码：未领、未达标、未锁定、非空码、状态还不是 accepted/completed。
 func acceptPendingCodes(tasks []upstream.Task) []string {
 	var codes []string
 	for i := range tasks {
 		t := &tasks[i]
-		if !t.Claimed && !t.Locked && !taskProgressReached(t) &&
+		if t.TaskCode != "" && !t.Claimed && !t.Locked && !taskProgressReached(t) &&
 			t.AcceptStatus != "accepted" && t.AcceptStatus != "completed" {
 			codes = append(codes, t.TaskCode)
 		}

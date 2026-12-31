@@ -114,6 +114,7 @@ func AggregateWithSession(r io.Reader, sess *RedactSession) (map[string]any, err
 		created       float64
 		content       strings.Builder
 		reasoning     strings.Builder
+		refusal       strings.Builder
 		role          = "assistant"
 		finishReason  = "stop"
 		usage         map[string]any
@@ -259,6 +260,10 @@ func AggregateWithSession(r io.Reader, sess *RedactSession) (map[string]any, err
 			reasoning.Reset()
 			reasoning.WriteString(rc)
 		}
+		if rf, ok := msg["refusal"].(string); ok && rf != "" {
+			refusal.Reset()
+			refusal.WriteString(rf)
+		}
 		mergeExtraFields(msg["extra_fields"])
 		if tcs, ok := msg["tool_calls"].([]any); ok && len(tcs) > 0 {
 			toolCalls = map[int]map[string]any{}
@@ -360,6 +365,9 @@ func AggregateWithSession(r io.Reader, sess *RedactSession) (map[string]any, err
 								if rc, ok := delta["reasoning_content"].(string); ok {
 									reasoning.WriteString(rc)
 								}
+								if rf, ok := delta["refusal"].(string); ok && rf != "" {
+									refusal.WriteString(rf)
+								}
 								if tcs, ok := delta["tool_calls"].([]any); ok {
 									mergeToolCallsChunk(tcs)
 								}
@@ -392,7 +400,7 @@ func AggregateWithSession(r io.Reader, sess *RedactSession) (map[string]any, err
 	//
 	// 判据只认「正文/推理/工具调用全空」：只要上游真的产出过任何一项，就把内容
 	// 交给客户端（迟到错误帧最多记日志），绝不因为一个错误帧丢掉已生成的内容。
-	if frameErr != nil && !gotAnyContent && reasoning.Len() == 0 && len(toolOrder) == 0 {
+	if frameErr != nil && !gotAnyContent && reasoning.Len() == 0 && refusal.Len() == 0 && len(toolOrder) == 0 {
 		return nil, frameErr
 	}
 	// 断流如实上报：既没给 finish_reason 也没给 data: [DONE] 就 EOF（上游连接中断），
@@ -415,6 +423,9 @@ func AggregateWithSession(r io.Reader, sess *RedactSession) (map[string]any, err
 	}
 	if reasoning.Len() > 0 {
 		message["reasoning_content"] = reasoning.String()
+	}
+	if refusal.Len() > 0 {
+		message["refusal"] = refusal.String()
 	}
 	if len(extraFields) > 0 {
 		message["extra_fields"] = extraFields
@@ -445,6 +456,14 @@ func AggregateWithSession(r io.Reader, sess *RedactSession) (map[string]any, err
 			// 0081 / issue #547）：上游整条流都没给 id/type 时兜底补齐。
 			ensureToolCallIDs(calls)
 			message["tool_calls"] = calls
+		}
+	}
+	// 脱敏还原之后剥除 DeepSeek 系把整段 reasoning_content 回显到 content 开头的重复前缀
+	//（正常回答首字分叉即 pass，未证伪缓冲在终态前强制 flush）。
+	if cStr, ok := message["content"].(string); ok && cStr != "" {
+		rStr, _ := message["reasoning_content"].(string)
+		if cleaned, changed := stripReasoningEchoContent(cStr, rStr); changed {
+			message["content"] = cleaned
 		}
 	}
 	// 出站脱敏的占位符在回复侧换回原值（issue #378；只认本会话登记的占位符）
@@ -793,7 +812,7 @@ func streamFrameError(chunk map[string]any) *StreamFrameError {
 	return nil
 }
 
-// frameHasClientOutput 报告一帧是否给客户端交付了可见产出（正文/推理/工具调用）。
+// frameHasClientOutput 报告一帧是否给客户端交付了可见产出（正文/推理/拒答/工具调用）。
 // role-only、usage-only、finish-only 帧不算：它们本身没有内容，先写出去只会
 // 让紧随其后的额度错误帧失去换号窗口（SSE 一旦发过字节就改不了状态码）。
 func frameHasClientOutput(obj map[string]any) bool {
@@ -812,6 +831,9 @@ func frameHasClientOutput(obj map[string]any) bool {
 				return true
 			}
 			if v, _ := m["reasoning_content"].(string); v != "" {
+				return true
+			}
+			if v, _ := m["refusal"].(string); v != "" {
 				return true
 			}
 			if tcs, _ := m["tool_calls"].([]any); len(tcs) > 0 {
@@ -879,6 +901,9 @@ func EmptyCompletion(resp map[string]any) bool {
 		return true
 	}
 	if s, _ := msg["content"].(string); strings.TrimSpace(s) != "" {
+		return false
+	}
+	if s, _ := msg["refusal"].(string); strings.TrimSpace(s) != "" {
 		return false
 	}
 	if s, _ := msg["reasoning_content"].(string); strings.TrimSpace(s) != "" {
@@ -1139,6 +1164,11 @@ func SynthesizeStream(w http.ResponseWriter, resp map[string]any, opts ...Stream
 			return err
 		}
 	}
+	if s, _ := msg["refusal"].(string); s != "" {
+		if err := write(base(map[string]any{"refusal": s}, nil)); err != nil {
+			return err
+		}
+	}
 	if tcs, ok := msg["tool_calls"].([]any); ok && len(tcs) > 0 {
 		// 聚合体的 tool_calls 已带 index/id/type/function.name/function.arguments，
 		// 一次性整条下发；客户端按 index 归并，与真流分片等价。
@@ -1264,6 +1294,7 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 	}
 
 	msgDelta := &messageDeltaState{}
+	echoStrip := &reasoningEchoStripper{}
 	// writeChunk 把一个 chunk 对象按规范白名单重建后写出并 flush，同时维护三件跨帧
 	// 状态：tool_calls name 收敛（每 index 仅首片带 name）、消息 id 续传、以及上游
 	// 已用过的最大 tool_call index（供标记修复接续编号）。
@@ -1275,6 +1306,7 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 		if rst != nil {
 			rst.apply(obj)
 		}
+		applyReasoningEchoFrame(echoStrip, obj)
 		// 模型名回显覆写（issue #30）：别名请求时把帧的 model 换回客户端原发名，
 		// 严格校验「响应 model == 请求 model」的客户端不会当场报错。echoModel 空 =
 		// 零改动（未映射请求的常态路径）。
@@ -1325,6 +1357,26 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 			return writeSSE(fallback)
 		}
 		return writeSSE(string(raw))
+	}
+
+	// flushEcho 在 error 终态写出前把 echoStrip 仍扣着的未证伪缓冲先发出，保持 error 为最后数据事件。
+	// 返回本次额外写出的正文帧数（0 或 1）供 writeFrame 计入有效帧。
+	flushEcho := func() int {
+		left := echoStrip.end()
+		if left == "" {
+			return 0
+		}
+		leftObj := map[string]any{
+			"object": "chat.completion.chunk",
+			"choices": []any{map[string]any{
+				"index": 0,
+				"delta": map[string]any{"content": left},
+			}},
+		}
+		if werr := writeChunk(leftObj, ""); werr != nil {
+			return 0
+		}
+		return 1
 	}
 
 	// repairFrame 在透传前跑标记修复，并把一帧展开成「可能多帧」：正文帧（标记被摘掉
@@ -1443,22 +1495,24 @@ func StreamHint(w http.ResponseWriter, r io.Reader, hintFn func(string) string, 
 		// code/msg/requestId。error.message 即上游原文（如 6004 限流、审核拦截），
 		// 计入有效帧（避免误判空流补写 "empty upstream stream"）。
 		if _, hasErr := obj["error"]; hasErr {
+			nFlush := flushEcho()
 			errorSent = true
 			if werr := writeRaw(payload); werr != nil {
 				return 0, werr
 			}
-			return 1, nil
+			return 1 + nFlush, nil
 		}
 		// 流内失败帧（HTTP 200 内嵌 {code,msg,displayMsg}，无 choices）：白名单会把
 		// code/msg 剥掉，客户端只看到「干净地停止、无任何失败」——如实透出为 error 帧，
 		// 并留一行日志（此前这种帧完全无痕，策略拦截被误记成上游断流）。
 		if code, msg, ok := StreamErrorFrame(obj); ok {
 			log.Printf("WARN: [upstream] 流内失败帧（HTTP 200 内嵌）code=%d msg=%q → 如实透出为 error 帧", code, msg)
+			nFlush := flushEcho()
 			errorSent = true
 			if werr := writeRaw(streamErrorPayload(code, msg, payload)); werr != nil {
 				return 0, werr
 			}
-			return 1, nil
+			return 1 + nFlush, nil
 		}
 		// 标记修复：命中时一帧展开成多帧（正文帧 + 调用帧 + 收尾帧）；未命中单帧原样。
 		for _, ch := range repairFrame(obj) {
@@ -1626,6 +1680,22 @@ readLoop:
 		headOpen = false
 		if werr := flushPending(); werr != nil {
 			return werr
+		}
+	}
+	// 思考回显剥离的流尾 flush：未发 error 终态时把仍扣在 hold 里的字节吐出（error 分支已提前 flush）。
+	if !errorSent {
+		if left := echoStrip.end(); left != "" {
+			leftObj := map[string]any{
+				"object": "chat.completion.chunk",
+				"choices": []any{map[string]any{
+					"index": 0,
+					"delta": map[string]any{"content": left},
+				}},
+			}
+			if werr := writeChunk(leftObj, ""); werr != nil {
+				return werr
+			}
+			validFrames++
 		}
 	}
 	// 标记修复的尾部收尾：流结束时仍未判定的字节一律原文回吐（绝不吞字节，未闭合
@@ -1827,6 +1897,7 @@ func attachHintToErrorFrame(payload, hint string) string {
 type messageDeltaState struct {
 	content map[int]string
 	reason  map[int]string
+	refusal map[int]string
 	args    map[int]map[int]string
 }
 
@@ -1860,6 +1931,7 @@ func (st *messageDeltaState) apply(obj map[string]any) map[string]any {
 		if st.content == nil {
 			st.content = map[int]string{}
 			st.reason = map[int]string{}
+			st.refusal = map[int]string{}
 			st.args = map[int]map[int]string{}
 		}
 		d := map[string]any{}
@@ -1889,7 +1961,15 @@ func (st *messageDeltaState) apply(obj map[string]any) map[string]any {
 			st.reason[idx] = r
 		}
 		if rf, ok := m["refusal"].(string); ok && rf != "" {
-			d["refusal"] = rf
+			prev := st.refusal[idx]
+			if prev != "" && strings.HasPrefix(rf, prev) {
+				if inc := rf[len(prev):]; inc != "" {
+					d["refusal"] = inc
+				}
+			} else {
+				d["refusal"] = rf
+			}
+			st.refusal[idx] = rf
 		}
 		if ef, ok := m["extra_fields"].(map[string]any); ok && len(ef) > 0 {
 			d["extra_fields"] = ef

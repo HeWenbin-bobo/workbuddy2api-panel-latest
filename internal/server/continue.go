@@ -28,8 +28,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"reflect"
 	"log"
+	"reflect"
 	"strings"
 	"time"
 
@@ -117,13 +117,14 @@ type continueReader struct {
 	limitSet bool  // 客户端显式带了输出限额：尊重之，不续写
 	limit    int64 // 该限额的值（0 = 没带或不可解析）
 
-	finish   string   // 本段 finish_reason（续写时每段重置）
-	tail     []string // finish 之后的帧：续写时丢弃，降级时原样回放
-	text     strings.Builder
-	reason   strings.Builder
-	toolSeen bool
-	errSeen  bool
-	id       string
+	finish     string   // 本段 finish_reason（续写时每段重置）
+	tail       []string // finish 之后的帧：续写时丢弃，降级时原样回放
+	text       strings.Builder
+	reason     strings.Builder
+	toolSeen   bool
+	sawRefusal bool // 本段见过非空 refusal（拒答）：拒答是给用户的明确终态答复，绝不当空正文救援换段
+	errSeen    bool
+	id         string
 
 	blindRetried bool // 断流盲重试已用（每请求一次；见 canContinue）
 
@@ -480,8 +481,21 @@ func (r *continueReader) frame(payload string) {
 						deltaNonEmpty = true
 					}
 				}
+				if s, ok := d["refusal"].(string); ok && s != "" {
+					// refusal 是可见产出：置 deltaNonEmpty 防它被当空 delta 吞掉或塞进 tail，
+					// 同时置 sawRefusal 拦住后续饥饿救援/续写（不立即透传会让客户端只看到空回复）。
+					r.sawRefusal = true
+					deltaNonEmpty = true
+				}
 				if tcs, ok := d["tool_calls"].([]any); ok && len(tcs) > 0 {
 					r.toolSeen = true
+					deltaNonEmpty = true
+				}
+			}
+			if m, ok := c["message"].(map[string]any); ok {
+				if rf, ok := m["refusal"].(string); ok && rf != "" {
+					r.sawRefusal = true
+					// 同样置 deltaNonEmpty：否则与 usage 同帧无 finish 时会被下方空 delta 分支吞掉
 					deltaNonEmpty = true
 				}
 			}
@@ -650,8 +664,19 @@ func (r *continueReader) noteSegmentUsage(u map[string]any) {
 // 那条路径把预算从思考手里拿回来重写一遍；而这里若也放行，续写请求的 assistant
 // 前缀是「空 content + 一堆 reasoning_content」，模型只会接着想，既写不出答案
 // 又白烧一次额度（线上 starved 救援后仍零正文的那批就是这种）。
+// effectiveTextBlank 报告「剥掉 DeepSeek 思考回显后的有效正文」是否为空（trim 后）。
+// continueReader 在 StreamHint 上游层读原始流，r.text 记的是未剥回显的原始 content——
+// 纯回显响应若只看 r.text.Len() 会误判有正文而跳过饥饿救援，与非流式 Aggregate 分裂（审查 M1）。
+func (r *continueReader) effectiveTextBlank() bool {
+	t := r.text.String()
+	if strings.TrimSpace(t) == "" {
+		return true
+	}
+	return strings.TrimSpace(upstream.EffectiveBodyText(t, r.reason.String())) == ""
+}
+
 func (r *continueReader) starvedByThinking() bool {
-	if r.text.Len() == 0 {
+	if r.sawRefusal || r.effectiveTextBlank() {
 		return false
 	}
 	if r.segCompletion <= 0 || r.segThink <= 0 {
@@ -867,6 +892,12 @@ const (
 // 规则各自记了用过（starvedTried 等），不会重复发起。
 func (r *continueReader) decideNext(sawDone bool, from int) {
 	r.rescueWhy = r.rescueWhy[:0]
+	if r.sawRefusal {
+		// 拒答已是明确终态：不做饥饿救援关思考重发、预告/工具续写或断流盲重试，
+		// 直接走正常收尾回放终态与合计 usage（防双扣费与把被拒提示词关思考重发）。
+		r.finishStream(sawDone)
+		return
+	}
 	if from <= switchStarved && r.tryStarvedRetry() {
 		return
 	}
@@ -942,7 +973,7 @@ func (r *continueReader) finishStream(sawDone bool) {
 	}
 	// 伪流式：断流不补 length 终态、不回放 tail，直接把 ErrStreamCut 交给上层换号。
 	// 已读到的内容都进了聚合体（客户端一个内容字节都没收到），这里丢掉的只是这次尝试。
-	if r.pseudo && r.cutNoFinish(sawDone) {
+	if r.pseudo && r.cutNoFinish(sawDone) && !r.sawRefusal {
 		if r.clientGone() {
 			r.done = true
 			return
@@ -959,7 +990,7 @@ func (r *continueReader) finishStream(sawDone bool) {
 	// finish_reason）。客户端此前会看到「被标 completed 的中途截断」——这里把
 	// 本层早就知道的事实落到客户端可见的协议字段里（本文件开头那条契约：上层看到
 	// 的永远是「一条完整且恰好一个终态」的流；此前只记日志、没落帧）。
-	if r.cutNoFinish(sawDone) {
+	if r.cutNoFinish(sawDone) && !r.sawRefusal {
 		// 归因分流：读错误是「客户端先断开」时，上游只是被动跟着断——报成「疑似
 		// 上游断流」会把排障引向错误方向（实测就踩过：189s 那条被当成上游故障，
 		// 实际是客户端 189s 后放弃、上游随之 cancel）。客户端断开也不补截断终态：
@@ -984,6 +1015,17 @@ func (r *continueReader) finishStream(sawDone bool) {
 	// usage 跨段合计随最后一条终态帧下发，最后 EOF（[DONE] 由 StreamHint 统一写出，恰好一条）。
 	terminal = append(terminal, r.tail...)
 	r.tail = nil
+	if r.sawRefusal && r.finish == "" && !r.errSeen {
+		// 上游拒答后未给 finish/[DONE] 就 EOF：拒答本身已是终态答复，补一条 finish_reason=stop
+		// 终态帧（usage 随即并入它），让三协议正常收尾而不是被 StreamHint 补 upstream_stream_interrupted。
+		finObj := map[string]any{
+			"id": r.id, "object": "chat.completion.chunk",
+			"choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}},
+		}
+		if fb, merr := json.Marshal(finObj); merr == nil {
+			terminal = append(terminal, string(fb))
+		}
+	}
 	if r.usage != nil {
 		terminal = attachUsageToTerminal(terminal, r.usage, r.id)
 	}
@@ -1028,8 +1070,9 @@ func (r *continueReader) cutNoFinish(sawDone bool) bool {
 //
 // 为什么不再单独发「假 choice + usage」帧（2026-12-11，经 new-api 调 Claude 断流）：
 // OpenAI 兼容网关的 OpenAI→Claude 流转换只认两种收尾信号——
-//   (a) usage 帧的 choices 是空数组；
-//   (b) 带 finish_reason 的帧同帧带 usage。
+//
+//	(a) usage 帧的 choices 是空数组；
+//	(b) 带 finish_reason 的帧同帧带 usage。
 //
 // 此前这里发的是 `choices:[{index:0,delta:{}}] + usage`（为空 choices 帧补假 choice 的
 // 严格客户端兼容改动引入），两条都不满足：网关因此既不补 message_delta 也不补

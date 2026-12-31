@@ -45,9 +45,12 @@ func rescueKey(body []byte, realm, model, mode, text string) string {
 		if s, ok := content.(string); ok {
 			var lines []string
 			for _, line := range strings.Split(s, "\n") {
-				if !strings.HasPrefix(strings.TrimSpace(line), "x-anthropic-billing-header:") {
-					lines = append(lines, line)
+				low := strings.ToLower(strings.TrimSpace(line))
+				// -header: 与官方新客户端的 -hdr: 都是计费头行，统一不计入救援 key
+				if strings.HasPrefix(low, "x-anthropic-billing-header:") || strings.HasPrefix(low, "x-anthropic-billing-hdr:") {
+					continue
 				}
+				lines = append(lines, line)
 			}
 			content = strings.Join(lines, "\n")
 		}

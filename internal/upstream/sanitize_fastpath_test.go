@@ -5,9 +5,8 @@ import (
 	"testing"
 )
 
-// bareHdrKey 裸键名（无冒号）字面量，从正则推导的探针复制而来——不从显示文本手抄
-// （本仓的显示层会把 "header" 缩成 "hdr"，照抄会写错字节）。
-func bareHdrKey() string { return sanitizeBareHdrProbe }
+// bareHdrKey 测试用完整键名字面量（显式写死，不随内部预检探针的前缀优化而变）。
+func bareHdrKey() string { return "x-anthropic-billing-header" }
 
 // TestBareHdrProbeMatchesRegex 预检与正则必须等价。
 //
@@ -110,6 +109,6 @@ func TestSanitizeStillStripsHeader(t *testing.T) {
 	}
 	bare := "quote `" + titled + "` in docs"
 	if got := strings.ToLower(sanitizeText(bare)); strings.Contains(got, key) {
-		t.Fatalf("裸键名未被缩写: %q -> %q", bare, got)
+		t.Fatalf("裸键名未清除指纹: %q -> %q", bare, got)
 	}
 }

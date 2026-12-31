@@ -20,6 +20,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
 )
@@ -143,13 +144,6 @@ func (c *Client) growthJSONMP(a *auth.Auth, method, path string, body any) (json
 	c.dropClientIdentityHeaders(req)
 	req.Header.Set("X-Client-Platform", mpPlatform)
 	return c.doJSON(req, a)
-}
-
-// AcceptTasksMP 接受小程序限定任务（mp 头；缺头实测 task not found）。
-// 幂等语义同 AcceptTasks。
-func (c *Client) AcceptTasksMP(a *auth.Auth, taskCodes []string) error {
-	_, err := c.growthJSONMP(a, http.MethodPost, tasksAcceptPath, map[string]any{"task_codes": taskCodes})
-	return err
 }
 
 // ClaimRewardMP 领取小程序限定任务奖励：chat 域 /activity/growth/tasks/{code}/claim
@@ -293,10 +287,105 @@ func hasJSONValue(fields map[string]json.RawMessage, name string) bool {
 	return len(bytes.TrimSpace(raw)) > 0 && string(bytes.TrimSpace(raw)) != "null"
 }
 
+// AcceptTasksResult 批量 accept 逐项回执分类（Accepted 为真实被接受的任务码，Failed 为被拒码及原因）。
+type AcceptTasksResult struct {
+	Accepted []string
+	Failed   map[string]string
+}
+
 // AcceptTasks 接受任务（幂等：已 accepted 时上游返回成功或业务提示，均不视为致命错误）。
+// 原签名保留给只需判断传输/外层业务错误的调用方；关心逐项是否真被接受时用 AcceptTasksDetailed。
 func (c *Client) AcceptTasks(a *auth.Auth, taskCodes []string) error {
-	_, err := c.growthJSON(a, http.MethodPost, tasksAcceptPath, map[string]any{"task_codes": taskCodes})
+	_, err := c.AcceptTasksDetailed(a, taskCodes, false)
 	return err
+}
+
+// AcceptTasksMP 接受小程序限定任务（mp 头；缺头实测 task not found）。
+// 幂等语义同 AcceptTasks。
+func (c *Client) AcceptTasksMP(a *auth.Auth, taskCodes []string) error {
+	_, err := c.AcceptTasksDetailed(a, taskCodes, true)
+	return err
+}
+
+// AcceptTasksDetailed 批量接受任务并解析上游 data.results 逐项回执（mp=true 走 mp 头）。
+//
+// 上游常在 HTTP 200 + code:0 下按批返回 results[]（单项 status 可为 accepted / already_accepted /
+// error 或 task already completed）——只解外层信封会把「一个都没接受成功」误报成「全部接受成功」（假绿）。
+// 兼容规则：data 无 results 字段或空数组时保持旧行为（请求码全计已接受）。
+func (c *Client) AcceptTasksDetailed(a *auth.Auth, taskCodes []string, mp bool) (AcceptTasksResult, error) {
+	var data json.RawMessage
+	var err error
+	body := map[string]any{"task_codes": taskCodes}
+	if mp {
+		data, err = c.growthJSONMP(a, http.MethodPost, tasksAcceptPath, body)
+	} else {
+		data, err = c.growthJSON(a, http.MethodPost, tasksAcceptPath, body)
+	}
+	if err != nil {
+		return AcceptTasksResult{}, err
+	}
+	return classifyAcceptResults(data, taskCodes), nil
+}
+
+func classifyAcceptResults(data json.RawMessage, taskCodes []string) AcceptTasksResult {
+	res := AcceptTasksResult{Accepted: []string{}, Failed: map[string]string{}}
+	uniq := make([]string, 0, len(taskCodes))
+	seen := map[string]bool{}
+	for _, c := range taskCodes {
+		if c != "" && !seen[c] {
+			seen[c] = true
+			uniq = append(uniq, c)
+		}
+	}
+	var wrap struct {
+		Results []struct {
+			TaskCode     string `json:"task_code"`
+			TaskCodeCame string `json:"taskCode"`
+			Status       string `json:"status"`
+			Message      string `json:"message"`
+		} `json:"results"`
+	}
+	if len(data) > 0 {
+		_ = json.Unmarshal(data, &wrap)
+	}
+	if len(wrap.Results) == 0 {
+		res.Accepted = append(res.Accepted, uniq...)
+		return res
+	}
+	acceptedSet := map[string]bool{}
+	returned := map[string]bool{}
+	for _, r := range wrap.Results {
+		code := r.TaskCode
+		if code == "" {
+			code = r.TaskCodeCame
+		}
+		if code == "" || returned[code] {
+			continue
+		}
+		returned[code] = true
+		st := strings.ToLower(strings.TrimSpace(r.Status))
+		msgLow := strings.ToLower(r.Message)
+		// 原因可能落在 status 也可能落在 message（message 为空时上游只给 status 文案）：
+		// 无需 accept 的 auto 任务、已完成/重复已完成均不算失败放行。
+		ok := st == "accepted" || st == "already_accepted" || st == "already_completed" ||
+			strings.Contains(st, "does not require acceptance") || strings.Contains(st, "already completed") ||
+			strings.Contains(msgLow, "does not require acceptance") || strings.Contains(msgLow, "task already completed")
+		if ok {
+			acceptedSet[code] = true
+		} else {
+			res.Failed[code] = r.Message
+		}
+	}
+	for _, c := range uniq {
+		if acceptedSet[c] {
+			res.Accepted = append(res.Accepted, c)
+		} else if _, seenFail := res.Failed[c]; !seenFail {
+			if !returned[c] {
+				res.Failed[c] = "上游 accept 回执未返回该任务"
+			}
+		}
+	}
+	return res
 }
 
 // ClaimReward 领取单个任务奖励。

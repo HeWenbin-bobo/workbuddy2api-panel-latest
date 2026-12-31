@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/pool"
+	"github.com/misakano7545/workbuddy2api-panel/internal/reqlog"
 )
 
 const promMetricsCap = 512
@@ -50,7 +51,9 @@ func noteProm(s *chatStat, total time.Duration) {
 		promMetrics.by[model] = mm
 	}
 	mm.requests++
-	if s.status == http.StatusOK {
+	// 与归档 e.OK / 面板 eventOK 同源（上游 issue #440 残余盲区，上游 52d33aba5 漏改）：
+	// HTTP 200 流内错误帧或客户端中断只改 outcome 不改状态码；空 outcome 按 2xx 归成功（与 logging.go 一致）。
+	if s.status >= 200 && s.status < 300 && (s.outcome == "" || s.outcome == reqlog.OutcomeSuccess) {
 		mm.success++
 	} else {
 		mm.failed++

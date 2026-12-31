@@ -60,7 +60,7 @@ func scrubAssistant(in string) string {
 	return msgs[0].(map[string]any)["content"].(string)
 }
 
-const injectedIdentityNeutral ="When asked about your capabilities, answer using only the information available in this conversation."
+const injectedIdentityNeutral = "When asked about your capabilities, answer using only the information available in this conversation."
 
 // 身份名带点（GPT-4.1、Claude 3.5）时整句都要换掉；门控与正则同样忽略大小写；
 // 句号后的引号/换行原样保留。
@@ -87,10 +87,10 @@ func TestSanitizeInjectedIdentityEdges(t *testing.T) {
 	}
 }
 
-// 净化产物（…-hdr）不是指纹：它不能让文本重新进入净化，否则用户文本两端的空白会被
-// 末尾的 TrimSpace 裁掉。
+// 净化产物（anthropic-header）不是指纹：它不能让文本重新进入净化，否则用户文本两端的空白会被
+// 末尾的 TrimSpace 裁掉。（注：x-anthropic-billing-hdr 现已是官方客户端真实发送的指纹键名，见 sanitize_billing_hdr_test.go）
 func TestSanitizeSanitizedHeaderIsNotFingerprint(t *testing.T) {
-	in := "  see x-anthropic-billing-hdr  "
+	in := "  see anthropic-header  "
 	if got := sanitizeText(in); got != in {
 		t.Fatalf("已净化的文本被再次改写：%q -> %q", in, got)
 	}

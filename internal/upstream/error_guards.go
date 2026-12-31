@@ -128,3 +128,60 @@ func isEdgeResetTransportErr(err error) bool {
 	}
 	return false
 }
+
+// isBareQueueEnvelope 识别「缺数字业务码、只有 i18n key 文案」的 HTTP 429 排队信封。
+//
+// 严格条件（防把正文提及 queue.waiting 的正常错误误判成排队，不罚号反而白丢真实限流信号）：
+//   - 仅 HTTP 429，且 JSON 顶层非空 code 字段不存在或为 0（非零业务码交既有精确判据）；
+//   - msg / message / error.message / error.msg 字段字符串精确等于枚举值（绝不子串 Contains）。
+func isBareQueueEnvelope(status int, body string) bool {
+	if status != 429 || len(body) == 0 || len(body) > 64<<10 {
+		return false
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(body), &m); err != nil || m == nil {
+		return false
+	}
+	switch v := m["code"].(type) {
+	case nil:
+		// 缺 code 允许继续
+	case float64:
+		if v != 0 {
+			return false
+		}
+	case string:
+		if strings.TrimSpace(v) != "" && strings.TrimSpace(v) != "0" {
+			return false
+		}
+	default:
+		// code 为布尔/数组/对象等非空结构时不是「无 code 的裸排队信封」
+		return false
+	}
+	msgs := []string{}
+	for _, k := range []string{"msg", "message"} {
+		if s, ok := m[k].(string); ok {
+			msgs = append(msgs, strings.TrimSpace(s))
+		}
+	}
+	if em, ok := m["error"].(map[string]any); ok {
+		for _, k := range []string{"msg", "message"} {
+			if s, ok := em[k].(string); ok {
+				msgs = append(msgs, strings.TrimSpace(s))
+			}
+		}
+	}
+	allowed := map[string]bool{
+		"queue.waiting.title":               true,
+		"queue.full.title":                  true,
+		"WorkBuddy: queue.waiting.title":    true,
+		"WorkBuddy: queue.full.title":       true,
+		"WorkBuddy AI: queue.waiting.title": true,
+		"WorkBuddy AI: queue.full.title":    true,
+	}
+	for _, s := range msgs {
+		if allowed[s] {
+			return true
+		}
+	}
+	return false
+}

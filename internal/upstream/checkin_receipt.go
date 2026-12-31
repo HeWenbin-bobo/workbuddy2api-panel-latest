@@ -22,6 +22,7 @@ package upstream
 import (
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
@@ -132,6 +133,20 @@ func classifyCheckin(env apiEnvelope, raw []byte, err error) CheckinReceipt {
 		}
 		return rec
 	}
+	// HTTP 200 且外层 code=0 但带显式拒绝字段（ok:false / success:false / 非空 error / 非 0 errcode）：
+	// 优先于失败文案/已签文案判失败（ithtelab PR #638 校准回执；不写 NoteCheckinDone、不误跳补签）。
+	// 只认显式负面值，绝不要求 code 或 success:true 存在（保护平铺 {"credit":100,...} 真机回执契约）。
+	if rejected, rcode := hasExplicitCheckinReject(raw); rejected {
+		rec.State = CheckinFailed
+		rec.Inactive = false
+		if rec.Code == 0 && rcode != 0 {
+			rec.Code = rcode
+		}
+		if rec.Msg == "" {
+			rec.Msg = "签到返回自相矛盾信封（显式失败标记）"
+		}
+		return rec
+	}
 	// 没有 error 的回执同样要先看失败硬词：签到端点对失败也可能回 200，
 	// 「签到失败，已签到天数不足 7 天」若只凭「已签到」判，会被当成幂等成功。
 	switch {
@@ -221,6 +236,93 @@ func containsAnyText(lowerText string, markers []string) bool {
 		if strings.Contains(lowerText, strings.ToLower(m)) {
 			return true
 		}
+	}
+	return false
+}
+
+// hasExplicitCheckinReject 检查顶层 JSON 是否含显式拒绝标记（仅顶层字段，不碰 data 内业务子字段）。
+// 返回是否拒绝与可解析出的错误码（0 表示未给具体错误码）。缺键/空值/null 一律视为无拒绝标记。
+func hasExplicitCheckinReject(raw []byte) (bool, int) {
+	if len(raw) == 0 {
+		return false, 0
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil || m == nil {
+		return false, 0
+	}
+	trimRaw := func(k string) string {
+		v, ok := m[k]
+		if !ok {
+			return ""
+		}
+		return strings.TrimSpace(string(v))
+	}
+	if trimRaw("ok") == "false" || trimRaw("success") == "false" {
+		return true, 0
+	}
+	if ev := trimRaw("error"); ev != "" {
+		if !benignCheckinErrorField(ev) {
+			return true, 0
+		}
+	}
+	for _, k := range []string{"errcode", "error_code"} {
+		s := trimRaw(k)
+		if s == "" || s == "null" {
+			continue
+		}
+		unq := strings.TrimSpace(strings.Trim(s, `"`))
+		if unq == "" {
+			continue
+		}
+		f, err := strconv.ParseFloat(unq, 64)
+		if err != nil {
+			// 非空脏值（如布尔 true 或非数字串）按拒绝处理（类型严格口径）
+			return true, 0
+		}
+		if f != 0 && f != 200 {
+			return true, int(f)
+		}
+	}
+	return false, 0
+}
+
+// benignCheckinErrorField 报告 JSON error 字段是否为「空/零错误」等价形态：
+// null、false、0、"0"、空串/纯空白串、空对象、{"code":0}(及 message 为空) 均不算显式错误。
+func benignCheckinErrorField(rawJSON string) bool {
+	var v any
+	if err := json.Unmarshal([]byte(rawJSON), &v); err != nil {
+		return false
+	}
+	switch val := v.(type) {
+	case nil:
+		return true
+	case bool:
+		return !val
+	case float64:
+		return val == 0
+	case string:
+		t := strings.TrimSpace(val)
+		return t == "" || t == "0"
+	case map[string]any:
+		if len(val) == 0 {
+			return true
+		}
+		// {"code":0} 且 message/msg 缺省或为空：仍视为零错误回执
+		for _, ck := range []string{"code", "errcode", "error_code"} {
+			if cv, ok := val[ck]; ok {
+				if f, ok := cv.(float64); !ok || f != 0 {
+					return false
+				}
+			}
+		}
+		for _, mk := range []string{"message", "msg"} {
+			if mv, ok := val[mk]; ok {
+				if ms, ok := mv.(string); !ok || strings.TrimSpace(ms) != "" {
+					return false
+				}
+			}
+		}
+		return true
 	}
 	return false
 }

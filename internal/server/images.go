@@ -253,7 +253,7 @@ func (h *Handler) images(w http.ResponseWriter, r *http.Request, edit bool) {
 			var ue *upstream.Error
 			if errors.As(err, &ue) {
 				// 与 chat 同一套失败处置（冷却/熔断/模型负缓存/12153 计数）。
-				h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, bare, ue)
+				h.applyErrorPolicy(a.UID, ue.Kind, ue.RawBody(), bare, ue)
 				// 11140 判在设备/出口上：命中即停手不换号，并计入域级连坐暂停（#467）。
 				if h.noteRestriction(a, ue.Kind, ue.RawBody()) {
 					log.Printf("images %s model=%s: 命中 11140 账号限制，就地停手不换号", logfmt.UID8(a.UID), bare)
@@ -441,7 +441,7 @@ func (h *Handler) imageGenerate(ctx context.Context, req map[string]any) ([]byte
 			}
 			var ue *upstream.Error
 			if errors.As(ierr, &ue) {
-				h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, bare, ue)
+				h.applyErrorPolicy(a.UID, ue.Kind, ue.RawBody(), bare, ue)
 				if h.noteRestriction(a, ue.Kind, ue.RawBody()) {
 					return nil, ierr // 命中 11140 就地停手，不换号
 				}

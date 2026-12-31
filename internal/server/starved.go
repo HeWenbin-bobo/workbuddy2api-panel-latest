@@ -108,6 +108,9 @@ func aggregateStarved(resp map[string]any) bool {
 	if m == nil {
 		return false
 	}
+	if s, _ := m["refusal"].(string); strings.TrimSpace(s) != "" {
+		return false
+	}
 	if s, _ := m["content"].(string); strings.TrimSpace(s) != "" {
 		return false
 	}
@@ -151,7 +154,7 @@ func outputBudget(obj map[string]any) int {
 // 只认「有思考、正文 0、没工具分片」：三者缺一就可能是合法形态（真·空回复、
 // 工具轮），不猜。
 func (r *continueReader) emptiedByThinking() bool {
-	return r.finish == "stop" && strings.TrimSpace(r.text.String()) == "" && strings.TrimSpace(r.reason.String()) != "" && !r.toolSeen &&
+	return !r.sawRefusal && r.finish == "stop" && r.effectiveTextBlank() && strings.TrimSpace(r.reason.String()) != "" && !r.toolSeen &&
 		!bodyDeclaresUserDeliveryTool(r.body)
 }
 
@@ -171,6 +174,9 @@ func nonStreamStarvedReasoningOnly(resp map[string]any, body []byte) bool {
 	}
 	m, _ := c["message"].(map[string]any)
 	if m == nil {
+		return false
+	}
+	if s, _ := m["refusal"].(string); strings.TrimSpace(s) != "" {
 		return false
 	}
 	if s, _ := m["content"].(string); strings.TrimSpace(s) != "" {
@@ -194,14 +200,14 @@ func nonStreamStarvedReasoningOnly(resp map[string]any, body []byte) bool {
 
 func (r *continueReader) tryStarvedRetry() bool {
 	switch {
-	case r.starvedTried, r.errSeen, r.toolSeen:
+	case r.starvedTried, r.errSeen, r.toolSeen, r.sawRefusal:
 		return false
 	case r.finish != "length" && !r.emptiedByThinking():
 		// length = 额度用尽；emptiedByThinking = 上游思考完直接 stop（正文 0B）。
 		// 两者都是「这一轮什么都没产出」，救援动作相同。
 		return false
-	case strings.TrimSpace(r.text.String()) != "":
-		// 有正文的截断是额度语义的正常结果，不救（空白字符不算正文）。
+	case !r.effectiveTextBlank():
+		// 有真实正文的截断是额度语义的正常结果，不救（思考回显不算正文）。
 		return false
 	case r.atSegmentCap():
 		return false

@@ -242,7 +242,7 @@ func (h *Handler) videosMiora(w http.ResponseWriter, r *http.Request, req map[st
 					writeOpenAIError(w, status, "upstream_error", ue.Msg)
 					return true
 				}
-				h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, modelID, ue)
+				h.applyErrorPolicy(a.UID, ue.Kind, ue.RawBody(), modelID, ue)
 				if h.noteRestriction(a, ue.Kind, ue.RawBody()) {
 					stCode := ue.Status
 					if stCode < 400 {

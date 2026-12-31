@@ -368,7 +368,7 @@ func (h *Handler) executeMioraImage(ctx context.Context, req map[string]any, rea
 						return failUpstream(ue)
 					}
 					// 账号级原因（429 / 积分不足 / 401 会话 / 403 11140 / 排队 UPSTREAM_BUSY）：按策略处置后换号。
-					h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, modelID, ue)
+					h.applyErrorPolicy(a.UID, ue.Kind, ue.RawBody(), modelID, ue)
 					// 11140 判在设备/出口上：即便外层 HTTP 是 400/403，命中即停手不换号，并计入域连坐。
 					if h.noteRestriction(a, ue.Kind, ue.RawBody()) {
 						log.Printf("images miora %s model=%s: 命中 11140 账号限制，就地停手不换号（不提交新任务）", logfmt.UID8(a.UID), modelID)

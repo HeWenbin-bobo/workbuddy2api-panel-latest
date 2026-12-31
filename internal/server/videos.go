@@ -721,7 +721,7 @@ func (h *Handler) videos(w http.ResponseWriter, r *http.Request) {
 					ue.Status != http.StatusForbidden &&
 					ue.Status != http.StatusTooManyRequests
 				if !rejected || ue.Kind == upstream.ErrAccountFault {
-					h.applyErrorPolicy(a.UID, ue.Kind, ue.Msg, bare, ue)
+					h.applyErrorPolicy(a.UID, ue.Kind, ue.RawBody(), bare, ue)
 				}
 				// 11140 判在设备/出口上：命中即停手不换号，并喂入域级连坐（#467）。
 				if h.noteRestriction(a, ue.Kind, ue.RawBody()) {
@@ -1287,7 +1287,7 @@ func (h *Handler) pollVideoTask(w http.ResponseWriter, r *http.Request, taskID s
 	if h.videoLedger.pollWait(taskID) > 0 {
 		if cached, _, ok := h.videoLedger.cachedState(taskID); ok {
 			st.uid, st.model = owner.UID, owner.Model
-			st.status, st.outcome = http.StatusOK, "throttled"
+			st.status, st.outcome = http.StatusOK, "success"
 			reply(st, cached, requestedModel(owner.Model, realm))
 			return
 		}
@@ -1327,7 +1327,7 @@ func (h *Handler) pollVideoTask(w http.ResponseWriter, r *http.Request, taskID s
 		h.videoLedger.noteLimited(taskID, videoRateLimitBackoff)
 		if cached, _, ok := h.videoLedger.cachedState(taskID); ok {
 			st.model = owner.Model
-			st.status, st.outcome = http.StatusOK, "rate_limited_cached"
+			st.status, st.outcome = http.StatusOK, "success"
 			reply(st, cached, requestedModel(owner.Model, realm))
 			return
 		}

@@ -33,17 +33,19 @@ var sanitizeIdentityFeatures = []string{
 }
 
 // sanitizeHdrRe 剥离层：header 键名即触发（与值无关），整段删除。
-var sanitizeHdrRe = regexp.MustCompile(`(?i)x-anthropic-billing-header:[^;\n]*;?\s*`)
+// 官方新客户端（Claude 2.1.x / Agent2API #685）实际发的是 x-anthropic-billing-hdr（不带 -er），
+// 与 x-anthropic-billing-header 同为上游保留计费头指纹，两者键值段都必须整段剥离。
+var sanitizeHdrRe = regexp.MustCompile(`(?i)x-anthropic-billing-(?:header|hdr):[^;\r\n]*;?\s*`)
 
 // sanitizeBareHdrRe 兜底层：裸键名（无冒号无值）同样是指纹——2026-09-13 实验 F4
 // 证实 assistant 消息里反引号引用裸键名即触发 11128，而剥离层要求冒号、对裸串无效。
-// 键值形态被整段删除后，残留的裸键名做最小缩写（header→hdr）：破坏逐字匹配、
-// 语义不变、保留可读性。大小写不敏感，覆盖 X-Anthropic-... 变体。
+// 历史教训：早年把残留裸 -header 缩写成 -hdr 当「安全绕词」，但此后官方客户端已直接发
+// x-anthropic-billing-hdr（Agent2API #685、ClaudeMom #72），-hdr 本身已成官方保留指纹。
+// 现两种拼写统一替换为不含 x-anthropic-billing 的中性词 anthropic-header（幂等、不触发再净化）。
 //
-// 注意该正则不要求冒号，是 sanitizeHdrRe 的超集——hasFingerprint 与 sanitizeText
-// 中两者并用：先删键值形态（sanitizeHdrRe），再缩写残留裸键名（本正则），
-// 替换语义不同（整段删除 vs 最小缩写），不可合并为一个正则。
-var sanitizeBareHdrRe = regexp.MustCompile(`(?i)x-anthropic-billing-header`)
+// 注意该正则不要求冒号，是 sanitizeHdrRe 的超集——先删键值形态（sanitizeHdrRe），
+// 再改写残留裸键名（本正则），替换语义不同（整段删除 vs 中性改写），不可合并为一个正则。
+var sanitizeBareHdrRe = regexp.MustCompile(`(?i)x-anthropic-billing-(?:header|hdr)`)
 
 // sanitizeKvRe 剥离层：尾随裸键值（cc_xxx=...; / cch=...;）循环清理。
 var sanitizeKvRe = regexp.MustCompile(`(?i)\b(?:cc_[a-z0-9_]+|cch)=[^;\n]*;?\s*`)
@@ -292,7 +294,7 @@ func sanitizeTextWith(text string, brand bool) string {
 		}
 	}
 	// 兜底：键值形态已在上面整段删除，这里只剩裸键名（引用/示例文本形态）。
-	text = sanitizeBareHdrRe.ReplaceAllString(text, "x-anthropic-billing-hdr")
+	text = sanitizeBareHdrRe.ReplaceAllString(text, "anthropic-header")
 	return strings.TrimSpace(text)
 }
 
@@ -309,12 +311,11 @@ func scrubInjectedIdentity(text string) string {
 	return text
 }
 
-// sanitizeBareHdrProbe 裸键名兜底正则的字面量探针，**从正则本身推导**而不是手抄。
+// sanitizeBareHdrProbe 裸键名兜底正则的字面量前缀探针，**从正则本身推导**而不是手抄。
 //
-// 手抄一份的风险是刚踩过的：探针与正则体不同步（"…-hdr" vs "…-header"）时预检永远
-// 判假，整条净化被静默跳过，而测试仍然全绿（它测的是正则，不是预检）。这里直接取
-// sanitizeBareHdrRe.String() 去掉 "(?i)" 的部分；一旦正则不再是纯字面量（含元字符），
-// 探针置空，hasFingerprint 回落成「直接跑正则」——慢但绝不会判错。
+// 取 `(?i)` 之后、第一个正则元字符之前的纯字面量前缀：当正则带分支（如 header|hdr）时，
+// 自动得到公共前缀 "x-anthropic-billing-h"。预检只需「不漏判」——命中公共前缀但不含完整后缀的
+// 文本只是多走一次正则确认（误命中安全），绝不会漏掉 -header 或 -hdr 任一分支。
 var sanitizeBareHdrProbe = func() string {
 	const foldPrefix = "(?i)"
 	s := sanitizeBareHdrRe.String()
@@ -322,10 +323,14 @@ var sanitizeBareHdrProbe = func() string {
 		return ""
 	}
 	body := s[len(foldPrefix):]
-	if body == "" || strings.ContainsAny(body, `\[](){}*+?|^$.`) {
-		return ""
+	lit := ""
+	for i := 0; i < len(body); i++ {
+		if strings.IndexByte(`\[](){}*+?|^$.`, body[i]) >= 0 {
+			break
+		}
+		lit += string(body[i])
 	}
-	return body
+	return lit
 }()
 
 // containsFoldASCII 大小写不敏感（仅 ASCII）的子串查找，零分配。
@@ -372,8 +377,8 @@ func containsFoldASCII(s, sub string) bool {
 // Contains 大小写敏感、sanitizeHdrRe 要求冒号——两者都会漏掉「混合大小写 + 裸键名」，
 // 必须再兜一层不要求冒号的检测（sanitizeBareHdrRe），否则整条净化被跳过。
 //
-// 兜底检测用 containsFoldASCII 而不是 sanitizeBareHdrRe.MatchString：判据完全等价
-// （该正则只匹配这一个字面量、只关心是否存在），但 RE2 大小写折叠是整条净化链上
+// 兜底检测用 containsFoldASCII 而不是 sanitizeBareHdrRe.MatchString：公共字面量前缀探针
+// 零漏判（可能多命中，进入净化后由正则精确匹配），而 RE2 大小写折叠是整条净化链上
 // 最贵的一步（线上 profile：占预处理 CPU 56%）。
 func hasFingerprint(text string) bool {
 	for _, f := range sanitizeFeatures {
@@ -382,12 +387,14 @@ func hasFingerprint(text string) bool {
 		}
 	}
 	if sanitizeBareHdrProbe == "" {
-		// 正则形状变了（不再是纯 (?i) 字面量）：回落成直接跑正则，正确性优先。
+		// 正则不以 (?i) 开头：回落成直接跑正则，正确性优先。
 		return sanitizeBareHdrRe.MatchString(text)
 	}
 	// cch= 大小写不敏感（CCH=abc / Cch=abc 同样是计费头指纹）；sanitizeFeatures 的
-	// strings.Contains 是大小写敏感的快速路径，混合大小写靠这里兜住。
-	if containsFoldASCII(text, sanitizeBareHdrProbe) || containsFoldASCII(text, "cch=") {
+	// strings.Contains 是大小写敏感的快速路径，混合大小写与 -hdr/-header 拼写靠这里精确兜住。
+	// 用两个完整字面量精确预检（覆盖 header/hdr 两种拼写与大小写变体）：
+	// 不用公共前缀 x-anthropic-billing-h 宽预检，避免把只提到前缀的普通文本误判进来后末尾 TrimSpace 裁掉用户空白。
+	if containsFoldASCII(text, "x-anthropic-billing-header") || containsFoldASCII(text, "x-anthropic-billing-hdr") || containsFoldASCII(text, "cch=") {
 		return true
 	}
 	// 宽松预检（大小写/空白归一形态）：只决定是否进入精确正则改写，不直接改文本，不误伤散文。

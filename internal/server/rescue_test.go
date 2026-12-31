@@ -142,3 +142,13 @@ func TestRescueBoundWithAccountFailures(t *testing.T) {
 		t.Fatal("learned unsuccessful rescue")
 	}
 }
+
+// 计费头键名无论写 -header: 还是新客户端的 -hdr:（大小写不敏感），rescueKey 剔除该行后应得到同一个 key。
+func TestRescueKeyIgnoresBillingHdrAndHeaderLines(t *testing.T) {
+	k1 := rescueKey([]byte(`{"messages":[{"role":"system","content":"x-anthropic-billing-header: cc_version=1;\nKeep this rule"}]}`), "cn", "glm-5.2", "passthrough", "")
+	k2 := rescueKey([]byte(`{"messages":[{"role":"system","content":"X-Anthropic-Billing-Hdr: cc_version=2; cc_entrypoint=cli;\nKeep this rule"}]}`), "cn", "glm-5.2", "passthrough", "")
+	kPlain := rescueKey([]byte(`{"messages":[{"role":"system","content":"Keep this rule"}]}`), "cn", "glm-5.2", "passthrough", "")
+	if k1 == "" || k1 != k2 || k1 != kPlain {
+		t.Fatalf("rescueKey 未统一剥离计费头行：k1=%q k2=%q kPlain=%q", k1, k2, kPlain)
+	}
+}
