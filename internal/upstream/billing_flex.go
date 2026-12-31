@@ -11,6 +11,7 @@ package upstream
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"math"
 	"net/http"
 	"strconv"
@@ -18,6 +19,7 @@ import (
 	"time"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/auth"
+	"github.com/misakano7545/workbuddy2api-panel/internal/logfmt"
 )
 
 // flexInt 兼容 JSON 数字、字符串数字、浮点数字符串的整数解析（用于 TotalCount 等分页字段）。
@@ -140,6 +142,7 @@ func (c *Client) fetchCNPackagePage(a *auth.Auth, body map[string]any, pageNum i
 	} else {
 		data, err = c.billingMeterJSON(a, c.billingMeterPaths(a), http.MethodPost, body)
 	}
+
 	if err != nil {
 		return nil, 0, err
 	}
@@ -166,7 +169,13 @@ func (c *Client) fetchCNPackagePage(a *auth.Auth, body map[string]any, pageNum i
 // maxCNPackagePages 分页补拉上限：100/页 × 5 页 = 500 包，覆盖高频签到攒包场景且设硬上界防异常循环。
 const maxCNPackagePages = 5
 
-// fetchCNPackagesAll 拉取 CN 积分包并补齐分页；返回完整列表与「是否可能存在未拉全的包」。
+// fetchCNPackagesAll 拉取 CN 积分包并补齐分页。
+//
+// 错误语义：补拉页（第 2~5 页）失败时把**已取到的页**与非 nil error 一起返回——
+// 调用方（CreditPackages / UserResourceSnapshot）在 err != nil 时必须丢弃整轮结果，
+// 不得拿只含首页的部分包求和当全量余额或写回不完整到期桶。
+// 触及硬上限（100/页 × maxCNPackagePages 页）而 TotalCount 仍未拉全时：返回已取部分 + nil error，
+// 但打 WARN 明示「余额/到期分布可能被低估」，不静默当全量。
 func (c *Client) fetchCNPackagesAll(a *auth.Auth) ([]cnPackageAccount, error) {
 	now := time.Now()
 	body := map[string]any{
@@ -179,9 +188,13 @@ func (c *Client) fetchCNPackagesAll(a *auth.Auth) ([]cnPackageAccount, error) {
 	if err != nil {
 		return nil, err
 	}
+	truncated := false
 	if totalCount > int64(len(all)) && len(all) > 0 {
 		for page := 2; page <= maxCNPackagePages && int64(len(all)) < totalCount; page++ {
-			next, _, err := c.fetchCNPackagePage(a, body, page)
+			// 补拉页与首页同样属于维护类只读调用：瞬时 5xx/网络抖动用同一退避重试口径
+			//（此前只有首页带重试，第 2 页一次 502 就让整轮余额/积分包查询失败、面板整行报错，
+			// 本域余额刷新被推到 2 分钟短退避）。页与页之间不做业务级睡眠（幂等 GET 语义）。
+			next, _, err := c.fetchCNPackagePageRetry(a, body, page)
 			if err != nil {
 				return all, fmt.Errorf("第 %d 页读取失败（已取 %d/%d 包）: %w", page, len(all), totalCount, err)
 			}
@@ -190,6 +203,25 @@ func (c *Client) fetchCNPackagesAll(a *auth.Auth) ([]cnPackageAccount, error) {
 			}
 			all = append(all, next...)
 		}
+		truncated = int64(len(all)) < totalCount
+	}
+	if truncated {
+		log.Printf("WARN: [billing] 积分包分页触及硬上限：已取 %d / 自报 %d 个包（上限 %d 页 × 100），"+
+			"余额与到期分布可能被低估；请结合 pool 快照核对该账号（uid=%s）",
+			len(all), totalCount, maxCNPackagePages, logfmt.Label(a.UID, a.NicknameValue()))
 	}
 	return all, nil
+}
+
+// fetchCNPackagePageRetry 与首页同口径的瞬时错误退避重试（签到安全风控拦截由
+// isTransientBillingErr 排他，不会因套 5xx/429 外壳被误重试）。
+func (c *Client) fetchCNPackagePageRetry(a *auth.Auth, body map[string]any, pageNum int) ([]cnPackageAccount, int64, error) {
+	var packs []cnPackageAccount
+	var tc int64
+	err := c.retryBillingTransient(func() error {
+		var e error
+		packs, tc, e = c.fetchCNPackagePage(a, body, pageNum)
+		return e
+	})
+	return packs, tc, err
 }

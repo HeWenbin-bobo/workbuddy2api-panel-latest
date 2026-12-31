@@ -447,7 +447,7 @@ func (r *continueReader) frame(payload string) {
 	if chs, ok := obj["choices"].([]any); ok && len(chs) > 0 {
 		if c, ok := chs[0].(map[string]any); ok {
 			if d, ok := c["delta"].(map[string]any); ok {
-				if s, ok := d["reasoning_content"].(string); ok && s != "" {
+				if s, ok := upstream.ReasoningOf(d); ok && s != "" {
 					r.reason.WriteString(s)
 					// 续写段思考的接缝策略（两个子情形）：
 					//   - 正文尚未开始（r.text==0）：照常外泄。此时 responses 侧的

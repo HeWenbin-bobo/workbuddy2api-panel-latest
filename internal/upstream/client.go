@@ -389,11 +389,12 @@ const modelSwitchModelHint = "切换其他模型"
 
 // softRateResetPatternCN/EN 匹配重置文案（CN「将在 … 重置」/ global 域英文
 // "reset at <固定格式时间>"），捕获中间的时间串。
-// EN 形态允许 T 分隔、小数秒与显式时区偏移（Z / +08:00 / UTC+8 后缀）：
-// 只认「空格分隔、无后缀」会把带偏移的英文文案整条漏掉（对照 3304711297 #63：
-// 显式偏移优先解析，无偏移才回落 UTC+8 墙钟）。
+// EN 形态允许 T 分隔、小数秒、RFC3339 偏移，以及裸 UTC / UTC-5 / UTC+08:00 /
+// (UTC+8) / GMT 等时区后缀变体——后缀必须完整捕获交解析层换算，否则 UTC 文案会被
+// 当 UTC+8 墙钟多冷却 8 小时（对照 ithtelab/workbuddy-manager PR #647 0120 补丁；
+// 显式偏移优先解析，无偏移才回落 UTC+8 墙钟，对照 3304711297 #63）。
 const softRateResetPatternCN = `将在 (.+?) 重置`
-const softRateResetPatternEN = `(?i)reset at (\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?(?:\s+UTC[+-]\d{1,2}(?::\d{2})?)?)`
+const softRateResetPatternEN = `(?i)reset at (\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:?\d{2})?(?:\s*\(?\s*(?:UTC|GMT)\s*[+-]?\s*\d{0,2}(?::?\d{2})?\s*\)?)?)`
 
 // 限流判定正则预编译为包级 var：IsModelRateLimit / ParseRateReset 在每次错误
 // 分类、每个限流 body 上调用，函数体内 MustCompile 是纯浪费；错误风暴（429
@@ -795,7 +796,8 @@ func ParseRateReset(body string) (time.Time, bool) {
 		m = reSoftRateResetEN.FindStringSubmatch(body)
 	}
 	if len(m) < 2 {
-		return time.Time{}, false
+		// 无文案：试结构化 resetAt / reset_at / resetAtMs / reset_at_ms（ithtelab #647）。
+		return structuredResetEpoch(body)
 	}
 	ts := strings.TrimSpace(m[1])
 	// 显式时区偏移优先（RFC3339 / ISO-8601，含 Z / +08:00 / +0800 / UTC+8 后缀）：按偏移
@@ -819,9 +821,64 @@ func ParseRateReset(body string) (time.Time, bool) {
 // resetUTCSuffixRe / resetSpaceOffsetRe 把「 UTC+8」「 UTC+08:00」与「 +08:00」
 // （空格分隔的偏移）归一成紧贴时间的 RFC3339 偏移形态，供 time.Parse 统一解析。
 var (
-	resetUTCSuffixRe   = regexp.MustCompile(`(?i)\s+UTC([+-])(\d{1,2})(?::?(\d{2}))?$`)
-	resetSpaceOffsetRe = regexp.MustCompile(`\s+([+-]\d{2}:?\d{2})$`)
+	resetUTCSuffixRe    = regexp.MustCompile(`(?i)\s*\(?\s*(?:UTC|GMT)\s*([+-])\s*(\d{1,2})(?::?(\d{2}))?\s*\)?$`)
+	resetZoneOnlyRe     = regexp.MustCompile(`(?i)\s*\(?\s*(?:UTC|GMT)\s*\)?$`)
+	resetSpaceOffsetRe  = regexp.MustCompile(`\s+([+-]\d{2}:?\d{2})$`)
+	structuredResetKey  = regexp.MustCompile(`(?i)"reset(?:_at|At)(?:_ms|Ms)?"\s*:`)
+	resetFieldMillisMax = time.UnixMilli(4102444800000) // 2100-01-01：结构化 epoch 的合理性上界
 )
+
+// structuredResetEpoch 从 body 里提取结构化 resetAt / reset_at / resetAtMs / reset_at_ms
+// 字段（上游部分版本只给字段、不再给固定文案；支持任意嵌套层级与 errorCode 别名同层）。
+// 规则：毫秒后缀键按毫秒解释；reset_at / resetAt 兼容 10 位秒与 13 位毫秒；
+// 0 / 负数 / 过短数字（<8 位，避免把 retry-after 秒数或 code 误当时间戳）/ 超 2100 年的
+// 脏值一律拒绝，返回 ok=false，交由调用方走原有退避而不是把冷却锁到荒谬未来。
+func structuredResetEpoch(body string) (time.Time, bool) {
+	for _, m := range structuredResetKey.FindAllStringIndex(body, -1) {
+		rest := body[m[1]:]
+		i := 0
+		for i < len(rest) && (rest[i] == ' ' || rest[i] == '\t') {
+			i++
+		}
+		if i >= len(rest) {
+			continue
+		}
+		raw := rest[i:]
+		if raw[0] == '"' {
+			end := 1
+			for end < len(raw) && raw[end] != '"' {
+				end++
+			}
+			if end >= len(raw) {
+				continue
+			}
+			raw = raw[1:end]
+		} else {
+			end := 0
+			for end < len(raw) && raw[end] >= '0' && raw[end] <= '9' {
+				end++
+			}
+			raw = raw[:end]
+		}
+		if len(raw) < 8 || len(raw) > 16 {
+			continue
+		}
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v <= 0 {
+			continue
+		}
+		keyLower := strings.ToLower(body[m[0]:m[1]])
+		if !strings.Contains(keyLower, "ms") && v < 1e11 { // 10 位秒
+			v *= 1000
+		}
+		t := time.UnixMilli(v)
+		if t.Year() < 2020 || !t.Before(resetFieldMillisMax) {
+			continue
+		}
+		return t, true
+	}
+	return time.Time{}, false
+}
 
 func normalizeResetZoneSuffix(ts string) string {
 	if m := resetUTCSuffixRe.FindStringSubmatch(ts); m != nil {
@@ -831,6 +888,11 @@ func normalizeResetZoneSuffix(ts string) string {
 			mm, _ = strconv.Atoi(m[3])
 		}
 		ts = strings.TrimSpace(ts[:len(ts)-len(m[0])]) + fmt.Sprintf("%s%02d:%02d", m[1], hh, mm)
+		return resetSpaceOffsetRe.ReplaceAllString(ts, "$1")
+	}
+	// 裸 UTC / GMT（无偏移）按 UTC 解释；其余沿用无时区文案的 UTC+8 惯例。
+	if m := resetZoneOnlyRe.FindStringIndex(ts); m != nil {
+		ts = strings.TrimSpace(ts[:m[0]]) + "Z"
 	}
 	return resetSpaceOffsetRe.ReplaceAllString(ts, "$1")
 }

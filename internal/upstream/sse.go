@@ -256,7 +256,7 @@ func AggregateWithSession(r io.Reader, sess *RedactSession) (map[string]any, err
 			content.WriteString(txt)
 			gotAnyContent = true
 		}
-		if rc, ok := msg["reasoning_content"].(string); ok && rc != "" {
+		if rc, ok := reasoningOf(msg); ok && rc != "" {
 			reasoning.Reset()
 			reasoning.WriteString(rc)
 		}
@@ -362,7 +362,7 @@ func AggregateWithSession(r io.Reader, sess *RedactSession) (map[string]any, err
 								if txt, ok := delta["content"].(string); ok {
 									appendContent(txt)
 								}
-								if rc, ok := delta["reasoning_content"].(string); ok {
+								if rc, ok := reasoningOf(delta); ok {
 									reasoning.WriteString(rc)
 								}
 								if rf, ok := delta["refusal"].(string); ok && rf != "" {
@@ -402,6 +402,16 @@ func AggregateWithSession(r io.Reader, sess *RedactSession) (map[string]any, err
 	// 交给客户端（迟到错误帧最多记日志），绝不因为一个错误帧丢掉已生成的内容。
 	if frameErr != nil && !gotAnyContent && reasoning.Len() == 0 && refusal.Len() == 0 && len(toolOrder) == 0 {
 		return nil, frameErr
+	}
+	// finish_reason="error" 且零产出：部分上游/中转用终态而不是 error 帧报告本回合失败
+	//（对照 ithtelab/workbuddy-manager 0118 补丁）。当成正常收尾聚合会产出「零正文 +
+	// finish=error」的假成功，客户端看到空回答而不是失败；如实升级为流内错误交给上层，
+	// 由 handler 按既有换号/错误口径处置（不编造业务码、不额外罚号）。
+	// 已有正文/推理/工具调用时原样保留产出与 finish_reason=error，绝不丢已生成内容。
+	if finishReason == "error" && frameErr == nil && !gotAnyContent && reasoning.Len() == 0 &&
+		refusal.Len() == 0 && len(toolOrder) == 0 {
+		return nil, &StreamFrameError{Code: 0, Message: "upstream reported finish_reason=error with no content",
+			Payload: `{"error":{"message":"upstream reported finish_reason=error with no content","type":"upstream_error","code":"upstream_finish_error"}}`}
 	}
 	// 断流如实上报：既没给 finish_reason 也没给 data: [DONE] 就 EOF（上游连接中断），
 	// 此时 finishReason 还是初始默认值 "stop"——直接下发等于告诉客户端「模型正常
@@ -833,6 +843,9 @@ func frameHasClientOutput(obj map[string]any) bool {
 			if v, _ := m["reasoning_content"].(string); v != "" {
 				return true
 			}
+			if v, _ := m["reasoning"].(string); v != "" {
+				return true
+			}
 			if v, _ := m["refusal"].(string); v != "" {
 				return true
 			}
@@ -879,6 +892,12 @@ func withDeltaFromMessage(c, m map[string]any) map[string]any {
 			d[k] = v
 		}
 	}
+	// reasoning 别名归一：message 快照只有 reasoning 字段时补成 reasoning_content。
+	if _, has := d["reasoning_content"]; !has {
+		if r, ok := m["reasoning"].(string); ok && r != "" {
+			d["reasoning_content"] = r
+		}
+	}
 	cp := make(map[string]any, len(c)+1)
 	for k, v := range c {
 		cp[k] = v
@@ -913,6 +932,11 @@ func EmptyCompletion(resp map[string]any) bool {
 		return false
 	}
 	fr, _ := c["finish_reason"].(string)
+	// content_filter / error 是「被拦截/失败」终态，不是「正常 stop 零产出」：
+	// 不能把原因吞掉当普通空完成（上游已明确告知拦截，交给上层如实呈现）。
+	if fr == "content_filter" || fr == "error" {
+		return false
+	}
 	return fr == "stop"
 }
 
@@ -963,6 +987,10 @@ func normalizeFrame(obj map[string]any) map[string]any {
 					delta["content"] = v
 				}
 				if v, ok := d["reasoning_content"].(string); ok && v != "" {
+					delta["reasoning_content"] = v
+				} else if v, ok := d["reasoning"].(string); ok && v != "" {
+					// reasoning 别名（Kimi/GLM/MiniMax 系与部分中转）：归一到
+					// reasoning_content 再透传，不让客户端看到陌生字段或丢思考段。
 					delta["reasoning_content"] = v
 				}
 				if v, ok := d["refusal"].(string); ok && v != "" {
@@ -1949,7 +1977,7 @@ func (st *messageDeltaState) apply(obj map[string]any) map[string]any {
 			}
 			st.content[idx] = s
 		}
-		if r, ok := m["reasoning_content"].(string); ok && r != "" {
+		if r, ok := reasoningOf(m); ok && r != "" {
 			prev := st.reason[idx]
 			if prev != "" && strings.HasPrefix(r, prev) {
 				if inc := r[len(prev):]; inc != "" {

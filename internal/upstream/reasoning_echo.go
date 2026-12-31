@@ -113,6 +113,22 @@ func EffectiveBodyText(content, reasoning string) string {
 	return out
 }
 
+// reasoningOf 统一读取思考段字段：上游（Kimi/GLM/MiniMax/MiMo 系与部分中转，见
+// reasoning_mirror.go）既可能写 reasoning_content，也可能只写 reasoning。
+// 两个键同时存在且 reasoning_content 为空串时回落 reasoning；都缺失才返回 false。
+// 只读不改写原 map，供 Aggregate / StreamHint / messageDeltaState 同源调用。
+func reasoningOf(m map[string]any) (string, bool) {
+	if s, ok := m["reasoning_content"].(string); ok {
+		return s, true
+	}
+	s, ok := m["reasoning"].(string)
+	return s, ok
+}
+
+// ReasoningOf 是 reasoningOf 的导出版本：server 侧续写/饥饿判据与上游聚合、流式出口
+// 必须用同一字段优先级（reasoning_content 优先，空则 reasoning），避免两处漂移。
+func ReasoningOf(m map[string]any) (string, bool) { return reasoningOf(m) }
+
 // stripReasoningEchoContent 非流式聚合使用：未实际剥到任何回显时逐字节返回原 content（保留首尾空白）。
 func stripReasoningEchoContent(content, reasoning string) (string, bool) {
 	if content == "" || strings.TrimSpace(reasoning) == "" {
