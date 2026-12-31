@@ -33,6 +33,17 @@ func TestAgentsMDReleaseAndCommitRules(t *testing.T) {
 		}
 	}
 
+	// 收尾 checklist 的可执行验收纪律（2026-12-31 用户要求保存进度收尾时沉淀）：
+	// 合 main 前对 git archive HEAD 提交快照在干净容器做全量验证，多智能体分工审查与作者分离。
+	for _, want := range []string{
+		"core.autocrlf=false archive HEAD",
+		"只推 `origin`",
+	} {
+		if !strings.Contains(a, want) {
+			t.Errorf("AGENTS.md 收尾 checklist 缺少执行纪律片段 %q（git archive HEAD 快照验证 / 只推 origin 边界被删改？）", want)
+		}
+	}
+
 	wf, err := os.ReadFile(filepath.Join(root, ".github", "workflows", "binaries.yml"))
 	if err != nil {
 		t.Fatal(err)

@@ -202,6 +202,7 @@ deepseek-v4.1-flash=global:deepseek-v4.1-flash
 miora 通道使用须知与保护机制（均有单测与测试钉住）：
 
 - **积分同一池、`-f` 不等于永久免费**：miora 任务 `billing.policy="modelhub"`，扣的是 WorkBuddy 积分；`-f` 型号当前是活动限免，随时可能结束收费。网关每次按任务终态 **`billing.actual_credit`**（字符串数字，含 `"0"`）如实记账并落 `usage.credit`，绝不硬编码免费；`estimated_credit` 实测恒 `"0"`，网关不拿它报价。
+- **轮询失败不乱取消在跑付费任务**：异步任务轮询遇到 401/会话失效时先做单次强制 `refresh` 换新票原地续查，恢复不了或非瞬时 4xx 查询被拒时**直接返回带 `task_id` 的失败且保留上游在跑任务不主动 `cancel`**（绝不换号重提）；只有真正轮询超时或连续网络/5xx 瞬时故障超出容忍才做超时取消与对账。
 - **同步模型直接消费提交响应**：`supportsAsyncSubmit: false` 的图像模型提交 `POST /miora/v1/tasks` 时响应就已是 `status:"succeeded"` + 完整 `artifacts`，网关直接消费本次返回，**不会再调一次 `batch-get`**；异步任务（视频等）按上游每次动态返回的 **`next_poll_after_ms`**（夹到 0.5~15s）轮询，且**只用提交它的同一账号**查询。
 - **防重复扣费红线**：提交必须带 `Idempotency-Key`；一旦拿到非空 `task_id`（哪怕状态 `failed`）或提交遇到**超时 / 5xx / 响应解析不出 `task_id`**（上游可能已受理），网关**绝不换号重提、绝不回退旧接口重发**。只有明确在建任务前被拒（401/403/429、额度耗尽、会话失效、模型权限等）才换号，并换新 `Idempotency-Key`。出图总预算默认 `miora_image_timeout_seconds`（默认 180 秒，范围 `0`（恢复默认 180）或 `30..600`，禁止 `1..29` 过小值防掐断同步出图），超时尽力调用 `/tasks/{id}/cancel` 止损。
 - **参数与产物口径**：`params.size` 与 `resolution`/`aspect_ratio` 互斥；尺寸规划会按模型 `sizeConstraint`（如 `minPixels`、`pixelMultiple`）自动调整过小的尺寸、按 `aspectRatioSizes` 换算或尊重 `720P` 这类特殊档位。视频越界 `seconds` / `resolution` / 宽高比在**本地直接 400**（不发上游撞 14407 白打号）。产物 `artifacts[].url` 是**完整直链（约 24h 有效）**，网关不截断；域名白名单已精确放行 `cos.tj-global.qq.com`（不放行整个 `.qq.com`），`response_format:"b64_json"` 与托管出图取 base64 可直接用。
