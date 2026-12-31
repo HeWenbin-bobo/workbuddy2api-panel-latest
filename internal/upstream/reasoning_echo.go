@@ -115,11 +115,21 @@ func EffectiveBodyText(content, reasoning string) string {
 
 // reasoningOf 统一读取思考段字段：上游（Kimi/GLM/MiniMax/MiMo 系与部分中转，见
 // reasoning_mirror.go）既可能写 reasoning_content，也可能只写 reasoning。
-// 两个键同时存在且 reasoning_content 为空串时回落 reasoning；都缺失才返回 false。
+// 规则：**非空** reasoning_content 优先；为空串或缺失时回落非空 reasoning。
+// 两个键同时存在且 reasoning_content 为空串时必须回落 reasoning（否则 Aggregate、
+// messageDeltaState、continueReader 会丢思考段，而 normalizeFrame 又承认 alias，
+// 造成「判有产出但实际输出为空」的分裂）。都缺失才返回 false。
 // 只读不改写原 map，供 Aggregate / StreamHint / messageDeltaState 同源调用。
 func reasoningOf(m map[string]any) (string, bool) {
-	if s, ok := m["reasoning_content"].(string); ok {
+	if s, ok := m["reasoning_content"].(string); ok && s != "" {
 		return s, true
+	}
+	if s, ok := m["reasoning"].(string); ok && s != "" {
+		return s, true
+	}
+	// 两个键都为空/缺失：保留「键存在但为空」的可区分语义（调用方用于判空）。
+	if _, ok := m["reasoning_content"].(string); ok {
+		return "", true
 	}
 	s, ok := m["reasoning"].(string)
 	return s, ok

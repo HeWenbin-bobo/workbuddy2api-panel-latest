@@ -1341,6 +1341,11 @@ func (w *messagesWriter) closeAndStop() error {
 	if w.x.done || w.x.failed {
 		return nil
 	}
+	// 上游以 finish_reason=error 表达本回合失败：发协议 error 事件，不能当普通
+	// end_turn 收尾（否则客户端把失败当成功）。emitError 自己会置 failed+done。
+	if w.x.stop == "error" {
+		return w.emitError("upstream reported finish_reason=error", "api_error")
+	}
 	w.x.done = true
 	if !w.x.started {
 		if err := w.ensureStart(nil); err != nil {

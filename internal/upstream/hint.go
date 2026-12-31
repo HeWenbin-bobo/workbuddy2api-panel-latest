@@ -215,6 +215,12 @@ func FrameKind(payload string) ErrKind {
 	if payload == StreamInterruptedPayload {
 		return ErrNone
 	}
+	// 网关合成的「零产出 error 终态」帧：上游用 finish_reason=error 表达失败（不另发 error 帧），
+	// 本仓在 Aggregate/首帧否决里合成该错误帧交给上层换号。它不是账号过错（上游失败与账号健康
+	// 无关），绝不能被 Classify(400) 归 ErrClient 喂 NoteFailures 连败降权——与断流帧同待遇。
+	if payload == StreamFinishErrorPayload {
+		return ErrNone
+	}
 	if IsModelRateLimit(payload) {
 		return ErrSoftRate
 	}

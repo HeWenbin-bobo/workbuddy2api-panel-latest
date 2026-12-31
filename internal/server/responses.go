@@ -1781,6 +1781,10 @@ func responsesStatusFromFinish(fr string) (string, map[string]any) {
 		return "incomplete", map[string]any{"reason": "max_output_tokens"}
 	case "content_filter":
 		return "incomplete", map[string]any{"reason": "content_filter"}
+	case "error":
+		// 上游以 finish_reason=error 表达本回合失败：绝不能落默认 completed，
+		// 否则客户端把失败当成功收尾。
+		return "failed", nil
 	default:
 		return "completed", nil
 	}
@@ -2224,6 +2228,14 @@ func (w *responsesWriter) emitCompleted() error {
 		})
 	}
 	w.x.completed = true
+	if w.x.status == "failed" {
+		// 上游以 finish_reason=error 表达失败：发 response.failed 而不是 completed。
+		return w.emitFailed(map[string]any{
+			"code":    "upstream_finish_error",
+			"type":    "upstream_error",
+			"message": "upstream reported finish_reason=error",
+		})
+	}
 	typ, status := "response.completed", "completed"
 	if w.x.status == "incomplete" {
 		typ, status = "response.incomplete", "incomplete"

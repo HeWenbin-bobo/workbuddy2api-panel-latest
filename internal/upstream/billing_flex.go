@@ -215,13 +215,50 @@ func (c *Client) fetchCNPackagesAll(a *auth.Auth) ([]cnPackageAccount, error) {
 
 // fetchCNPackagePageRetry 与首页同口径的瞬时错误退避重试（签到安全风控拦截由
 // isTransientBillingErr 排他，不会因套 5xx/429 外壳被误重试）。
+// 只包装网络/HTTP 调用段：JSON 解析错误（200 畸形 JSON）与首页一样不重试。
 func (c *Client) fetchCNPackagePageRetry(a *auth.Auth, body map[string]any, pageNum int) ([]cnPackageAccount, int64, error) {
 	var packs []cnPackageAccount
 	var tc int64
 	err := c.retryBillingTransient(func() error {
 		var e error
-		packs, tc, e = c.fetchCNPackagePage(a, body, pageNum)
+		data, e2 := c.billingMeterJSON(a, c.billingMeterPaths(a), http.MethodPost, bodyWithPage(body, pageNum))
+		if e2 != nil {
+			return e2
+		}
+		packs, tc, e = parseCNPackagePage(data)
 		return e
 	})
 	return packs, tc, err
+}
+
+// bodyWithPage 返回带指定页码的 body 副本（不修改调用方共享的 map）。
+func bodyWithPage(body map[string]any, pageNum int) map[string]any {
+	cp := make(map[string]any, len(body)+2)
+	for k, v := range body {
+		cp[k] = v
+	}
+	cp["PageNumber"] = pageNum
+	cp["PageSize"] = 100
+	return cp
+}
+
+// parseCNPackagePage 解析单页响应（与 fetchCNPackagePage 的解析段同源）。
+func parseCNPackagePage(data json.RawMessage) ([]cnPackageAccount, int64, error) {
+	var resp struct {
+		Response struct {
+			Data struct {
+				Accounts   []cnPackageAccount `json:"Accounts"`
+				TotalCount flexInt            `json:"TotalCount"`
+			} `json:"Data"`
+			TotalCount flexInt `json:"TotalCount"`
+		} `json:"Response"`
+	}
+	if uerr := json.Unmarshal(data, &resp); uerr != nil {
+		return nil, 0, fmt.Errorf("resource parse: %w", uerr)
+	}
+	tc := resp.Response.Data.TotalCount
+	if tc == 0 {
+		tc = resp.Response.TotalCount
+	}
+	return resp.Response.Data.Accounts, int64(tc), nil
 }

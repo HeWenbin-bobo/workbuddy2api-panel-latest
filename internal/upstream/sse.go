@@ -97,6 +97,11 @@ const TruncationFinishReason = "length"
 // 把它折成 response.failed，messages 适配器折成 event: error。
 const StreamInterruptedPayload = `{"error":{"message":"Upstream SSE stream failed: connection closed before completion","type":"upstream_error","code":"upstream_stream_interrupted"}}`
 
+// StreamFinishErrorPayload 网关合成的「上游以 finish_reason=error 报告本回合失败且零产出」
+// 错误帧：与 StreamInterruptedPayload 一样，FrameKind 必须精确识别为 ErrNone（不喂连败、
+// 不触发熔断、不喂 hold401），因为它描述的是上游终态而不是账号过错。
+const StreamFinishErrorPayload = `{"error":{"message":"upstream reported finish_reason=error with no content","type":"upstream_error","code":"upstream_finish_error"}}`
+
 // Aggregate 读取完整 SSE 流，聚合 delta.content 为单个 OpenAI chat.completion 响应。
 // 分片/半行由 bufio.Reader.ReadString 处理；遇到 "data: [DONE]" 结束。
 // tool_calls 以流式 delta 到达（按 index 合并：首片带 id/type/name，后续只带 arguments 片段）。
@@ -411,7 +416,7 @@ func AggregateWithSession(r io.Reader, sess *RedactSession) (map[string]any, err
 	if finishReason == "error" && frameErr == nil && !gotAnyContent && reasoning.Len() == 0 &&
 		refusal.Len() == 0 && len(toolOrder) == 0 {
 		return nil, &StreamFrameError{Code: 0, Message: "upstream reported finish_reason=error with no content",
-			Payload: `{"error":{"message":"upstream reported finish_reason=error with no content","type":"upstream_error","code":"upstream_finish_error"}}`}
+			Payload: StreamFinishErrorPayload}
 	}
 	// 断流如实上报：既没给 finish_reason 也没给 data: [DONE] 就 EOF（上游连接中断），
 	// 此时 finishReason 还是初始默认值 "stop"——直接下发等于告诉客户端「模型正常
@@ -857,6 +862,22 @@ func frameHasClientOutput(obj map[string]any) bool {
 	return false
 }
 
+// hasFinishErrorTerminal 报告本帧是否以 finish_reason="error" 收尾（上游用终态表达
+// 本回合失败，不另发 error 帧）。供首帧否决窗口在零产出时换号。
+func hasFinishErrorTerminal(obj map[string]any) bool {
+	chs, _ := obj["choices"].([]any)
+	for _, ci := range chs {
+		c, _ := ci.(map[string]any)
+		if c == nil {
+			continue
+		}
+		if fr, _ := c["finish_reason"].(string); fr == "error" {
+			return true
+		}
+	}
+	return false
+}
+
 // streamErrorPayload 把内嵌失败帧改写成标准 error 帧：客户端据此看到真实失败，
 // 而不是一个空 chunk。code/message 原样带上，requestId 有则带上（排障靠它对上游工单），
 // 其余字段不编造。
@@ -897,6 +918,9 @@ func withDeltaFromMessage(c, m map[string]any) map[string]any {
 		if r, ok := m["reasoning"].(string); ok && r != "" {
 			d["reasoning_content"] = r
 		}
+	} else if r, ok := reasoningOf(m); ok && r != "" {
+		// canonical 为空串但 alias 非空：以 alias 为准（与 reasoningOf 同源）。
+		d["reasoning_content"] = r
 	}
 	cp := make(map[string]any, len(c)+1)
 	for k, v := range c {
@@ -1640,6 +1664,12 @@ readLoop:
 				if probe != nil {
 					if _, hasErr := probe["error"]; hasErr {
 						return &HeadVetoError{Payload: first}
+					}
+					// 零产出 finish_reason=error：上游用终态表达本回合失败（不另发 error 帧）。
+					// 与「零有效帧」同口径：零字节换号不罚号（HeadVetoError.Payload=""）。
+					// 已有正文时不能否决（会丢内容），交给下面的正常透传与协议适配器。
+					if hasFinishErrorTerminal(probe) && !frameHasClientOutput(probe) {
+						return &HeadVetoError{Payload: ""}
 					}
 					// 流内失败帧（HTTP 200 内嵌顶层 {code,msg}，无 choices；判据同
 					// writeFrame 的 StreamErrorFrame）：首帧即失败同样否决换号——否则

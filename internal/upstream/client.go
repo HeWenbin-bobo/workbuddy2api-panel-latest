@@ -394,7 +394,7 @@ const modelSwitchModelHint = "切换其他模型"
 // 当 UTC+8 墙钟多冷却 8 小时（对照 ithtelab/workbuddy-manager PR #647 0120 补丁；
 // 显式偏移优先解析，无偏移才回落 UTC+8 墙钟，对照 3304711297 #63）。
 const softRateResetPatternCN = `将在 (.+?) 重置`
-const softRateResetPatternEN = `(?i)reset at (\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:?\d{2})?(?:\s*\(?\s*(?:UTC|GMT)\s*[+-]?\s*\d{0,2}(?::?\d{2})?\s*\)?)?)`
+const softRateResetPatternEN = `(?i)reset at (\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?(?:\s*\(?\s*(?:UTC|GMT)\s*[+-]?\s*\d{0,2}(?::?\d{2})?\s*\)?)?)`
 
 // 限流判定正则预编译为包级 var：IsModelRateLimit / ParseRateReset 在每次错误
 // 分类、每个限流 body 上调用，函数体内 MustCompile 是纯浪费；错误风暴（429
@@ -797,7 +797,15 @@ func ParseRateReset(body string) (time.Time, bool) {
 	}
 	if len(m) < 2 {
 		// 无文案：试结构化 resetAt / reset_at / resetAtMs / reset_at_ms（ithtelab #647）。
-		return structuredResetEpoch(body)
+		// **限流上下文门槛**：结构化字段只在本 body 看起来是限流响应时采信——
+		// 任意 JSON 里的 reset_at（如密码重置时间、企业配额表同名字段）不能被当成
+		// 限流恢复时刻，否则 windowprobe 会把普通 400 参数错误判成额度窗口未恢复。
+		// 判据：body 含限流业务码（6004/429/14003/14024 等）或限流文案（rate limit /
+		// 频率限制 / too many requests / 超出频率限制）。
+		if looksLikeRateLimitBody(body) {
+			return structuredResetEpoch(body)
+		}
+		return time.Time{}, false
 	}
 	ts := strings.TrimSpace(m[1])
 	// 显式时区偏移优先（RFC3339 / ISO-8601，含 Z / +08:00 / +0800 / UTC+8 后缀）：按偏移
@@ -826,7 +834,36 @@ var (
 	resetSpaceOffsetRe  = regexp.MustCompile(`\s+([+-]\d{2}:?\d{2})$`)
 	structuredResetKey  = regexp.MustCompile(`(?i)"reset(?:_at|At)(?:_ms|Ms)?"\s*:`)
 	resetFieldMillisMax = time.UnixMilli(4102444800000) // 2100-01-01：结构化 epoch 的合理性上界
+	// reRateLimitCodeAlias 限流业务码的别名键（errorCode/errCode/error_code/code）：
+	// 供 looksLikeRateLimitBody 在结构化 resetAt 前判「本 body 是否限流响应」。
+	reRateLimitCodeAlias = regexp.MustCompile(`(?i)"(?:errorCode|errCode|error_code|code)"\s*:\s*"?(?:6004|14003|14024|429|6000)"?`)
 )
+
+// looksLikeRateLimitBody 报告 body 是否像限流响应（供结构化 resetAt 的采信门槛）：
+// 含限流业务码（6004/14003/14024/429/6000）或限流文案（rate limit / too many requests /
+// 频率限制 / 超出频率限制 / 限流）。非限流 JSON（如密码重置、企业配额同名字段）不应
+// 被当成限流恢复时刻。
+func looksLikeRateLimitBody(body string) bool {
+	if IsModelRateLimit(body) {
+		return true
+	}
+	// errorCode / errCode / error_code 别名（ithtelab #647：部分上游用别名键写业务码）。
+	if reRateLimitCodeAlias.MatchString(body) {
+		return true
+	}
+	lower := strings.ToLower(body)
+	for _, kw := range []string{"rate limit", "too many requests", "频率限制", "超出频率限制", "限流", "rate_limit"} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	// 顶层 HTTP 429 的 body 可能没有 code 字段，只有 msg（如 queue.waiting.title）：
+	// 这类 body 本身没有 resetAt 文案，但可能有结构化 resetAt，需要放行。
+	if strings.Contains(lower, "queue") && (strings.Contains(lower, "waiting") || strings.Contains(lower, "full")) {
+		return true
+	}
+	return false
+}
 
 // structuredResetEpoch 从 body 里提取结构化 resetAt / reset_at / resetAtMs / reset_at_ms
 // 字段（上游部分版本只给字段、不再给固定文案；支持任意嵌套层级与 errorCode 别名同层）。

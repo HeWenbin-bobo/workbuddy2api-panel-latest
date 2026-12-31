@@ -3576,7 +3576,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 			// fd 堆到函数返回才释放（现有流式分支能 defer 是因为它只尝试一次就 return）。
 			cont.Close()
 			if aerr != nil {
-				recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
+				// 失败段按已观测到的 usage/credit 记账（含失败帧携带的 usage），与非流式同口径。
+				credit, hasCredit := stats.Credit()
+				recordAttempt(acct.UID, stats.Usage(), credit, hasCredit, attemptStarted, 0)
 				st.status = http.StatusServiceUnavailable
 				st.outcome = reqlog.OutcomeStreamError
 				lastErr = aerr
@@ -3618,13 +3620,19 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		resp := pseudoResp
 		if !peek.Stream {
+			// 非流式同样包 stats：失败段（StreamFrameError）也要按真实 usage/credit 记账，
+			// 不能记零 delta 让失败段的 prompt/completion/credit 漏账。
+			syncStats := newChatStatsReaderSince(rc, st.start)
 			var aerr error
-			resp, aerr = upstream.AggregateWithSession(rc, chatMeta.Redact)
+			resp, aerr = upstream.AggregateWithSession(syncStats, chatMeta.Redact)
 			rc.Close()
 			if aerr != nil {
 				// A rejected/invalid aggregate is not proof that the cached shape works.
 				h.rescue.forget(rescueKeyOf())
-				recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
+				// 失败段按已观测到的 usage/credit 记账（含失败帧携带的 usage），
+				// 与首帧否决/流式失败段的记账口径一致；无观测时 stats.Usage() 为零 delta。
+				credit, hasCredit := syncStats.Credit()
+				recordAttempt(acct.UID, syncStats.Usage(), credit, hasCredit, attemptStarted, 0)
 				// 调用方先走了（前置 CDN 回源超时、AsyncOpenAI 类客户端 timeout、用户点停止）：
 				// 上游当时还在正常输出，网关也没出错。此前一律记 502 upstream_parse，把别人掐断
 				// 报成上游故障——线上一天 11 次，全部恰好 total=15.0s、tok=-、do=1~3s（上游头已回、
