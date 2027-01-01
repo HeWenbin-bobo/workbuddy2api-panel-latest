@@ -10,10 +10,13 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -68,6 +71,14 @@ func (h *Handler) withDualAuth(next http.HandlerFunc) http.HandlerFunc {
 }
 
 func (h *Handler) messages(w http.ResponseWriter, r *http.Request) {
+	release, retry, ok := h.inboundRejection()
+	if !ok {
+		// 外层入口已能确定协议：不得把 OpenAI 信封写给 Anthropic SDK。
+		w.Header().Set("Retry-After", strconv.Itoa(retry))
+		writeAnthropicError(w, http.StatusTooManyRequests, "rate_limit_error", "chat request rate limited; retry after "+strconv.Itoa(retry)+"s")
+		return
+	}
+	defer release()
 	body, berr := h.readBody(w, r)
 	if berr != nil {
 		h.writeBodyError(w, berr, true)
@@ -82,7 +93,12 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request) {
 	// 注入失败不改语义：searchAugment 返回 nil body 时按普通对话继续。
 	var prelude []any
 	if len(srv) > 0 {
-		if augmented, blocks := h.searchAugment(r.Context(), chat, srv[0]); augmented != nil {
+		augmented, blocks, aerr := h.searchAugment(r.Context(), chat, srv[0])
+		if errors.Is(aerr, errModelNotAllowed) {
+			writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", "model is not allowed by gateway policy")
+			return
+		}
+		if augmented != nil {
 			chat, prelude = augmented, blocks
 		}
 	}
@@ -90,7 +106,7 @@ func (h *Handler) messages(w http.ResponseWriter, r *http.Request) {
 		Stream bool `json:"stream"`
 	}
 	_ = json.Unmarshal(chat, &peek)
-	r2 := r.Clone(r.Context())
+	r2 := r.Clone(context.WithValue(r.Context(), inboundChatAdmittedKey{}, true))
 	r2.Body = io.NopCloser(bytes.NewReader(chat))
 	r2.ContentLength = int64(len(chat))
 	rw := &messagesWriter{ResponseWriter: w, stream: peek.Stream, prelude: prelude}

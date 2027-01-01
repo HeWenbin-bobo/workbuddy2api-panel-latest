@@ -881,6 +881,7 @@ func main() {
 		Tasks:            sch,
 		Audit:            auditLog,
 		BudgetLimit:      cfg.Budget.DailyCreditLimit,
+		InboundChatLimit: cfg.InboundChatLimit,
 		BurstCreditLimit: cfg.Budget.BurstCreditLimit,
 		CacheLowRate:     cfg.Budget.CacheLowRate,
 		// 入站请求体 OOM 护栏 + 11140 连坐暂停（两处都只在启动时读，改完需重启）。
@@ -1583,6 +1584,7 @@ func saveConfig(raw []byte, path string, live *livecfg.Holder, p *pool.Pool, up 
 	}
 	if gw != nil {
 		gw.SetBudgetLimit(newCfg.Budget.DailyCreditLimit)
+		gw.SetInboundChatLimit(newCfg.InboundChatLimit)
 		gw.SetBudgetGuards(newCfg.Budget.BurstCreditLimit, newCfg.Budget.CacheLowRate)
 		// 两道域级连坐闸的开关与 11140 时长：保存后热生效（不必重启）。
 		gw.SetHolds(derefBool(newCfg.Upstream.AuthHoldEnabled, true),

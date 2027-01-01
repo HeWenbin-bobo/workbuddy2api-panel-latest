@@ -2521,6 +2521,17 @@ details.box > summary.box-sum .note { color: var(--ink-3); font-size: 12px; }
                 <input name="breaker_threshold" type="number" min="1" placeholder="3"></label>
             </div>
             <div class="grid3">
+              <label class="fld"><span class="lb">入站 chat 每分钟请求数</span>
+                <input name="inbound_per_min" type="number" min="0" placeholder="0 = 不限速（默认）">
+                <span class="hint">整个网关的令牌桶速率；0 关闭。保存即热生效</span></label>
+              <label class="fld"><span class="lb">入站速率突发容量</span>
+                <input name="inbound_burst" type="number" min="0" placeholder="0 = 跟随每分钟额度">
+                <span class="hint">允许短时突发的令牌数，不是并发数</span></label>
+              <label class="fld"><span class="lb">入站 chat 最大并发</span>
+                <input name="inbound_max_concurrent" type="number" min="0" placeholder="0 = 不限（默认）">
+                <span class="hint">作用于所有下游请求，与单账号在途上限互补；超限回 429 + Retry-After</span></label>
+            </div>
+            <div class="grid3">
               <label class="fld"><span class="lb">账号出站最小间隔</span>
                 <input name="min_dispatch_interval" placeholder="0">
                 <span class="hint">同一账号两次出站至少相隔这么久；0 = 关闭（默认）</span></label>

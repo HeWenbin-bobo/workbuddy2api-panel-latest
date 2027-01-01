@@ -76,22 +76,26 @@ var errNoImageData = errors.New("出图回执里没有图片")
 
 // imageAugment 探测 → 出图 → 注入。返回 nil body 表示没有可交付的内容（探测失败、
 // 模型没打算出图），调用方按普通对话继续；items 是补进回程 output 的输出项。
-func (h *Handler) imageAugment(ctx context.Context, chat []byte) ([]byte, []any) {
+func (h *Handler) imageAugment(ctx context.Context, chat []byte) ([]byte, []any, error) {
 	var obj map[string]any
 	if err := json.Unmarshal(chat, &obj); err != nil {
-		return nil, nil
+		return nil, nil, nil
 	}
+	originalModel, hasOriginalModel := obj["model"].(string)
 	msgs, _ := obj["messages"].([]any)
 	if len(msgs) == 0 {
-		return nil, nil
+		return nil, nil, nil
+	}
+	if _, _, ok := h.resolveHostedModel(obj); !ok {
+		return nil, nil, errModelNotAllowed
 	}
 	calls, _, _, _, err := h.hostedProbe(ctx, obj, msgs, imageToolName)
 	if err != nil {
 		log.Printf("WARN: [responses] image_generation 探测失败，降级为普通对话: %v", err)
-		return nil, nil
+		return nil, nil, nil
 	}
 	if len(calls) == 0 {
-		return nil, nil // 模型判断这轮不需要出图
+		return nil, nil, nil // 模型判断这轮不需要出图
 	}
 	var items []any
 	var notes []string
@@ -117,15 +121,19 @@ func (h *Handler) imageAugment(ctx context.Context, chat []byte) ([]byte, []any)
 	for k, v := range obj {
 		out[k] = v
 	}
+	out["model"] = originalModel
+	if !hasOriginalModel {
+		delete(out, "model")
+	}
 	out["messages"] = append(append([]any{}, msgs...), map[string]any{
 		"role":    "user",
 		"content": imageToolContext(notes, len(items)),
 	})
 	b, err := json.Marshal(out)
 	if err != nil {
-		return nil, nil
+		return nil, nil, nil
 	}
-	return b, items
+	return b, items, nil
 }
 
 // imageToolContext 注入给模型的说明：图已经由客户端直接显示，别再用文字/base64 复述。

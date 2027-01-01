@@ -31,9 +31,12 @@ import (
 	"strings"
 
 	"github.com/misakano7545/workbuddy2api-panel/internal/logfmt"
+	"github.com/misakano7545/workbuddy2api-panel/internal/ratelimit"
 	"github.com/misakano7545/workbuddy2api-panel/internal/session"
 	"github.com/misakano7545/workbuddy2api-panel/internal/upstream"
 )
+
+var errModelNotAllowed = errors.New("model_not_allowed")
 
 const (
 	// webSearchToolName 官方服务端工具的固定名（客户端声明里也用它）。
@@ -76,19 +79,24 @@ func toolProbeFunction(name string) map[string]any {
 // searchAugment 探测→检索→注入。返回 nil body 表示没有可注入的内容（探测失败、模型没用
 // 搜索、检索全部失败），调用方按普通对话继续；prelude 是给 Anthropic 客户端回报的
 // server_tool_use / web_search_tool_result 块（Responses 侧暂不合成等价 output item）。
-func (h *Handler) searchAugment(ctx context.Context, chat []byte, tool serverSearchTool) ([]byte, []any) {
+// searchAugment 探测→检索→注入。err 用于政策拒绝，调用方不得降级成普通对话继续。
+func (h *Handler) searchAugment(ctx context.Context, chat []byte, tool serverSearchTool) ([]byte, []any, error) {
 	// features.hosted_web_search_enabled=false：客户端声明了托管 web_search 也不探测/
 	// 不检索/不注入，直接按普通对话跑（探测轮每轮多打一次上游，issue #396）。
 	if h.loadLive().WebSearchOff {
-		return nil, nil
+		return nil, nil, nil
 	}
 	var obj map[string]any
 	if err := json.Unmarshal(chat, &obj); err != nil {
-		return nil, nil
+		return nil, nil, nil
 	}
+	originalModel, hasOriginalModel := obj["model"].(string)
 	msgs, _ := obj["messages"].([]any)
 	if len(msgs) == 0 {
-		return nil, nil
+		return nil, nil, nil
+	}
+	if _, _, ok := h.resolveHostedModel(obj); !ok {
+		return nil, nil, errModelNotAllowed
 	}
 	limit := tool.MaxUses
 	if limit <= 0 || limit > webSearchMaxUses {
@@ -101,7 +109,7 @@ func (h *Handler) searchAugment(ctx context.Context, chat []byte, tool serverSea
 		calls, next, realm, bare, err := h.hostedProbe(ctx, obj, probeMsgs, tool.Name)
 		if err != nil {
 			log.Printf("WARN: [messages] web_search 探测失败，降级为普通对话: %v", err)
-			return nil, nil
+			return nil, nil, nil
 		}
 		if len(calls) == 0 {
 			break // 模型自己决定不搜了
@@ -125,11 +133,16 @@ func (h *Handler) searchAugment(ctx context.Context, chat []byte, tool serverSea
 		}
 	}
 	if len(items) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 	out := map[string]any{}
 	for k, v := range obj {
 		out[k] = v
+	}
+	// realm:bare 只是辅助执行的批准目标；主请求仍按客户端原名走 alias/modelEcho。
+	out["model"] = originalModel
+	if !hasOriginalModel {
+		delete(out, "model")
 	}
 	out["messages"] = append(append([]any{}, msgs...), map[string]any{
 		"role":    "user",
@@ -137,9 +150,61 @@ func (h *Handler) searchAugment(ctx context.Context, chat []byte, tool serverSea
 	})
 	b, err := json.Marshal(out)
 	if err != nil {
-		return nil, nil
+		return nil, nil, nil
 	}
-	return b, searchPrelude(tool.Name, done)
+	return b, searchPrelude(tool.Name, done), nil
+}
+
+// resolveHostedModel 在主请求政策之前解析一次托管工具允许使用的模型。
+// alias/routes 已给出目标时不再套 bare_realm；输出模型带域前缀供后续各轮共用。
+func (h *Handler) resolveHostedModel(obj map[string]any) (string, string, bool) {
+	model := strings.TrimSpace(asString(obj["model"]))
+	if model == "" {
+		model = "auto"
+	}
+	realm, bare := resolveModel(model)
+	bareFromClient := bare == model
+	routed, aliased := false, false
+	if bareFromClient && bare != "auto" {
+		if target, ok := h.routeModelTarget(bare); ok && target != "" {
+			realm, bare = resolveModel(target)
+			routed = true
+		}
+	}
+	if !routed {
+		if target, ok := h.modelAlias(realm, bare); ok && target != "" {
+			realm, bare = resolveModel(target)
+			aliased = true
+		}
+	}
+	if bareFromClient && !routed && !aliased {
+		realm = h.bareRealmRoute(bare)
+	}
+	if bare == "" || !h.allowedModel(realm, bare) || h.hiddenModel(realm, bare) || h.cfg.Upstream.ModelGone(realm, bare) {
+		return "", "", false
+	}
+	if tr := h.cfg.ModelLimits; tr != nil {
+		for hop := 0; hop <= modelLimitDegradeHops; hop++ {
+			d := tr.Decide(realm, bare)
+			if d.Action == ratelimit.ActionHold {
+				return "", "", false
+			}
+			if d.Action != ratelimit.ActionDegrade {
+				break
+			}
+			_, target := resolveModel(d.Target)
+			if target == "" || explicitCrossRealm(d.Target, realm) || target == bare ||
+				!h.allowedModel(realm, target) || h.hiddenModel(realm, target) || h.cfg.Upstream.ModelGone(realm, target) {
+				return "", "", false
+			}
+			bare = target
+		}
+		if tr.Decide(realm, bare).Action != "" {
+			return "", "", false
+		}
+	}
+	obj["model"] = realm + ":" + bare
+	return realm, bare, true
 }
 
 // probeFunctionDescription 探测工具的描述：两种托管工具各一句，模型才知道该写什么参数。
@@ -157,12 +222,8 @@ func probeFunctionDescription(name string) string {
 // 取回它对本工具的调用（web_search / image_generation 共用）。err 非 nil 表示探测失败，
 // 调用方降级为普通对话；calls 为空表示模型这一轮没打算用该工具。
 func (h *Handler) hostedProbe(ctx context.Context, obj map[string]any, msgs []any, toolName string) (calls []searchCall, probeMsgs []any, realm, bare string, err error) {
-	// realm 前缀是网关侧路由协议：出站与选号一律用裸模型名（与 chat 路径同一口径，
-	// 否则上游对带前缀的名字回 11102「model ... service info not found」）。
+	// 调用方先把 model 解析为批准的 [realm:]model；辅助调用只在该域内执行。
 	realm, bare = resolveModel(asString(obj["model"]))
-	if realm != "global" {
-		realm = "cn"
-	}
 	tools, _ := obj["tools"].([]any)
 	probeTools := append(append([]any{}, tools...), toolProbeFunction(toolName))
 	probe := map[string]any{"model": bare, "messages": msgs, "tools": probeTools, "stream": false}
@@ -175,11 +236,21 @@ func (h *Handler) hostedProbe(ctx context.Context, obj map[string]any, msgs []an
 	if err != nil {
 		return nil, nil, realm, bare, err
 	}
-	msg, err := h.probeOnce(ctx, realm, bare, pb)
+	msg, usedRealm, err := h.probeOnce(ctx, []string{realm}, bare, pb)
 	if err != nil {
 		return nil, nil, realm, bare, err
 	}
-	return toolCalls(msg, toolName), append(append([]any{}, msgs...), msg), realm, bare, nil
+	return toolCalls(msg, toolName), append(append([]any{}, msgs...), msg), usedRealm, bare, nil
+}
+
+func auxiliaryRealms(original, realm string) []string {
+	if strings.HasPrefix(original, "cn:") || strings.HasPrefix(original, "global:") {
+		return []string{realm}
+	}
+	if realm == "global" {
+		return []string{"global", "cn"}
+	}
+	return []string{"cn", "global"}
 }
 
 // toolResultMsg 探测轮里的一条工具结果（回填给模型看的那一半）。
@@ -299,50 +370,54 @@ func anySlice(v any) []any {
 
 // probeOnce 一次非流式探测（托管工具探测轮共用）：上游只认流式，故按 SSE 聚合成整条响应后取
 // choices[0].message（与 /v1/chat/completions 的 stream:false 同径）。
-func (h *Handler) probeOnce(ctx context.Context, realm, model string, body []byte) (map[string]any, error) {
+func (h *Handler) probeOnce(ctx context.Context, realms []string, model string, body []byte) (map[string]any, string, error) {
 	tried := map[string]bool{}
 	var lastErr error
-	for i := 0; i < webSearchPickTries; i++ {
-		a := h.cfg.Pool.PickExcludingForRealm(tried, model, realm)
-		if a == nil {
-			break
-		}
-		tried[a.UID] = true
-		// AgentType=auxiliary：web_search 工具的内部探测调用（非用户主对话）。
-		// 每次探测单独建脱敏会话：出站替换与聚合还原只在这轮探测内配对。
-		sess := upstream.NewRedactSession()
-		rc, _, _, err := h.cfg.Upstream.ChatStreamContext(ctx, a, body, "", upstream.ChatMeta{AgentType: upstream.AgentTypeAuxiliary, Redact: sess}, nil)
-		if err != nil {
-			lastErr = err
-			var ue *upstream.Error
-			if errors.As(err, &ue) {
-				h.applyErrorPolicy(a.UID, ue.Kind, ue.RawBody(), model, ue)
-				if h.noteRestriction(a, ue.Kind, ue.RawBody()) {
-					return nil, ue // 11140 就地停手，不再探测下一个号
-				}
-				// 请求级错误（11129 工具定义不合规、11128 内容拦截等）错在探测体本身，换号必然
-				// 同样被拒：再试两个号只是多打两次上游、多记两笔渠道拦截。
-				if _, ok := requestErrorCodes[ue.Kind]; ok {
-					break
-				}
+	attempts := 0
+	for _, realm := range realms {
+		for attempts < webSearchPickTries {
+			attempts++
+			a := h.cfg.Pool.PickExcludingForRealm(tried, model, realm)
+			if a == nil {
+				break
 			}
-			continue
+			tried[a.UID] = true
+			// AgentType=auxiliary：web_search 工具的内部探测调用（非用户主对话）。
+			// 每次探测单独建脱敏会话：出站替换与聚合还原只在这轮探测内配对。
+			sess := upstream.NewRedactSession()
+			rc, _, _, err := h.cfg.Upstream.ChatStreamContext(ctx, a, body, "", upstream.ChatMeta{AgentType: upstream.AgentTypeAuxiliary, Redact: sess}, nil)
+			if err != nil {
+				lastErr = err
+				var ue *upstream.Error
+				if errors.As(err, &ue) {
+					h.applyErrorPolicy(a.UID, ue.Kind, ue.RawBody(), model, ue)
+					if h.noteRestriction(a, ue.Kind, ue.RawBody()) {
+						return nil, realm, ue // 11140 就地停手，不再探测下一个号
+					}
+					// 请求级错误（11129 工具定义不合规、11128 内容拦截等）错在探测体本身，换号必然
+					// 同样被拒：再试两个号只是多打两次上游、多记两笔渠道拦截。
+					if _, ok := requestErrorCodes[ue.Kind]; ok {
+						return nil, realm, ue
+					}
+				}
+				continue
+			}
+			obj, aerr := upstream.AggregateWithSession(rc, sess)
+			_ = rc.Close()
+			if aerr != nil {
+				lastErr = aerr
+				continue
+			}
+			if m := firstChoiceMessage(obj); m != nil {
+				return m, realm, nil
+			}
+			lastErr = errors.New("上游响应无 choices[0].message")
 		}
-		obj, aerr := upstream.AggregateWithSession(rc, sess)
-		_ = rc.Close()
-		if aerr != nil {
-			lastErr = aerr
-			continue
-		}
-		if m := firstChoiceMessage(obj); m != nil {
-			return m, nil
-		}
-		lastErr = errors.New("上游响应无 choices[0].message")
 	}
 	if lastErr == nil {
-		lastErr = fmt.Errorf("没有可用的 %s 账号", realm)
+		lastErr = fmt.Errorf("没有可用的 %s 账号", strings.Join(realms, "/"))
 	}
-	return nil, lastErr
+	return nil, "", lastErr
 }
 
 func firstChoiceMessage(obj map[string]any) map[string]any {
@@ -368,7 +443,8 @@ func (h *Handler) searchText(ctx context.Context, realm, model, query string) (s
 		if err != nil {
 			var ue *upstream.Error
 			if errors.As(err, &ue) {
-				h.applyErrorPolicy(a.UID, ue.Kind, ue.RawBody(), model, ue)
+				// 检索接口没有 chat 模型冷却维度：429 等失败不能误写成该模型额度耗尽。
+				h.applyErrorPolicy(a.UID, ue.Kind, ue.RawBody(), "", ue)
 				if h.noteRestriction(a, ue.Kind, ue.RawBody()) {
 					return "", nil, false // 11140 就地停手，不再换号检索
 				}

@@ -40,6 +40,9 @@ type Config struct {
 	// [::1]:53，所有域名解析直接失败；本地 DNS 被污染时也可借此直连可信解析器。
 	DNSServers []string `json:"dns_servers,omitempty"`
 
+	// InboundChatLimit 可选入站 chat 限流；全零关闭，与账号池在途闸互补。
+	InboundChatLimit server.InboundChatLimitConfig `json:"inbound_chat_limit,omitempty"`
+
 	Panel struct {
 		// Path 面板对外访问路径（x-ui 风格隐藏入口）：只改外层挂载前缀，面板内部
 		// 路由仍是 /panel/*。缺省 "/panel"；改了需重启。鉴权不变，隐藏不等于凭据。
@@ -2352,6 +2355,12 @@ func (c *Config) normalize() error {
 	}
 	if c.Budget.DailyCreditLimit < 0 {
 		return fmt.Errorf("budget.daily_credit_limit: %v 不得为负；0 = 不限", c.Budget.DailyCreditLimit)
+	}
+	if c.InboundChatLimit.PerMin < 0 || c.InboundChatLimit.Burst < 0 || c.InboundChatLimit.MaxConcurrent < 0 {
+		return fmt.Errorf("inbound_chat_limit: per_min / burst / max_concurrent 不得为负；0 = 关闭")
+	}
+	if c.InboundChatLimit.PerMin <= 0 && c.InboundChatLimit.Burst > 0 {
+		return fmt.Errorf("inbound_chat_limit.burst: 必须同时设置 per_min > 0；单独 burst 不限速")
 	}
 	if c.Budget.BurstCreditLimit < 0 {
 		return fmt.Errorf("budget.burst_credit_limit: %v 不得为负；0 = 关闭", c.Budget.BurstCreditLimit)

@@ -1,10 +1,13 @@
 package upstream
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -55,6 +58,17 @@ func TestRefreshDeadPhrasesOnlyInRefreshEndpoint(t *testing.T) {
 	var ue2 *Error
 	if errors.As(err2, &ue2) && ue2.Kind == ErrSessionDead {
 		t.Fatalf("429 频控外壳不得判为 ErrSessionDead")
+	}
+}
+
+func TestEdgeResetErrorIncludesClosedNetworkAndRejectsCancellation(t *testing.T) {
+	for _, err := range []error{net.ErrClosed, io.ErrClosedPipe, io.ErrUnexpectedEOF} {
+		if !isEdgeResetTransportErr(err) {
+			t.Fatalf("closed/EOF transport error must be eligible for the bounded probe: %v", err)
+		}
+	}
+	if isEdgeResetTransportErr(context.Canceled) || isEdgeResetTransportErr(context.DeadlineExceeded) {
+		t.Fatal("caller cancellation and timeout must not trigger billing probes")
 	}
 }
 

@@ -128,6 +128,8 @@ type Config struct {
 	Audit *AuditLog
 	// BudgetLimit <=0 不拦。按 CST 日累计观测到的 credit。
 	BudgetLimit float64
+	// InboundChatLimit 默认关闭的入站 chat 限流，不替代账号池 max_in_flight。
+	InboundChatLimit InboundChatLimitConfig
 	// BurstCreditLimit <=0 不拦：5 分钟窗口内累计 credit 达此值即拒（issue #229）。
 	BurstCreditLimit float64
 	// CacheLowRate <=0 不拦：连续 5 轮命中率低于此百分比即冷却 60s（issue #229）。
@@ -323,6 +325,8 @@ type Handler struct {
 	gw401 gateway401Gate
 	// restrict 11140 风控连坐保护（restrict.go）：同一域、同一窗口内多个账号被限制就暂停该域派发。
 	restrict restrictionGate
+	// inboundLimiter 保存即替换；nil 表示默认关闭，热更不遗留旧闸。
+	inboundLimiter atomic.Pointer[inboundChatLimiter]
 	// hold401 网关 401 失效潮的分域连坐暂停（hold401.go）：token 被批量作废时暂停该域派发。
 	hold401 hold401Gate
 	// holdCfg 两道域级连坐闸的开关与时长（面板可改、保存后热生效，原子读）。
@@ -377,6 +381,7 @@ func NewHandler(cfg Config) *Handler {
 		respStore:    newResponsesStore(),
 	}
 	h.budget.setGuards(cfg.BurstCreditLimit, cfg.CacheLowRate)
+	h.SetInboundChatLimit(cfg.InboundChatLimit)
 	// 域级派发闸在选号处统一拦截（pick / PickByUID 系列）。main.go 启动时也会用同一个
 	// gw.HoldsActive 方法值覆盖赋值一次（幂等）；收进 NewHandler 保证嵌入方与裸测试不漏接线。
 	if cfg.Pool != nil {
@@ -1482,6 +1487,13 @@ type budgetAdmittedKey struct{}
 // 模型锁、请求记录里本来就另有各存的字段，不属于 model_eff 的职责。
 
 func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+	if admitted, _ := r.Context().Value(inboundChatAdmittedKey{}).(bool); !admitted {
+		if release, ok := h.admitInboundChat(w); !ok {
+			return
+		} else {
+			defer release()
+		}
+	}
 	if admitted, _ := r.Context().Value(budgetAdmittedKey{}).(bool); !admitted && !h.admitBudget(w) {
 		return
 	}
@@ -2746,6 +2758,34 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// assistant（aftertools.go），不必每条都先吃一次 400 再重试。
 		body = upstream.ReplyAfterToolsIfKnown(bareModel, body)
 		rc, status, respBody, terr := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, body, clientIP, chatMeta, &hopTiming)
+		// 只按上游明确给出的 messages[i].content[j] 删除坏图块；索引不明确时保留原 400，
+		// 绝不猜删第一张好图。同号重试不耗换号预算，也不罚号。
+		var resendAborted bool
+		for retry := 0; retry < badImageRetryMax && status == http.StatusBadRequest; retry++ {
+			var imageErr *upstream.Error
+			if !errors.As(terr, &imageErr) || len(imageErr.RepairBody) == 0 {
+				break
+			}
+			if rc != nil {
+				_ = rc.Close()
+				rc = nil
+			}
+			recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)
+			body = imageErr.RepairBody
+			// 成功依赖删除图片，不能给旧 rescueKey 证明原 rescueSteps 也已生效。
+			rescueSteps = nil
+			rescueRemembered = false
+			rescueInvalidated = true
+			rescueKeyValue = rescueKey(body, realm, rescueModel, h.cfg.PromptMode, h.cfg.PromptText)
+			log.Printf("WARN: [server] chat acct=%s model=%s: strip indexed unsupported image and retry same account",
+				logfmt.Label(acct.UID, acct.NicknameValue()), bareModel)
+			if !sleepCtx(r.Context(), badImageRetryWait) {
+				resendAborted = true
+				break
+			}
+			attemptStarted = time.Now()
+			rc, status, respBody, terr = h.cfg.Upstream.ChatStreamContext(r.Context(), acct, body, clientIP, chatMeta, &hopTiming)
+		}
 		// 11-128 / 11128「请求被拦截，请重新发送」：上游渠道校验的**建议重发**暂停，
 		// 不是对报文本身的判决。同一账号、同一 body 重发最多 advisoryResendMax 次
 		// （400ms、800ms 退避）；其它 4xx 一次都不重试。
@@ -2755,7 +2795,6 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// 等于把健康号踢出池子却没有真正重试过一次。
 		// 为什么用同账号：上游判定不在账号；同号重发才能保住前缀缓存（同号 97–99%
 		// vs 换号 0–12%），也与上游「同一 credential 重发」的实现一致。
-		resendAborted := false
 		for resend := 0; resend < advisoryResendMax && isAdvisoryResponse(status, respBody); resend++ {
 			// 每次被拦都是一次真实上游尝试：st.attempts / 用量视图里的重试放大要可见。
 			recordAttempt(acct.UID, pool.TokenUsageDelta{}, 0, false, attemptStarted, 0)

@@ -18,4 +18,19 @@ func TestBudgetAndJitterRejectBadValues(t *testing.T) {
 	if err := c.normalize(); err == nil {
 		t.Fatal("alerting without webhook should fail")
 	}
+	c = Default()
+	c.InboundChatLimit.PerMin = -1
+	if err := c.normalize(); err == nil {
+		t.Fatal("negative inbound rate should fail")
+	}
+	c = Default()
+	c.InboundChatLimit.Burst = 1
+	if err := c.normalize(); err == nil {
+		t.Fatal("burst without a rate must fail instead of pretending to limit")
+	}
+	c = Default()
+	c.InboundChatLimit.MaxConcurrent = 1
+	if err := c.normalize(); err != nil {
+		t.Fatalf("concurrency-only limit should be valid: %v", err)
+	}
 }

@@ -104,7 +104,18 @@ func (c *Client) GlobalModelsSnapshot() []string {
 	}
 	c.globalModels.Lock()
 	defer c.globalModels.Unlock()
-	return c.globalModels.names
+	return append([]string(nil), c.globalModels.names...)
+}
+
+// SeedGlobalModelsSnapshot 给测试或嵌入方注入已确认目录，不触发上游探测。
+// 生产目录仍由 FetchGlobalModelsAny 负责；空列表只清空名称，不伪造静态兜底。
+func (c *Client) SeedGlobalModelsSnapshot(names []string) {
+	if c == nil {
+		return
+	}
+	c.globalModels.Lock()
+	defer c.globalModels.Unlock()
+	c.globalModels.names = append([]string(nil), names...)
 }
 
 // InvalidateGlobalModelsCache 清空 global 目录探测缓存（names/infos/成功与失败时间戳），

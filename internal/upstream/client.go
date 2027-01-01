@@ -126,6 +126,9 @@ type Error struct {
 	// 「业务码 + 文案」联合判据读取，不参与 Error() 打印——Msg 是格式化并截断到
 	// 160~200 字符的摘要，拿它跑 has11140/IsAccountRestriction 会因截断或缺 JSON code 漏判。
 	Raw string
+	// RepairBody 只用于精确可修的请求级错误：按实际出站索引删除坏图块后的候选 body。
+	// 不含新凭据，也不代表必须重试；handler 负责次数预算与同号重试。
+	RepairBody []byte
 }
 
 // RawBody 返回用于判据的原始响应体；构造点未填 Raw 时回落 Msg。
@@ -2593,9 +2596,11 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 		timing.RequestedEffort = requested // 客户端原始档位（未携带 → 空）
 		timing.Effort = effort             // 生效档位（可能被降级；空 = 未参与降级）
 	}
-	if c.globalOn(a) {
-		prepared = ensureConsoleSystem(prepared)
-	}
+		if c.globalOn(a) {
+			prepared = ensureConsoleSystem(prepared)
+		}
+		// 所有会改变 messages 下标的出站步骤都已结束；上游错误索引只对这份 body 有效。
+		outboundForErrors := prepared
 	// reqCtx 的 cancel 在每个出口显式调用（Do 失败 / ≥400 / 成功分支移交 monitorBody），
 	// 循环本身各分支必 return——无循环尾兜底代码（此前外层 var cancel 从未赋值 +
 	// 尾部不可达 cancel() 是潜伏 nil-panic，已删；chatPaths 恒非空由构造保证）。
@@ -2759,6 +2764,18 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
 				}
 				ue := &Error{Kind: kind, Status: resp.StatusCode, Msg: truncate(string(raw), 200), Raw: string(raw),
 					Bare500: kind == ErrServer && resp.StatusCode == http.StatusInternalServerError && !HasAnyBusinessCode(string(raw))}
+				if kind == ErrBadParams && resp.StatusCode == http.StatusBadRequest {
+					if fixed, ok := StripBadImagePart(outboundForErrors, string(raw)); ok {
+						// 返回按实际出站索引修好的候选 body；是否重试由 handler 按预算决定。
+						// 只解析一次，后续 prepareBody 仍走同一套归一与配对规则。
+						var obj map[string]any
+						if json.Unmarshal(fixed, &obj) == nil {
+							if b, e := marshalJSONNoEscape(obj); e == nil {
+								ue.RepairBody = b
+							}
+						}
+					}
+				}
 				if d, ok := ParseRetryAfter(resp.Header); ok {
 					ue.RetryAfter = d
 				} else if kind == ErrUpstreamBusy {

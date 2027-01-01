@@ -169,6 +169,22 @@ func (h *Handler) routedModelEntries(listed []map[string]any) []map[string]any {
 func (h *Handler) bareRealmRoute(bare string) string {
 	pref := strings.ToLower(strings.TrimSpace(h.loadLive().BareRealm))
 	if pref != "global" && pref != "auto" {
+		// 只兜住真正的 global-only 部署：CN 仍有账号时，冷却/在途饱和属于既有
+		// 等待与退避语义，不能借道另一域改变站点、价格或会话粘性。
+		if h.cfg.GlobalEnabled && h.allowedModel("cn", bare) && !h.hiddenModel("cn", bare) && len(h.cfg.Pool.AvailableUIDsForRealm("cn")) == 0 &&
+			!h.HoldsActive("global") && h.allowedModel("global", bare) && !h.hiddenModel("global", bare) && !h.cfg.Upstream.ModelGone("global", bare) {
+			if h.cfg.Pool.PickExcludingForRealm(map[string]bool{}, bare, "global") != nil {
+				names := h.cfg.Upstream.GlobalModelsSnapshot()
+				if len(names) == 0 {
+					names, _ = h.fetchGlobalModels()
+				}
+				for _, name := range names {
+					if name == bare {
+						return "global"
+					}
+				}
+			}
+		}
 		return "cn"
 	}
 	if !h.cfg.GlobalEnabled {

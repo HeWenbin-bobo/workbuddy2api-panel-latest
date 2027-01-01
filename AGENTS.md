@@ -19,7 +19,7 @@
 | 验证 / 起服务 / 跑测试 / 浏览器冒烟 / 远端部署 | `references/AGENTS-verification.md`（Docker、node、GOPROXY、Playwright/agent-browser 的具体命令与坑） |
 | 查某轮改了什么 / 验收数字 / 参考仓巡查结论 | `references/AGENTS-progress.md`（进度记录，最新轮在最前） |
 
-> **当前基线**：Go 1.26.12（`wb-gonode:1.26`），全部包跑 `go build ./...` + `go test ./...`（2026-12-31 上游 issue/参考仓多智能体融合与借鉴批次④收尾实测：**732** 个 `*_test.go`、**34** 个测试目录、**1071** 个跟踪文件（本批次新增 12 个测试文件）、**92** 个 `TestAppJS*`；以后写新文件后按 `git ls-files '*_test.go' | wc -l` 与 `git ls-files '*_test.go' | xargs -n1 dirname | sort -u | wc -l` 更新，别沿用过时数字）。执行事实以当前代码为准；历史记录用于追溯，不用旧结果替代本轮验收。
+> **当前基线**：Go 1.26.12（`wb-gonode:1.26`），全部包跑 `go build ./...` + `go test ./...`（2027-01-01 上游 issue/参考仓融合批次⑤：**734** 个 `*_test.go`、**34** 个测试目录、**1075** 个跟踪文件（本批次新增 4 个 Go 文件，其中 2 个测试文件）、**92** 个 `TestAppJS*`；以后写新文件后按 `git ls-files '*_test.go' | wc -l` 与 `git ls-files '*_test.go' | xargs -n1 dirname | sort -u | wc -l` 更新，别沿用过时数字）。执行事实以当前代码为准；历史记录用于追溯，不用旧结果替代本轮验收。
 
 ## 参考资料（references/）
 
@@ -29,7 +29,7 @@
 |---|---|---|
 | `references/AGENTS-structure.md` | 项目结构速查（命令入口 / 核心包 / 脚本与 CI）、文件分类与仓库整洁、账号文件命名约定 | 找目录、判断文件该放哪、改账号文件命名 |
 | `references/AGENTS-verification.md` | 验证与验收（Docker 测试、起真实二进制冒烟、浏览器 E2E、协议验收、远端部署与 QwenPaw 通道） | 跑测试、起服务、做浏览器冒烟、远端部署 |
-| `references/AGENTS-pitfalls.md` | 踩过的坑 1–78（编号稳定，不重排，新增从 79 起） | 排查 / 回写历史缺陷教训 |
+| `references/AGENTS-pitfalls.md` | 踩过的坑 1–81（编号稳定，不重排，新增从 82 起） | 排查 / 回写历史缺陷教训 |
 | `references/AGENTS-progress.md` | 进度记录（各轮改动 / 合并 / 验收记录，最新轮在最前） | 追溯某轮改了什么、验收数字、参考仓巡查结论 |
 
 > 这些文件都是 `AGENTS.md` 的从属材料：与 `AGENTS.md` 冲突时以 `AGENTS.md` 为准；改 `AGENTS.md` 的规则时记得同步检查对应 references 文件。
@@ -203,6 +203,15 @@
 
 > 每轮「参考仓巡查」的逐项对照结论（吸收了什么 / 为什么不搬）见各轮 commit message（`git log --grep=参考仓巡查`）；本节只列**已吸收/已对照**的能力入口。
 
+- **2027-01-01 批次⑤**（新分支 `feat/upstream-fusion-2027-01-01a`，上游 `a972061` 已全在本仓、HEAD 相对上游 132/0；按用户授权 5 路只读调研 + 主线程实现 + 独立 `/code-review` + 隔离容器变异与真实二进制 Chromium E2E；全程对上游/参考仓只读 GET，零写操作）：
+  - **吸收 PR #479，但只接受精确索引，不采用猜测兜底**：`internal/upstream/bad_image.go` 复用既有 `rawElements` JSON 原始区间工具，只在 HTTP 400 + `unsupported_image_format at messages[i].content[j]` 且目标确为 `image_url` 时删除该块；索引缺失、越界或指向文本时保留原错误，绝不删第一张好图。`ChatStreamContext` 从**实际出站** body 生成 `Error.RepairBody`，handler 最多 4 次同号重试，不占换号预算、不罚号；单图内容删除后补中性文本占位，非目标消息保持原始字节。测试覆盖嵌套错误信封、system 插入后的真实索引、文本/未知索引拒绝、单图空内容。
+  - **吸收 PR #476 的托管工具选域一致性，并收窄裸名可用域回退**：托管工作先按主请求同一套 alias/route/bare_realm 与白/黑名单、`ModelGone` 解析并批准目标，再执行探测/检索；`probeOnce` 返回成功域，后续检索与下一轮探测固定沿用，不重头消耗失败域；双域持续失败总尝试不超过既有 `webSearchPickTries` 预算。裸名主对话仅在 **CN 池没有任何可用账号**、global 目录明确含该模型且 global 白/黑名单、`ModelGone` 与域暂停全部允许时回退同模型；混合池的冷却/在途饱和不跨域，显式前缀/别名/`models.routes` 不改写。
+  - **吸收 PR #480 可选入站限流**：`inbound_chat_limit.per_min/burst/max_concurrent` 全零默认关闭；令牌桶与并发闸覆盖 chat 及其 Responses/Messages 转换入口，在大 body 读取前拒绝，回 429 `rate_limit_exceeded` + `Retry-After`。配置结构、负值校验、启动注入、`saveConfig` 热更新、`config.example.json`、面板 3 个控件与 README 全链齐全；与账号池 `max_in_flight` 分层，不按下游 Key 计量。
+  - **跨年基线修复**：`TestLoadLegacyStateFile` 不再写死 `2027-01-01T04:00+08:00` 作为未来冷却，改为相对当前时间 +24h，避免新年第一天“旧状态读取”被误判已到期。
+  - **不吸收 / 暂缓**：PR #481 的国际链路动态降级需要全局失败状态机、单周期探活和跨域替代模型映射，不能仅按“拿到 200 头”认定恢复，且与既有跨域边界冲突，保持后续候选；PR #477 Linux CLI 身份档作者已补官方 CLI 30 秒吊销的反证，不作为修复投入；#482 认证报文落盘有 token 泄露面、#483 会话落盘本仓已有、#484 跨域借调、#485 按账号域降级与免费额度硬标记不吸收；#486 模型批量测试/收藏是独立 UI 功能非缺陷修复；#475 只有截图与封号反馈，无法证明目录/计费协议变化，不据此改免费模型或风控默认值。
+  - **发版规则复核**：上游最新 Release 仍 `v2026.12.28.2309`，命名仍为 `v<上海日期>.<上海时分>`、标签=标题；`AGENTS.md` 的命名参考上游、每次 Release 必须有 history 正文和每次 commit 详细中文 body 原文保持不动，执行端 `agents_rules_test.go` / `release_workflow_test.go` 全量实测通过。本轮不打 tag、不发 Release。
+  - **验证**：受影响包 2339 顶层 + 809 子测试 PASS、TestAppJS 92/92；5 个独立行为变异全部 RED_OK；真实 Linux 二进制 + Chromium 152/152 PASS（PHASE 1 65/65、PHASE 2 147/147），包含坏图精确同号修复、限流面板热生效与真实 429、显式域与 global-only 托管检索、前几轮协议回归及精确 PID 重启持久化。最终提交快照全量数字见 `references/AGENTS-progress.md`。
+
 - **12-31 批次④**（在新分支 `feat/upstream-fusion-2026-12-31d` 上从 `main`（`f0cf9e2`）拉出；上游 `upstream/main` 仍停 `a972061`、本仓领先 125 / 落后 0、最新 Release 仍 `v2026.12.28.2309`；开放 PR #453/#468/#472/#473/#345 全部已在批次①②③吸收或否决，最新 issue 为 #474 已修，本轮增量重点是 **2026-12-30 晚～12-31 的新评论、magpie 手动合入提交、hub v2.9.4~v2.9.6 新发布、ithtelab 0116/0117/0118/0120 新补丁**，并继续以「5 路并行只读调研队伍 → 主线程实现 → 独立 Reviewer/Verifier 分离复核 → 隔离容器全量/变异/真实二进制浏览器 E2E」推进；对上游与参考仓全程只读 GET，token 只经 `git credential fill` 进程内存读取不打印不落盘）：
   - **吸收 4 组（全部 RED→GREEN + 隔离容器变异验证）**：
     - **CN 积分包补拉页瞬时重试 + 硬上限截断显式告警**（本仓自审发现，对照 ithtelab #622 同族）：`billing_flex.go` 补拉第 2~5 页原先无重试（一次 502 就整轮余额/积分包失败、余额刷新进 2 分钟短退避），改为与首页共用 `retryBillingTransient`（`fetchCNPackagePageRetry`，`isTransientBillingErr` 的安全风控/活动结束排他天然复用）；触顶 `maxCNPackagePages`（500 包）时打 WARN 明示「余额/到期分布可能被低估」（含已取/自报总数），**不**把触顶当整单错误、也**不**把补拉页硬失败（12153 等）的部分数据当全量余额。测试 `billing_pagination_guard_test.go`（瞬时自愈/硬失败仍报错/触顶告警三形态）。
@@ -317,6 +326,7 @@
 - **「错误终态、字段别名与失败记账」的全链同源纪律（12-31 批次④新增，均有 RED 测试与变异执行端）**：① 上游用 `finish_reason="error"` 表示失败时，零产出在 `Aggregate` 与首帧否决窗口都要成为可换号的 `StreamFrameError`/`HeadVetoError`，`FrameKind` 对网关合成 `StreamFinishErrorPayload` 必须返回 `ErrNone`（不得归 `ErrClient` 喂 `NoteFailures`）；有正文则保留正文与 error 终态，Responses 发 `response.failed`、Messages 发 `error`，绝不能落成 `response.completed`/`end_turn`。② 上游用 `finish_reason="content_filter"` 时不得按普通空完成吞掉原因。③ 读取思考段只经 `reasoningOf`/`ReasoningOf`：**非空** `reasoning_content` 优先，空串/缺失回落非空 `reasoning`；`Aggregate`、`normalizeFrame`、`messageDeltaState`、`withDeltaFromMessage`、`frameHasClientOutput`、`continueReader` 必须共用同一优先级，防止「判有产出但输出为空」。④ 失败段若已观测到 `usage`/`credit`，伪流式与非流式都要用 `stats.Usage()` + `stats.Credit()` 按真实观测记账，绝不写零 delta；重试成功段与失败段分别累计。⑤ 新增字段别名或终态枚举时，除上条「可见产出/终态」清单外，还要同步检查 `Classify`、三个协议适配器、失败段记账与 `reqlog`，禁止只修聚合层便宣称全链完成。
 - **「一次性读取」与「格式探测」的零吞字节纪律（12-31 批次④新增）**：任何为判断内容形态而预读 `io.Reader` 的代码（如 `application/json` 单帧检测）在判否/回退时必须把已读字节与剩余流用 `io.MultiReader` 拼回，不能返回原已耗尽的 reader；判据失败的 reader 也必须可继续交给原消费者。用「200 + `Content-Type: application/json` 的 SSE 夹具」做反例，确认不误改正常 SSE 为 JSON。`writeFrame` 的入参不含 `data: ` 前缀，调用方不能重复加前缀导致 JSON 解析失败。同一 `Content-Type` 不能证明正文就是 JSON，须同时解析并校验 `object`、非空 `choices`、`message`/`delta` 与无 `error`。
 - **「业务码别名 + 限流恢复时刻 + 登录身份」的同源纪律（12-31 批次④新增）**：① `hasBusinessCode` 只认 `code`/`errorCode`/`errCode`/`error_code` 四个精确键，遍历任意嵌套；把 `14003` 归为 `ErrSoftRate` 必须同时满足状态码 400/429/2xx、精确业务码、无真实 `choices` 正文（`bodyHasRealOutputChoices`），有正文或 `12153` 时不得抢占原有分类。结构化 `resetAt` 只在 `looksLikeRateLimitBody` 的限流上下文采信，任意非限流 JSON 的同名字段不能写未来冷却。② `desktopUAFor`、`loginSite`、`deviceTokenFor`、`loginsite.HeadersForState` 在 `client_platform=linux` 时必须统一为 5.11.8 / CLI 2.176.0、不发 `X-Device-Token` 而补 `loginsite.LinuxDeviceTokenError`；`linuxDeviceTokenError` 只存一份常量，登录链路与运行期共用，禁止两处字符串漂移。③ 重登已有 fixed 出口账号且用户选 auto 时，保留旧 fixed 绑定；显式 direct/指定节点仍尊重用户选择，绝不因一次重登把账号迁到新随机出口。
+- **「按错误索引修改请求」与「多轮辅助调用」的同源纪律（2027-01-01 批次⑤新增）**：① 上游返回 `messages[i].content[j]` 索引时，必须以**实际出站 body** 为基准，不能套到客户端原始 body 或另一次 prepare 后的 body 上；提示词插入、global `ensureConsoleSystem`、历史裁剪、工具配对、脱敏都可能改变下标。候选修复只在错误确实可定位且目标类型正确时生成，字符串编码 parts 按既有嗅探规则解码后修复并重编码，结构关键字段重复键时拒绝，绝不猜测删除第一张图；只走尚未向客户端提交输出的失败分支，同号重试并复用原请求上下文与脱敏会话，成功后不得给旧 rescueKey 证明原救援步骤已生效。② 多轮托管工具（web_search 与 image_generation）先经同一 `resolveHostedModel` 按主请求同一套模型路由与政策批准目标，alias/routes 目标不再二次套 `bare_realm`；探测、实际检索和下一轮探测共用该批准目标；`probeOnce` 必须返回成功域，后续固定沿用，不能“global 探测成功、检索又锁死 CN”；显式域与运维路由不被自动改写，双域持续失败不能按域重复放大原重试预算。③ 新增限流/并发配置必须同时核启动注入、保存热更、示例配置、面板控件、负值校验和释放函数幂等；相同配置保存不得重置令牌或在途计数；配置与运行态必须在同一把锁内更新，不能靠 CAS 换对象复制在途计数而让旧 acquire/release 跨代漂移。限流拒绝发生在每个公开 chat/Messages/Responses 入口的大 body 读取之前，租约覆盖托管探测/检索/出图到最终回答的完整生命周期，内层 chat 不得重复占槽，不能把 `pool.max_in_flight` 与全局入站闸混成一套计数。④ 裸名可用域回退只在 CN 池真正为空时考虑，且原域与目标域的白/黑名单、`ModelGone`、目录和域暂停都必须分别通过，目标可用性用真实 `PickExcludingForRealm`（含保留线/在途积分）而非容量近似值；混合池的冷却或在途饱和不得跨域改价/改站点/改粘性。
 - **会话粘性键快路径/整树同源与 `_session_` 分层纪律（12-31 批次② 新增）**：`explicitSessionKey`（`jsonscan` 快路径）与 `extractKeyExplicitFromMap`（整树 map）的键优先级与 `NestedKeys`/`Top` 字段必须逐项同源，特别是 `metadata` 里 `user_id` 与 `session_id`/`thread_id` 同时存在时不能被 `hasUser` 提前返回 `` 截掉；纯 `user_id`/`user`（无合法 `_session_<seg>` 段）维持 anti-monopoly 不粘死，出站 `X-Conversation-ID` 原值透传与 `ids.go` `ResolveConversationID` 契约不随粘性键改动。改 `reasoning_effort` 归一化/关思考翻译时，测试必须在非空 `efforts` 模型档位表下进行（防空缓存让 `normalizeReasoningEffort` 首行早退掩盖 `no_think` 被覆盖）。
 - **任何「规则/要求」新增后，必须确认有代码消费它**：写进 `AutoBot.yml` 硬禁项、`AGENTS.md` 或 README 的约束如果没有执行端（CI 检查、代码断言、测试钉住），只是文档不是防线（同族：AutoBot 禁区扫描曾扫错段落、检查口径三方失配）。
 

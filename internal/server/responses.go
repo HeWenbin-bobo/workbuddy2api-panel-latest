@@ -41,6 +41,11 @@ func (h *Handler) responsesWebsocketUnsupported(w http.ResponseWriter, r *http.R
 }
 
 func (h *Handler) responses(w http.ResponseWriter, r *http.Request) {
+	release, ok := h.admitInboundChat(w)
+	if !ok {
+		return
+	}
+	defer release()
 	body, berr := h.readBody(w, r)
 	if berr != nil {
 		h.writeBodyError(w, berr, false)
@@ -75,7 +80,7 @@ func (h *Handler) responses(w http.ResponseWriter, r *http.Request) {
 	rw := &responsesWriter{ResponseWriter: w, stream: peek.Stream, meta: meta, state: st, store: h.respStore,
 		allowReasoningOnly: bodyDeclaresUserDeliveryTool(chat)}
 	defer rw.finish()
-	ctx := r.Context()
+	ctx := context.WithValue(r.Context(), inboundChatAdmittedKey{}, true)
 	// 有状态请求先登记在途档案：cancel 要在上游第一个 chunk 到达前就生效（此时还没有
 	// 任何上游 id），回程成品在 emitCompleted / flushJSON 里补齐。
 	if st.enabled {
@@ -106,13 +111,23 @@ func (h *Handler) responses(w http.ResponseWriter, r *http.Request) {
 	}
 	// 声明了托管 web_search → 网关侧执行（探测→检索→结果注入，同 /v1/messages）。
 	if len(srv) > 0 {
-		if augmented, _ := h.searchAugment(r.Context(), chat, srv[0]); augmented != nil {
+		augmented, _, aerr := h.searchAugment(r.Context(), chat, srv[0])
+		if errors.Is(aerr, errModelNotAllowed) {
+			writeOpenAIError(rw, http.StatusBadRequest, "model_not_allowed", "model is not allowed by gateway policy")
+			return
+		}
+		if augmented != nil {
 			chat = augmented
 		}
 	}
 	// 声明了托管 image_generation → 网关出图，成品作为输出项补进回程（见 imagetool.go）。
 	if meta.imageTool {
-		if augmented, items := h.imageAugment(r.Context(), chat); augmented != nil {
+		augmented, items, aerr := h.imageAugment(r.Context(), chat)
+		if errors.Is(aerr, errModelNotAllowed) {
+			writeOpenAIError(rw, http.StatusBadRequest, "model_not_allowed", "model is not allowed by gateway policy")
+			return
+		}
+		if augmented != nil {
 			chat, meta.preItems = augmented, items
 		}
 		if r.Context().Err() != nil { // 探测或出图期间客户端走了：不再跑对话，也不写任何回程

@@ -20,6 +20,7 @@ import (
 type searchToolFake struct {
 	chatCalls  int
 	chatBodies []string
+	chatHosts  []string
 	searchQ    []string
 	searchFail bool
 }
@@ -45,6 +46,7 @@ func (f *searchToolFake) client() *upstream.Client {
 						`"total_results":5,"response_time_ms":631}`))}, nil
 			}
 			f.chatCalls++
+			f.chatHosts = append(f.chatHosts, r.URL.Host)
 			f.chatBodies = append(f.chatBodies, decodeUpstreamBody(raw))
 			if f.chatCalls == 1 {
 				return &http.Response{StatusCode: 200, Header: sseHdr(),

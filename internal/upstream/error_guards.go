@@ -5,8 +5,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"strings"
+	"syscall"
 )
 
 // IsBadSignatureBody 报告是否为「推理签名不匹配 / 签名无效」拒绝（11159 家族）。
@@ -120,8 +122,12 @@ func isEdgeResetTransportErr(err error) bool {
 	if errors.As(err, &ne) && ne.Timeout() {
 		return false
 	}
+	if errors.Is(err, net.ErrClosed) || errors.Is(err, io.ErrClosedPipe) || errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
 	low := strings.ToLower(err.Error())
-	for _, m := range []string{"connection reset", "econnreset", "broken pipe", "epipe", "connection aborted", "unexpected eof", "eof"} {
+	for _, m := range []string{"connection reset", "econnreset", "broken pipe", "epipe", "connection aborted", "unexpected eof", "eof", "use of closed network connection", "server closed idle connection"} {
 		if strings.Contains(low, m) {
 			return true
 		}

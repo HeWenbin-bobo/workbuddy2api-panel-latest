@@ -1,10 +1,10 @@
 # AGENTS 参考资料：踩过的坑（Bug 教训，勿重蹈）
 
-> 本文件从 `AGENTS.md` 拆出（2026-12-24）。**排查 / 回写历史缺陷教训时读这里**；编号是历史交叉引用的稳定标识，不因整理而重排，新增从最大编号 +1 开始（当前下一条为 79）。
+> 本文件从 `AGENTS.md` 拆出（2026-12-24）。**排查 / 回写历史缺陷教训时读这里**；编号是历史交叉引用的稳定标识，不因整理而重排，新增从最大编号 +1 开始（当前下一条为 82）。
 
 ## 踩过的坑（Bug 教训，勿重蹈）
 
-> 编号是历史交叉引用的稳定标识，不因整理而重排。新增教训从当前最大编号 +1 开始（当前下一条为 79）。按函数名、提交号或错误文本全文检索。
+> 编号是历史交叉引用的稳定标识，不因整理而重排。新增教训从当前最大编号 +1 开始（当前下一条为 82）。按函数名、提交号或错误文本全文检索。
 >
 > **分段索引**（按编号查主题）：
 >
@@ -236,3 +236,6 @@
 - **76. 终态不是只改聚合函数：`finish_reason=error` 要同时贯穿错误分类、首帧否决、协议终态与用量记账**（2026-12-31，Reviewer A/Verifier 实证）：只在 `Aggregate` 把零产出 error 升级为错误还不够——合成错误帧若被 `Classify(400)` 归 `ErrClient` 会喂 `NoteFailures`；流式首帧否决不认它仍会 flush 假成功；Responses 会映成 `response.completed`、Messages 会映成 `end_turn`；失败分支若记零 usage 还会把失败段的 prompt/completion/credit 漏账。修法是「合成错误帧 `FrameKind` 返回 `ErrNone` + 零产出 `HeadVetoError` + Responses `response.failed` + Messages `error` + 失败段 `stats.Usage()/stats.Credit()`」，并分别写零产出与已有正文的回归测试，不能只测「有正文时 StreamHint 原样透传」。
 - **77. 为识别格式而预读流后，失败路径把 reader 读完但不拼回，会把正常 SSE 变成空流**（2026-12-31，internal/server 既有测试当场抓到）：`wrapJSONChatCompletionAsSSE` 用 `io.ReadAll` 探测单帧 JSON，解析失败后若 `respBody = resp.Body`（已被读空）而不是 `io.MultiReader(bytes.NewReader(raw), body)`，下游只能拿到 EOF，表现为配额窗口测试连续 4 个 `no_healthy_account`。此外 `writeFrame` 要的是**不含** `data: ` 前缀的 JSON 文本，传入 `"data: "+json` 会让解析失败且有效帧为 0。格式探测必须同时满足「合法 JSON + object=chat.completion/chunk + 非空 choices + message/delta + 无 error」，不能把 Content-Type 为 application/json 的 SSE 也吞成 JSON。
 - **78. `client_platform=linux` 的身份一致性不能只修授权链接版本：桌面上报、技能分享、登录三腿与运行期必须同一套**（2026-12-31，上游 #462 / Switch2api #18 对照）：运行期 chat 已是 Linux 5.11.8 时，`desktopUAFor`（/v2/report、skill_share）仍发 5.13.2、`loginStart` 仍发 `X-Device-Token`，会形成同进程内互相矛盾的双身份。需要把 `desktopUAFor` 改为 Client 方法并接入 `linuxClientFor`，`deviceTokenFor` 在 linux 返回空串，`loginsite.HeadersForState` 在 `Version==ClientVersionLinuxCN` 时删 token 补 `LinuxDeviceTokenError`；常量只存一份供登录链路与运行期共用。测试必须同时断言 linux CN、非 linux CN、global 三条路径，证明只影响实验开关而不误伤现有部署。
+- **79. 错误里的消息下标是“实际出站 body 的下标”，不是客户端原始 body 的下标**（2027-01-01，PR #479 本仓全链实测）：`prompt.mode` 会补 system、历史裁剪与工具配对会删/重排消息、脱敏会替换文本；拿客户端原始 body 套 `messages[i].content[j]` 会删错图，或在 target 是文本时拒绝修复。`ChatStreamContext` 应从本次 prepare 后的 body 生成修复候选，handler 再复用同一账号/会话/上下文重试；索引缺失、越界、目标非 `image_url` 时一律保留原错误，不能照搬“兜底删第一张图”。测试要打印/断言真实出站 body，不要只用一组没有提示词插入的静态 JSON 证明全链正确。
+- **80. 多轮辅助调用的候选域必须贯穿探测→检索→再探测，且测试要分清主对话选域**（2027-01-01，PR #476 本仓复现）：只修第一轮 `hostedProbe` 不够，下一轮仍按原裸名锁 CN 会出现“已经检索成功，最终回答却 503”；global-only 池需要候选域列表，显式 `cn:`/`global:` 则不扩域。测试若只调内部函数、没走最终主对话，会把后半段无号漏掉；也不要把 `auth.SetGlobalEnabled` 与 `Handler.Config.GlobalEnabled` 当成同一个开关。目录未知时不能因有 global 账号就猜模型可用。
+- **81. 新限流配置的测试要覆盖真实热更新与确定性并发，不能用 sleep 猜槽位**（2027-01-01，PR #480 落地与 E2E）：字段只加在 Config 而未进 `config.example.json` 会被覆盖测试正确拒绝；启动注入和 `saveConfig` setter 少一处就“配置回了值但引擎没生效”。并发 E2E 若 mock 立即返回，第二请求发出前槽位已释放，得到假 200；应让 mock 可控挂起，断言第二请求 429 + `Retry-After` 后释放挂起请求，再热关闭确认恢复。重启/替换 mock 前按精确 PID 清掉旧进程，否则 `EADDRINUSE` 后新 mock 没起来，后续测试打到旧逻辑。

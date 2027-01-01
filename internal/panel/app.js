@@ -3047,6 +3047,8 @@ const CFG_MAP = {
   balance_refresh_jitter_permill: ['schedule', 'balance_refresh_jitter_permill'], task_sweep_jitter_permill: ['schedule', 'task_sweep_jitter_permill'],
   makeup_cards_per_round: ['schedule', 'makeup_cards_per_round'],
   max_in_flight: ['pool', 'max_in_flight'], max_in_flight_global: ['pool', 'max_in_flight_global'],
+  inbound_per_min: ['inbound_chat_limit', 'per_min'], inbound_burst: ['inbound_chat_limit', 'burst'],
+  inbound_max_concurrent: ['inbound_chat_limit', 'max_concurrent'],
   breaker_threshold: ['pool', 'breaker_threshold'],
   min_dispatch_interval: ['pool', 'min_dispatch_interval'], min_dispatch_jitter: ['pool', 'min_dispatch_jitter'],
   dispatch_max_wait: ['pool', 'dispatch_max_wait'],
