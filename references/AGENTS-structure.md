@@ -33,7 +33,7 @@
   - `warp.go` — **Cloudflare WARP 节点（`warp://`）**：`AddWarp` 走 Cloudflare 匿名注册 `/v0a4005/reg` 生成 X25519 密钥，节点 URL 形如 `warp://<分配的 IPv4>:<私钥 hex>@<endpoint IP>:2408`；隧道在进程内用 `golang.zx2c4.com/wireguard` + netstack 实现，出站统一 tcp4（域名交给隧道内 1.1.1.1 解析），每节点惰性一份设备，`reset`/`Close` 时关闭；`transportLocked` 的 warp 分支复用本地 `handshake`（`SetTLSOver` 指纹）；Snapshot 把私钥从 URL 剥成 `password_set`。`warp://` 只由面板 `POST /panel/api/proxies/warp` 或「添加 WARP」按钮生成，批量导入/订阅解析仍只认 http/https/socks5/socks5h。
 - `internal/safefile` — 原子写文件：tmp + fsync + rename，防止掉电留下长度正确但内容全 0 的文件；`.bak` 保留替换前有效内容。**读取时剥 UTF-8 BOM**（Windows 记事本保存的 JSON 会带 `﻿`，否则 `json.Unmarshal` 直接报错）
 - `internal/cst` — 固定 UTC+8：上游「自然日」的唯一定义（额度、签到、每日活跃、积分到期都按北京时间切日；网关可能跑在任意时区）。
-- `internal/loginsite` — 官方登录站点表与设备授权协议常量（对齐 CodeBuddy CLI 的 product.json 域表与 auth 码表），设备授权链路有多个调用方。`device_report.go` 提供 CN `auth/state` 的设备画像头（持久稳定 `X-Device-Id`、本机主机名编码 `X-Device-Name`、真实 `qimei36` 的 `X-Device-Id-List`）；`AsLinuxClient()` 供 `client_platform=linux` 时登录链路版本与 `X-Client-*` 同步；`HeadersForState` 在 Linux 身份下不发 `X-Device-Token`，补与运行期共用的 `LinuxDeviceTokenError`。
+- `internal/loginsite` — 官方登录站点表与设备授权协议常量（对齐 CodeBuddy CLI 的 product.json 域表与 auth 码表），设备授权链路有多个调用方。`device_report.go` 提供 CN `auth/state` 的设备画像头（持久稳定 `X-Device-Id`、本机主机名编码 `X-Device-Name`、真实 `qimei36` 的 `X-Device-Id-List`）；`AsLinuxClient()` 供 `client_platform=linux` 时登录链路版本与 `X-Client-*` 同步；`HeadersForState` / `HeadersForToken` / `HeadersForAccount` 在 Linux 身份下均不发 `X-Device-Token`，统一补与运行期共用的 `LinuxDeviceTokenError`。
 - `internal/prompt` — 网关自有系统提示词：内置默认 + 文件覆盖 + 降级中性提示词。
 - `internal/ratelimit` — 模型限流映射与分类汇总别名的处理。`events.go` 是**真实限流事件账本**（6004 / 429 触发时冻结窗口累计，5 分钟同 key 合并、上限 300 条、落盘 `limit_events.json`）：来源五类（`upstream_6004` / `upstream_429` / `local_quota` / `local_hold` / `pool_credit`），`SetAccountQuota` 是「建议配额」的后端入口。**`CreditSamples=0` 表示没观测到积分样本，面板必须显示「—」而不是 0**。
 - `internal/media` — 上游产出图片的本地后处理（目前只有「裁掉右下角水印」，默认关闭）。
@@ -69,6 +69,7 @@
 | 项目文档 | 根目录只留 `README.md`（定位 + 快速开始 + 入口）与 `AGENTS.md`（AI 协作唯一真源，`CLAUDE.md` 仅 `@AGENTS.md` 导入）；体量大的从属材料放 `references/AGENTS-*.md` | 在根目录堆 `NOTES.md` / `TODO.md` / 临时分析稿 |
 | 一次性验证脚本、容器内产物 | **容器 `/tmp`**（脚本走 stdin 传入，源码 `:ro` 挂载），不落工作区 | 把冒烟脚本/输出提交进仓库 |
 | 运行态与浏览器产物 | `.omc/`、`.idea/`、`.remember/`、`.playwright-mcp/`、`auths/`、`data/`、`config.json` 等**已被 `.gitignore` 覆盖的运行目录** | 入库；Playwright 快照含面板表单明文（踩坑 13） |
+| 本机真实授权与解包产物 | 只放独立 `%TEMP%` 测试目录；授权 ZIP 保留在被 `.gitignore` 的 `*.zip` 覆盖的位置，提交前另行确认未跟踪 | 上传 GitHub/外部服务、进入 Docker context/浏览器 E2E/日志/报告；把「ZIP 被忽略」误当解包内容也安全 |
 
 收尾自检（一轮改动结束时跑，几秒钟）：
 
@@ -79,7 +80,7 @@ git ls-files --others --exclude-standard   # 未跟踪文件：空才算干净
 
 发现临时产物时**先看清是什么再处理**：「整理」不等于必须挪动东西，也不允许把历史备份回搬进工作区（见「通用协作与交付纪律」）；`.omc/` 下的计划稿/截图/OMC state 属被忽略的运行态素材，保留不入库。移动源码只会制造巨大 diff 并打断上游合并——真正要管的是**新产生的文件落在哪**。
 
-**最近复查（2027-01-01）**：本轮新增 4 个 Go 文件（`bad_image.go` / `inboundlimiter.go` 及各自测试），提交后基线为 **1075 个跟踪文件、734 个 `*_test.go`、34 个测试包、92 个 `TestAppJS*`**。新增实现均落在既有 `internal/upstream` 与 `internal/server`，未新增顶层目录、平行包或仓库内临时脚本；`config.example.json` / 面板 CFG_MAP / 启动与热更新链路已同步。一次性 E2E 资产、REST 客户端与验证脚本只放 `%TEMP%` / 容器 `/tmp`，不入库。
+**最近复查（2027-01-01 收尾）**：批次⑤新增 4 个 Go 文件（`bad_image.go` / `inboundlimiter.go` 及各自测试），当前基线为 **1075 个跟踪文件、734 个 `*_test.go`、34 个测试目录、92 个 `TestAppJS*`**；根目录仍为 **16 个受跟踪文件**，无未跟踪文件或嵌套 `.omc/`。新增实现均落在既有 `internal/upstream` 与 `internal/server`，未新增顶层目录、平行包或仓库内临时脚本；`config.example.json` / 面板 CFG_MAP / 启动与热更新链路已同步。一次性 E2E 资产、REST 客户端与验证脚本只放 `%TEMP%` / 容器 `/tmp`，不入库。用户提供的 `wb-accounts-export.zip` 由 `*.zip` 忽略且未跟踪；真实授权及解包内容按上表独立本机目录管理，绝不进入测试快照、Docker context 或提交。
 
 历史复查要点：2026-12-18 把根目录忽略计划稿移进 `.omc/plans/`、删 `scripts/__pycache__/`；2026-12-19 `.omc/artifacts/workbuddy-5.13.2`（1.8G 解包产物）按「先看清再处理」保留（客户端指纹跟版的静态取证素材）；2026-12-22 删宿主机临时目录 `wb-smoke5`/`wb-smoke5-src`/`wb-ref` 与容器 `wb-smoke5`；`.omc/plans/` 计划稿均被 `.gitignore` 覆盖、不入库。
 

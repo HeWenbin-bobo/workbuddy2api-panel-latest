@@ -5,6 +5,13 @@
 
 ## 进度记录（历史，追溯用）
 
+> **2027-01-01 保存进度、文件整理与规则回写收尾（用户明确要求「保存项目进度，整理项目文件……把每次commit都要写详细到底做了什么这一条规则写进去。commit，push,合并merge回main branch」，构成 commit / ff-only 合 main / 仅 push `origin` 授权）**：
+> - **文件分类实查**：当前基线 **1075 个跟踪文件 / 734 个 `*_test.go` / 34 个测试目录 / 92 个 `TestAppJS*`**，根目录仍为 **16 个受跟踪文件**；无未跟踪文件、无嵌套 `.omc/`、无遗留 `wb-*` 测试容器。实现与测试均在既有包，不搬动源码目录、不引入平行包；一次性 E2E 与验证脚本只放 `%TEMP%` / 容器 `/tmp`。
+> - **规则回写**：`AGENTS.md` 完整保留「每次 commit 都要写详细到底做了什么」及 Release 命名参考上游 / history 正文要求，追加 2027-01-01 重申；新增真实授权本机边界、重试元数据 / miora 查询 / 流内健康判据、禁止占位审查循环三项纪律。`references/AGENTS-pitfalls.md` 追加 **82–87**（Linux 三腿、effort 元数据、miora 查询、200 后断流告警、授权包边界、禁止假 Reviewer），下一条 **88**；结构与验证文档同步真实授权使用、Docker 路径与 E2E 恢复注意事项。
+> - **真实授权安全**：`wb-accounts-export.zip` 经 `git check-ignore` 命中 `.gitignore` 的 `*.zip` 且未被跟踪；本轮未解压、未读取、未用于任何真实上游请求，也未进入 E2E、Docker context 或提交。后续真实探针默认只读/低成本，非幂等与计费动作另行取得授权。
+> - **追加修复独立复核**：`1b6b027` 的 12 文件 diff 由独立 `oh-my-claudecode:code-reviewer` 实际审查，结论 **0 CRITICAL / 0 HIGH / 0 MEDIUM / 0 LOW，APPROVE**；核对 Linux 三端点、首次 effort、重试保留、miora 查询防重提与取消护栏、stream_error 告警及两个 helper 无残余引用。受影响 4 包普通测试与 `-race` 新鲜复跑均通过。
+> - **最终提交快照与浏览器验证**：待最终文档提交后以 `git -c core.autocrlf=false archive HEAD` 在干净 Docker 重跑全量 build/vet/test、全包 `-race` 与真实二进制 Chromium E2E，再补记实际数字；未通过前不合 main、不 push。
+
 > **2027-01-01 上游/参考仓融合批次⑤（新分支 `feat/upstream-fusion-2027-01-01a`；用户明确要求新建分支、广泛只读调研、多智能体、全量与浏览器全细节测试，并复核 Release 命名/history 规则）**：
 > - **上游与调研边界**：`git fetch upstream` 后上游仍 `a972061`，本仓 HEAD 相对上游 132/0、无待 merge 提交，merge-tree 无冲突。按用户授权派 5 路只读调研，覆盖上游新 issue/PR、协议与流式、身份与风控、计费任务与 miora、广域 fork 与本仓盲区。上游新 PR #476/#479/#480 按本仓架构裁剪吸收；#481 动态国际降级保留后续候选；#477 Linux CLI 身份档因作者补真实反证不投入；跨域借调、认证报文落盘、多密钥/按 Key 计量、伪造指纹/定时心跳等红线不碰。所有外部仓库只读，未 push、未开 PR/评论；无真实账号业务请求。
 > - **实现与测试**：`bad_image.go` + `Error.RepairBody` 按实际出站 JSON 精确剥离坏图并同号重试，不猜删第一张图；`searchtool.go` 多轮探测/检索共用候选域；`realmroute.go` 仅在默认 CN 无可用账号、另一域目录明确含同模型且有健康号时回退裸名，不改显式域/别名/运维路由；`inboundlimiter.go` 默认关闭的令牌桶/并发闸接入启动与保存热更新，配置/面板/README 全链同步；跨年旧状态夹具改相对未来 24h。新增 2 个测试文件，提交后基线 1075 跟踪文件 / 734 测试文件 / 34 测试包 / 92 TestAppJS*。

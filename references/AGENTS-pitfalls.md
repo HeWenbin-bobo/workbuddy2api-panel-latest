@@ -1,10 +1,10 @@
 # AGENTS 参考资料：踩过的坑（Bug 教训，勿重蹈）
 
-> 本文件从 `AGENTS.md` 拆出（2026-12-24）。**排查 / 回写历史缺陷教训时读这里**；编号是历史交叉引用的稳定标识，不因整理而重排，新增从最大编号 +1 开始（当前下一条为 82）。
+> 本文件从 `AGENTS.md` 拆出（2026-12-24）。**排查 / 回写历史缺陷教训时读这里**；编号是历史交叉引用的稳定标识，不因整理而重排，新增从最大编号 +1 开始（当前下一条为 88）。
 
 ## 踩过的坑（Bug 教训，勿重蹈）
 
-> 编号是历史交叉引用的稳定标识，不因整理而重排。新增教训从当前最大编号 +1 开始（当前下一条为 82）。按函数名、提交号或错误文本全文检索。
+> 编号是历史交叉引用的稳定标识，不因整理而重排。新增教训从当前最大编号 +1 开始（当前下一条为 88）。按函数名、提交号或错误文本全文检索。
 >
 > **分段索引**（按编号查主题）：
 >
@@ -239,3 +239,9 @@
 - **79. 错误里的消息下标是“实际出站 body 的下标”，不是客户端原始 body 的下标**（2027-01-01，PR #479 本仓全链实测）：`prompt.mode` 会补 system、历史裁剪与工具配对会删/重排消息、脱敏会替换文本；拿客户端原始 body 套 `messages[i].content[j]` 会删错图，或在 target 是文本时拒绝修复。`ChatStreamContext` 应从本次 prepare 后的 body 生成修复候选，handler 再复用同一账号/会话/上下文重试；索引缺失、越界、目标非 `image_url` 时一律保留原错误，不能照搬“兜底删第一张图”。测试要打印/断言真实出站 body，不要只用一组没有提示词插入的静态 JSON 证明全链正确。
 - **80. 多轮辅助调用的候选域必须贯穿探测→检索→再探测，且测试要分清主对话选域**（2027-01-01，PR #476 本仓复现）：只修第一轮 `hostedProbe` 不够，下一轮仍按原裸名锁 CN 会出现“已经检索成功，最终回答却 503”；global-only 池需要候选域列表，显式 `cn:`/`global:` 则不扩域。测试若只调内部函数、没走最终主对话，会把后半段无号漏掉；也不要把 `auth.SetGlobalEnabled` 与 `Handler.Config.GlobalEnabled` 当成同一个开关。目录未知时不能因有 global 账号就猜模型可用。
 - **81. 新限流配置的测试要覆盖真实热更新与确定性并发，不能用 sleep 猜槽位**（2027-01-01，PR #480 落地与 E2E）：字段只加在 Config 而未进 `config.example.json` 会被覆盖测试正确拒绝；启动注入和 `saveConfig` setter 少一处就“配置回了值但引擎没生效”。并发 E2E 若 mock 立即返回，第二请求发出前槽位已释放，得到假 200；应让 mock 可控挂起，断言第二请求 429 + `Retry-After` 后释放挂起请求，再热关闭确认恢复。重启/替换 mock 前按精确 PID 清掉旧进程，否则 `EADDRINUSE` 后新 mock 没起来，后续测试打到旧逻辑。
+- **82. Linux 登录三腿只修 `auth/state` 会在下一次 token/account 请求重新带出错身份**（2027-01-01，迟到 R1 报告 + `1b6b027`）：`HeadersForState` 删 `X-Device-Token` 并补 `LinuxDeviceTokenError` 不足以覆盖整个 OAuth 流程；`HeadersForToken` / `HeadersForAccount` 各自生成头，且 panel 包装层可能在 `deviceTokenFor` 非空时重新注入。必须沿 state → token → account → 落盘逐腿核对，包装层的注入条件与 `deviceTokenFor` 的 Linux 空串同源；测试同时断言 Linux CN 三腿、非 Linux CN 与 global 不变。
+- **83. 重试会覆盖请求元数据：默认档不能被记成客户端显式档**（2027-01-01，`1b6b027`）：`ChatStreamContext` 的 `ChatTiming.RequestedEffort` 在每次调用都会按本次实际出站值写入。坏图/advisor 重试后直接把最后一次值写进请求日志，会把第一次缺省、由网关注入的 `high` 错记成客户端显式 `high`，让「effort=- ->high」变成「effort=high」。首次调用前预留 `originalRequestedEffort`，首次调用后保存、重试后统一回写；测试必须注入非空默认档位，空档缓存下的正向测试无法证明这条链。
+- **84. miora 普通查询不能绕过轮询的瞬时容忍，也不能把查询重试变成任务重提**（2027-01-01，`1b6b027`）：`MioraQueryVideoTask` 直接 `MioraBatchGet` 时，一次 503 比 `MioraPollTask` 更容易把正常在跑任务误报失败。只给**查询**加一次同账号、200ms 可取消退避后的原地重查；瞬时判据复用轮询主链（网络/5xx/429/408/软限流排队，401/其它 4xx/内容/模型拒绝除外）。绝不新增任务提交、换号或 cancel，所有出口继续满足 `Submitted` 防重提契约。
+- **85. HTTP 200 后断流不能被健康采样当成恢复证据**（2027-01-01，`1b6b027`）：`upstreamhealth` 原只按 `status >= 500` 记失败，`OutcomeStreamError` 的 200 样本既不 `okSample` 也不 `fail`，导致持续断流从失败率分子里消失，劣化告警不发。改为 `OutcomeStreamError` 必计失败且永不进 TTFB 恢复样本；`OutcomeInterrupted`（客户端主动中断）、499 与状态 0 仍排除。健康判据必须同时看 HTTP 状态与业务 outcome。
+- **86. 本机授权包可用于真实探针，但「被 gitignore 忽略」不是完整保密方案**（2027-01-01，用户提供 `wb-accounts-export.zip`）：ZIP 本身被 `*.zip` 忽略且未跟踪，但解压后的 `auths/`、浏览器 profile、截图、请求/响应日志、临时配置仍可能含 AT/RT/Cookie/API Key；上传测试资产、打 Docker context 或 `git archive` 前都要逐个边界检查。默认只读最小探针，签到/领奖/建渠道/媒体等非幂等或计费行为另行授权；真实凭证不进 mock、浏览器 E2E 或外部报告，临时解包目录结束清理。
+- **87. 「准备调用 Reviewer」不是 Reviewer；占位 print 与重复 Read 会形成无产出循环**（2027-01-01，用户两次指出卡住）：连续输出「现在真正调用 Reviewer」却执行 `print('follow-up review now')`、反复读相同文件，既没有启动审查也没有提交，用户看到的就是卡死。宣布一个动作后必须实际调用对应工具并消费结果；Reviewer 返回前不能写 APPROVE，测试没跑不能写 PASS。若同一步连续两次没有实质进展，停止预告，直接做最小可完成动作（例如启动一次聚焦 Reviewer、暂存并核对 diff、提交已验证修复），不要再用占位命令维持忙碌表象。

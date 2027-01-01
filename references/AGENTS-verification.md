@@ -26,7 +26,15 @@
 
 - **面板前端渲染不能靠 grep HTML 判断**：`app.js` 里的列表/表格是 JS 动态渲染，静态 HTML 里根本没有那些文本。要看渲染结果就真实执行 `app.js`（在容器里用 node + `vm` 切出目标函数跑），或起服务真正打开页面。
 
-### Docker 里起真实二进制做端到端冒烟
+### 本机真实账号探针与凭证边界（2027-01-01）
+
+- 用户提供的 `wb-accounts-export.zip` 含 CN/global 真实授权，仅限本机最小必要测试；先 `git check-ignore -v -- wb-accounts-export.zip` 与 `git ls-files --error-unmatch` 确认忽略且未跟踪，不解包到仓库或 Docker build context。
+- 解包到独立 `%TEMP%` 目录，只读文件名/结构时也不要把凭证字段输出到终端；凭证不得进入 URL、命令参数、日志、截图、浏览器 profile、mock 夹具或对外报告。临时目录与浏览器测试目录分开，结束清理。
+- 默认只执行只读、低成本的余额/目录/最小业务探针，且显式关闭所有 `schedule.*_enabled`、`pool.quota_scan_enabled`、自动更新与账号热重载写回。**不得**为了闭合 SKIP 自动执行签到、领奖、建分享渠道、出图/视频、任务 accept/report 或其它非幂等/计费动作；须用户另行明确授权。
+- 真实探针与 mock E2E 不共用配置、账号目录、profile 或输出目录。`git archive` 只含提交树，不含被忽略 ZIP；但自行打工作区 tar / Docker context 时必须显式排除真实授权及解包目录。
+- Git Bash 调 Docker 时，除了 `MSYS_NO_PATHCONV=1`，镜像内 Go 可能未写入 `PATH`：可直接用 `/usr/local/go/bin/go`，`-w /work/src` 也必须禁路径转换；容器 `sleep 3600` 到期退出不是测试失败。恢复历史 E2E 脚本后先审查并跑 `node --check`，`/n`、`/x00` 是已知转义损坏，不得把脚本语法错误当产品 RED。
+
+
 
 - **Docker 里能做的验证不止 build/test，还包括起真实二进制做端到端冒烟**（2026-12-02 补）：`golang:1.26` 容器里 `go build -o /tmp/wb ./cmd/server` 后直接跑，配 `-p <宿主机端口>:7863` 暴露给宿主机，就能用 curl / Playwright 打真实 HTTP。要点：
   - 服务默认只绑 `127.0.0.1`，容器内要改 `WB2A_LISTEN=0.0.0.0:7863`（**不是** `LISTEN`——环境变量名以 `cmd/server/config.go` 的 `os.Getenv` 为准，猜错会静默回落配置文件值）。
