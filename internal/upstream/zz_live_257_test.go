@@ -68,14 +68,19 @@ func TestZZLiveProbe257(t *testing.T) {
 
 	fmt.Printf("\n===== realm=%s =====\n%s\n", realm, strings.Join(lines, "\n"))
 
-	// 头集与 realm 的一致性是本探针要证明的不变量。
+	// X-Client-* 两侧都发，产品值按 realm 分叉（CN WorkBuddy / GL workbuddy-ai）。
+	// 旧版探针曾错误要求 GL 完全不带三头，与 5.13.x 抓包及生产实现相冲突。
 	for path, h := range rec.snapshot() {
 		got := h.Get("X-Client-Version") != "" && h.Get("X-Client-Platform") != "" && h.Get("X-Client-Product") != ""
-		if realm == "global" && got {
-			t.Errorf("国际版 %s 不该发 X-Client-*", path)
+		if !got {
+			t.Errorf("%s 缺 X-Client-* 三件套", path)
 		}
-		if realm == "cn" && !got {
-			t.Errorf("国内版 %s 缺 X-Client-*", path)
+		wantProduct := "WorkBuddy"
+		if realm == "global" {
+			wantProduct = "workbuddy-ai"
+		}
+		if product := h.Get("X-Client-Product"); product != wantProduct {
+			t.Errorf("%s X-Client-Product=%q want %q", path, product, wantProduct)
 		}
 	}
 }

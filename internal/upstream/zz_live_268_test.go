@@ -50,6 +50,7 @@ func TestZZLiveProbe268(t *testing.T) {
 		body := fmt.Sprintf(`{"model":"deepseek-v4.1-flash","stream":true,`+
 			`"messages":[{"role":"user","content":"hi"}],"tools":%s}`, tools)
 		rc, status, respBody, err := c.ChatStream(acct, []byte(body), "127.0.0.1", ChatMeta{})
+		requireLiveProbeResult(t, tc.name, status, err)
 
 		first := strings.TrimSpace(string(respBody))
 		if rc != nil {
@@ -147,6 +148,7 @@ func TestZZLiveProbe268TooLong(t *testing.T) {
 
 	start := time.Now()
 	rc, status, respBody, err := c.ChatStream(acct, []byte(body), "127.0.0.1", ChatMeta{})
+	requireLiveProbeResult(t, "prompt too long", status, err)
 	fmt.Printf("body=%d 字节  状态=%d  耗时=%s  err=%v\n", len(body), status, time.Since(start).Round(time.Millisecond), err)
 	fmt.Printf("立即返回的 body（HTTP 阶段）: %s\n", truncate268(strings.TrimSpace(string(respBody)), 400))
 

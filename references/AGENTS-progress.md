@@ -5,6 +5,8 @@
 
 ## 进度记录（历史，追溯用）
 
+> **2027-01-01 CN/global 真实账号全量验证分支 `test/real-account-full-2027-01-01`**：实际执行真实上游，不用 mock 替代。CN 先通过余额/目录/chat/签到状态与两轮 schema 后出现 `Session has been revoked`，refresh 判死，立即停止后续 CN 请求，不能宣称 CN 全量通过；global 完成身份、协议、TTS/流式 ASR 和全部语音边界测试，multipart ASR 短 WAV 返回 15053，后续 TTS 14003 限流停止重试。修正旧 `#257` 探针的 GL 头族断言后真实 PASS；给 schema/错误探针增加 401/403 fail-fast，防止全 revoked 仍 Go PASS。生产代码未改。逐项脱敏结果见 `references/AGENTS-real-account-verification.md`；离线全量 34 包、3468 顶层 + 1076 子测试 PASS、TestAppJS 92/92、全包 `-race` 0 DATA RACE。踩坑新增 **88**（真实探针假 PASS 与旧契约冲突）。
+
 > **2027-01-01 保存进度、文件整理与规则回写收尾（用户明确要求「保存项目进度，整理项目文件……把每次commit都要写详细到底做了什么这一条规则写进去。commit，push,合并merge回main branch」，构成 commit / ff-only 合 main / 仅 push `origin` 授权）**：
 > - **文件分类实查**：当前基线 **1075 个跟踪文件 / 734 个 `*_test.go` / 34 个测试目录 / 92 个 `TestAppJS*`**，根目录仍为 **16 个受跟踪文件**；无未跟踪文件、无嵌套 `.omc/`、无遗留 `wb-*` 测试容器。实现与测试均在既有包，不搬动源码目录、不引入平行包；一次性 E2E 与验证脚本只放 `%TEMP%` / 容器 `/tmp`。
 > - **规则回写**：`AGENTS.md` 完整保留「每次 commit 都要写详细到底做了什么」及 Release 命名参考上游 / history 正文要求，追加 2027-01-01 重申；新增真实授权本机边界、重试元数据 / miora 查询 / 流内健康判据、禁止占位审查循环三项纪律。`references/AGENTS-pitfalls.md` 追加 **82–87**（Linux 三腿、effort 元数据、miora 查询、200 后断流告警、授权包边界、禁止假 Reviewer），下一条 **88**；结构与验证文档同步真实授权使用、Docker 路径与 E2E 恢复注意事项。

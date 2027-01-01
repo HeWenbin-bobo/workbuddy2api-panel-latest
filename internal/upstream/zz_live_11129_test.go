@@ -111,6 +111,7 @@ func TestZZLiveProbe11129(t *testing.T) {
 			}
 			code = string(respBody[m:end])
 		}
+		requireLiveProbeResult(t, tc.name, status, err)
 		fmt.Printf("RESULT %-24s status=%d %v %s\n", tc.name, status, err != nil, code)
 	}
 }

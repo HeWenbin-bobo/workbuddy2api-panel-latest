@@ -70,6 +70,7 @@ func TestZZLiveProbe266(t *testing.T) {
 			}
 			code = strings.TrimSpace(strings.ReplaceAll(string(respBody[m:end]), "\n", " "))
 		}
+		requireLiveProbeResult(t, tc.name, status, err)
 		fmt.Printf("RESULT %-28s status=%d bytes=%-6d err=%-5v %s\n", tc.name, status, n, err != nil, code)
 	}
 }
