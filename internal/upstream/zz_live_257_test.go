@@ -18,7 +18,7 @@ import (
 // 用真实账号打一次 RPC 族与 chat，确认
 //
 //  1. 请求照旧被上游接受（不是「加了头就被拦」）；
-//  2. 实际发出的头集与 realm 一致——国内版带 X-Client-*，国际版一个都不带。
+//  2. 实际发出的头集与 realm 一致——CN/GL 两侧均带 X-Client-*，产品值按 realm 分叉。
 //
 // 只在设了 WB_PROBE_AUTHDIR 时有意义；普通 go test 自动跳过。
 //
