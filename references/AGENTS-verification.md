@@ -32,6 +32,7 @@
 - 解包到独立 `%TEMP%` 目录，只读文件名/结构时也不要把凭证字段输出到终端；凭证不得进入 URL、命令参数、日志、截图、浏览器 profile、mock 夹具或对外报告。临时目录与浏览器测试目录分开，结束清理。
 - 默认只执行只读、低成本的余额/目录/最小业务探针，且显式关闭所有 `schedule.*_enabled`、`pool.quota_scan_enabled`、自动更新与账号热重载写回。**不得**为了闭合 SKIP 自动执行签到、领奖、建分享渠道、出图/视频、任务 accept/report 或其它非幂等/计费动作；须用户另行明确授权。
 - 真实探针与 mock E2E 不共用配置、账号目录、profile 或输出目录。`git archive` 只含提交树，不含被忽略 ZIP；但自行打工作区 tar / Docker context 时必须显式排除真实授权及解包目录。
+- **真实探针验收口径（2027-01-02 补充）**：真实测试结果必须同时记录 Go 退出码、HTTP 状态和业务语义。`TestZZLiveProbe*` 旧实现只打印结果，遇到 401/403/无 HTTP 响应仍可能 `PASS`；新增 `requireLiveProbeResult` 对认证/传输失败 fail-fast，但保留对预期参数 4xx/5xx 的观察。出现 `Session has been revoked` 且 `VerifySessionByRefresh` 返回 `dead` 时立即停该域后续请求，不用重试刷绿；报告只记录脱敏状态、错误码、数量与阻断，不记录凭证、UID、账号名或请求 ID。`#257` 的 CN/GL 两侧 `X-Client-*` 契约以 `headers.go`、`client_identity_test.go` 与官方 5.13.x 抓包为准，旧断言不得覆盖现行契约。
 - Git Bash 调 Docker 时，除了 `MSYS_NO_PATHCONV=1`，镜像内 Go 可能未写入 `PATH`：可直接用 `/usr/local/go/bin/go`，`-w /work/src` 也必须禁路径转换；容器 `sleep 3600` 到期退出不是测试失败。恢复历史 E2E 脚本后先审查并跑 `node --check`，`/n`、`/x00` 是已知转义损坏，不得把脚本语法错误当产品 RED。
 
 

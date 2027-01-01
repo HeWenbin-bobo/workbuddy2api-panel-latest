@@ -80,7 +80,7 @@ git ls-files --others --exclude-standard   # 未跟踪文件：空才算干净
 
 发现临时产物时**先看清是什么再处理**：「整理」不等于必须挪动东西，也不允许把历史备份回搬进工作区（见「通用协作与交付纪律」）；`.omc/` 下的计划稿/截图/OMC state 属被忽略的运行态素材，保留不入库。移动源码只会制造巨大 diff 并打断上游合并——真正要管的是**新产生的文件落在哪**。
 
-**最近复查（2027-01-01 收尾）**：批次⑤新增 4 个 Go 文件（`bad_image.go` / `inboundlimiter.go` 及各自测试），当前基线为 **1075 个跟踪文件、734 个 `*_test.go`、34 个测试目录、92 个 `TestAppJS*`**；根目录仍为 **16 个受跟踪文件**，无未跟踪文件或嵌套 `.omc/`。新增实现均落在既有 `internal/upstream` 与 `internal/server`，未新增顶层目录、平行包或仓库内临时脚本；`config.example.json` / 面板 CFG_MAP / 启动与热更新链路已同步。一次性 E2E 资产、REST 客户端与验证脚本只放 `%TEMP%` / 容器 `/tmp`，不入库。用户提供的 `wb-accounts-export.zip` 由 `*.zip` 忽略且未跟踪；真实授权及解包内容按上表独立本机目录管理，绝不进入测试快照、Docker context 或提交。
+**最近复查（2027-01-02 真实账号验证分支收尾）**：当前基线为 **1077 个跟踪文件、735 个 `*_test.go`、34 个测试目录、92 个 `TestAppJS*`**，根目录仍为 **16 个受跟踪文件**，无未跟踪文件或嵌套 `.omc/`。本轮只新增 1 个真实探针守卫测试 `internal/upstream/zz_live_guard_test.go` 与 1 份脱敏验证报告 `references/AGENTS-real-account-verification.md`，未新增顶层目录、平行包或仓库内临时脚本；真实授权 ZIP 由 `*.zip` 忽略且未跟踪，解包副本与测试日志只放 `%TEMP%` / 容器 `/tmp` 并在收尾清理。一次性 E2E 资产、REST 客户端与验证脚本只放 `%TEMP%` / 容器 `/tmp`，不入库。
 
 历史复查要点：2026-12-18 把根目录忽略计划稿移进 `.omc/plans/`、删 `scripts/__pycache__/`；2026-12-19 `.omc/artifacts/workbuddy-5.13.2`（1.8G 解包产物）按「先看清再处理」保留（客户端指纹跟版的静态取证素材）；2026-12-22 删宿主机临时目录 `wb-smoke5`/`wb-smoke5-src`/`wb-ref` 与容器 `wb-smoke5`；`.omc/plans/` 计划稿均被 `.gitignore` 覆盖、不入库。
 
