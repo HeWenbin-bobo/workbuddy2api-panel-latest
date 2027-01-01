@@ -76,10 +76,8 @@ func toolProbeFunction(name string) map[string]any {
 	}}
 }
 
-// searchAugment 探测→检索→注入。返回 nil body 表示没有可注入的内容（探测失败、模型没用
-// 搜索、检索全部失败），调用方按普通对话继续；prelude 是给 Anthropic 客户端回报的
-// server_tool_use / web_search_tool_result 块（Responses 侧暂不合成等价 output item）。
-// searchAugment 探测→检索→注入。err 用于政策拒绝，调用方不得降级成普通对话继续。
+// searchAugment 探测→检索→注入。普通失败按普通对话降级；政策拒绝经 err 返回，调用方不得继续执行。
+// 返回 body 与 Anthropic 服务端工具 prelude（server_tool_use / web_search_tool_result）。
 func (h *Handler) searchAugment(ctx context.Context, chat []byte, tool serverSearchTool) ([]byte, []any, error) {
 	// features.hosted_web_search_enabled=false：客户端声明了托管 web_search 也不探测/
 	// 不检索/不注入，直接按普通对话跑（探测轮每轮多打一次上游，issue #396）。
@@ -241,16 +239,6 @@ func (h *Handler) hostedProbe(ctx context.Context, obj map[string]any, msgs []an
 		return nil, nil, realm, bare, err
 	}
 	return toolCalls(msg, toolName), append(append([]any{}, msgs...), msg), usedRealm, bare, nil
-}
-
-func auxiliaryRealms(original, realm string) []string {
-	if strings.HasPrefix(original, "cn:") || strings.HasPrefix(original, "global:") {
-		return []string{realm}
-	}
-	if realm == "global" {
-		return []string{"global", "cn"}
-	}
-	return []string{"cn", "global"}
 }
 
 // toolResultMsg 探测轮里的一条工具结果（回填给模型看的那一半）。

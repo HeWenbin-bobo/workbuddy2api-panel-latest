@@ -374,6 +374,10 @@ func (s Site) HeadersForToken() map[string]string {
 	for k, v := range sentinelNo(true) {
 		h[k] = v
 	}
+	if s.Version == ClientVersionLinuxCN {
+		delete(h, "X-Device-Token")
+		h["X-Device-Token-Error"] = LinuxDeviceTokenError
+	}
 	return h
 }
 
@@ -389,6 +393,10 @@ func (s Site) HeadersForAccount(accessToken string) map[string]string {
 	}
 	if accessToken != "" {
 		h["Authorization"] = "Bearer " + accessToken
+	}
+	if s.Version == ClientVersionLinuxCN {
+		delete(h, "X-Device-Token")
+		h["X-Device-Token-Error"] = LinuxDeviceTokenError
 	}
 	return h
 }

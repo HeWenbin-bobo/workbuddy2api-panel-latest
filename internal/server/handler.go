@@ -2752,6 +2752,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		// 客户端 IP 按请求传递（PassthroughIP 开启时注入；消除共享字段竞态）。
 		attemptStarted := time.Now()
 		var hopTiming upstream.ChatTiming
+		originalRequestedEffort := hopTiming.RequestedEffort
 		// 按模型的首字节策略（upstream.model_header_timeout_seconds）需要当前模型名。
 		chatMeta.Model = curModel
 		// 11153 记忆：该模型拒过「工具结果后直接跟 user」的历史 → 出站前先补空
@@ -2810,7 +2811,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		st.prep, st.do = hopTiming.Prep, hopTiming.Do
 		st.effort = hopTiming.Effort
-		st.effortReq = hopTiming.RequestedEffort
+		st.effortReq = originalRequestedEffort
 		// 分类信封一次成型：upstream 已在错误路径返回 *upstream.Error（Kind +
 		// Retry-After 头解析）。传输层错误（非 *Error）走抖动换号分支；防御分支
 		// （terr 为 nil 但 status>=400，如 ErrNone 兜底）回落本地 Classify，双保险。

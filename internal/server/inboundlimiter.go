@@ -2,7 +2,6 @@
 package server
 
 import (
-	"context"
 	"math"
 	"net/http"
 	"strconv"
@@ -110,20 +109,6 @@ func (h *Handler) admitInboundChat(w http.ResponseWriter) (func(), bool) {
 		return nil, false
 	}
 	return release, true
-}
-
-func (h *Handler) admitInboundChatRequest(w http.ResponseWriter, r *http.Request) {
-	if release, ok := h.admitInboundChat(w); !ok {
-		return
-	} else {
-		defer release()
-	}
-	if admitted, _ := r.Context().Value(inboundChatAdmittedKey{}).(bool); admitted {
-		h.chatCompletions(w, r)
-		return
-	}
-	ctx := context.WithValue(r.Context(), inboundChatAdmittedKey{}, true)
-	h.chatCompletions(w, r.WithContext(ctx))
 }
 
 func (h *Handler) SetInboundChatLimit(c InboundChatLimitConfig) {

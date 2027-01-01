@@ -90,7 +90,42 @@ func TestMioraPoll401RefreshesTokenOnceAndRecovers(t *testing.T) {
 	}
 }
 
-// R4-A7 场景 3：非瞬时 4xx（400 INVALID_ARGUMENT）立即返回，不空重试 5 次也不 cancel 在跑任务。
+func TestMioraQueryVideoTaskRetriesTransientFailureOnceWithoutCancel(t *testing.T) {
+	noSleepMiora(t)
+	var calls, cancelCalls atomic.Int32
+	c := testClient(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/miora/v1/tasks/batch-get":
+			if calls.Add(1) == 1 {
+				return jsonResp(503, `{"code":503,"message":"temporary upstream busy"}`), nil
+			}
+			return jsonResp(200, `{"code":0,"data":{"tasks":[{"task_id":"task-query-1","status":"succeeded","artifacts":[{"url":"https://cos.tj-global.qq.com/x.png"}]}]}}`), nil
+		case "/miora/v1/tasks/task-query-1/cancel":
+			cancelCalls.Add(1)
+			return jsonResp(200, `{"code":0,"data":{}}`), nil
+		}
+		return jsonResp(200, `{"code":0,"data":{}}`), nil
+	})
+	a := &auth.Auth{UID: "m-query", AccessToken: "at", ExpiresAt: time.Now().Add(time.Hour).Unix(), Domain: "www.codebuddy.cn"}
+	state, _, err := c.MioraQueryVideoTask(context.Background(), a, "task-query-1")
+	if err != nil || state.Status != "succeeded" || calls.Load() != 2 || cancelCalls.Load() != 0 {
+		t.Fatalf("普通查询应同账号原地重试一次并恢复，state=%+v calls=%d cancel=%d err=%v", state, calls.Load(), cancelCalls.Load(), err)
+	}
+}
+
+func TestMioraQueryVideoTaskDoesNotRetryNonTransientRejection(t *testing.T) {
+	noSleepMiora(t)
+	var calls atomic.Int32
+	c := testClient(func(r *http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return jsonResp(http.StatusBadRequest, `{"error_code":"INVALID_ARGUMENT","message":"bad size"}`), nil
+	})
+	a := &auth.Auth{UID: "m-query-2", AccessToken: "at", ExpiresAt: time.Now().Add(time.Hour).Unix(), Domain: "www.codebuddy.cn"}
+	_, _, err := c.MioraQueryVideoTask(context.Background(), a, "task-query-2")
+	if err == nil || calls.Load() != 1 {
+		t.Fatalf("非瞬时 4xx 必须原样失败且不重试，calls=%d err=%v", calls.Load(), err)
+	}
+}
 func TestMioraPollNonTransient4xxStopsWithoutCancel(t *testing.T) {
 	noSleepMiora(t)
 	var batchCalls, cancelCalls atomic.Int32

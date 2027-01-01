@@ -45,3 +45,25 @@ func TestHeadersForStateLinuxCarriesDeviceTokenError(t *testing.T) {
 	}
 	_ = strings.Contains
 }
+
+func TestLinuxLoginTokenAndAccountCarrySameDeviceTokenError(t *testing.T) {
+	s := loginsite.ForRealm(loginsite.RealmCN).AsLinuxClient()
+	for name, h := range map[string]map[string]string{
+		"auth/token":    s.HeadersForToken(),
+		"login/account": s.HeadersForAccount("access-token"),
+	} {
+		if _, has := h["X-Device-Token"]; has {
+			t.Fatalf("%s linux 不应发 X-Device-Token", name)
+		}
+		if got := h["X-Device-Token-Error"]; got != loginsite.LinuxDeviceTokenError {
+			t.Fatalf("%s X-Device-Token-Error=%q want %q", name, got, loginsite.LinuxDeviceTokenError)
+		}
+	}
+	plain := loginsite.ForRealm(loginsite.RealmCN)
+	if _, has := plain.HeadersForToken()["X-Device-Token-Error"]; has {
+		t.Fatal("非 linux auth/token 不应新增 X-Device-Token-Error")
+	}
+	if _, has := plain.HeadersForAccount("access-token")["X-Device-Token-Error"]; has {
+		t.Fatal("非 linux login/account 不应新增 X-Device-Token-Error")
+	}
+}

@@ -145,6 +145,13 @@ func (c *Client) MioraQueryVideoTask(ctx context.Context, a *auth.Auth, taskID s
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	got, err := c.MioraBatchGet(ctx, a, []string{taskID})
+	if err != nil && mioraPollTransientError(err) && ctx.Err() == nil {
+		// 普通查询（非轮询）同样容忍一次瞬时抖动；只在原账号原地重查，
+		// 不换号、不重提、不取消上游任务。退避等待可被客户端取消中断。
+		if waitErr := sleepMioraPoll(ctx, 200*time.Millisecond); waitErr == nil {
+			got, err = c.MioraBatchGet(ctx, a, []string{taskID})
+		}
+	}
 	if err != nil {
 		// 网络超时/传输错误包装成非 404 的 *Error，避免上层把「查询抖动」误报成「任务不存在 404」
 		var ue *Error

@@ -1610,6 +1610,23 @@ var sleepMioraPoll = func(ctx context.Context, d time.Duration) error {
 	}
 }
 
+// mioraPollTransientError 判断查询失败是否可在同账号原地重查。
+// 仅传输层、5xx、429/408、软限流/排队；其它 4xx、401、内容/模型拒绝均非瞬时。
+func mioraPollTransientError(err error) bool {
+	var ue *Error
+	if !errors.As(err, &ue) {
+		return true
+	}
+	if ue.Kind == ErrSessionDead || ue.Status == http.StatusUnauthorized {
+		return false
+	}
+	if (ue.Status >= 400 && ue.Status < 500 && ue.Status != http.StatusTooManyRequests && ue.Status != http.StatusRequestTimeout &&
+		ue.Kind != ErrSoftRate && ue.Kind != ErrUpstreamBusy) || ue.Kind == ErrContentBlocked || ue.Kind == ErrModelMissing {
+		return false
+	}
+	return true
+}
+
 // MioraPollTask 用提交任务的同一账号轮询任务到终态（按 next_poll_after_ms 动态 sleep）。
 // submitSnapshot 非 nil 且已是终态时直接返回（batch-get 调用 0 次）。
 // timeout 为从调用起的总轮询超时；超时或 ctx 取消时尽力 cancel 止损。

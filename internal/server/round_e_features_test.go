@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -31,10 +32,17 @@ func TestChatBadImageStripsExactPartAndRetriesSameAccount(t *testing.T) {
 		}
 		return &http.Response{StatusCode: status, Header: http.Header{"Content-Type": []string{ct}}, Body: io.NopCloser(strings.NewReader(payload))}, nil
 	})}, ChatBaseCN: "https://fake.example", BillingBaseCN: "https://fake.example"}
+	policy := (&upstream.EffortPolicy{Enabled: true, DefaultEffort: "high", ClientPriority: true}).Normalized()
+	up.SetEffortPolicy(&policy)
 	p := testPoolWith(&auth.Auth{UID: "a", AccessToken: "at-a", ExpiresAt: 9999999999})
 	h := NewHandler(Config{Pool: p, Upstream: up, PromptMode: "passthrough"})
-	body := `{"model":"glm-5.2","stream":false,"messages":[{"role":"system","content":"help"},{"role":"user","content":[{"type":"text","text":"look"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},{"type":"image_url","image_url":{"url":"data:image/png;base64,BBBB"}}]}]}`
+	body := `{"model":"deepseek-v4.1-flash","stream":false,"messages":[{"role":"system","content":"help"},{"role":"user","content":[{"type":"text","text":"look"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}},{"type":"image_url","image_url":{"url":"data:image/png;base64,BBBB"}}]}]}`
 	rec := httptest.NewRecorder()
+	var logBuf bytes.Buffer
+	oldOut := chatLogOut
+	chatLogOut = &logBuf
+	withChatLog(t)
+	defer func() { chatLogOut = oldOut }()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(body)))
 	if rec.Code != 200 || len(bodies) != 2 || len(authz) != 2 || authz[0] != authz[1] {
 		t.Fatalf("want one same-account repair retry: code=%d calls=%d auth=%v body=%s", rec.Code, len(bodies), authz, rec.Body)
@@ -49,6 +57,9 @@ func TestChatBadImageStripsExactPartAndRetriesSameAccount(t *testing.T) {
 	}
 	if st, _ := p.Status("a"); st.Cooling || st.Disabled || st.ConsecutiveFails != 0 {
 		t.Fatalf("request-level image error must not penalize the account: %+v", st)
+	}
+	if line := logBuf.String(); strings.Contains(line, "effort=high") || !strings.Contains(line, "effort=- ->high") {
+		t.Fatalf("retry must preserve omitted client effort while allowing gateway default, log=%q", line)
 	}
 }
 

@@ -83,8 +83,8 @@ func (u *upHealth) record(status int, outcome string, ttfb time.Duration) {
 	if outcome == reqlog.OutcomeInterrupted || status == 499 || status == 0 {
 		return
 	}
-	okSample := status >= 200 && status < 300 && ttfb > 0
-	fail := status >= 500
+	okSample := status >= 200 && status < 300 && ttfb > 0 && outcome != reqlog.OutcomeStreamError
+	fail := status >= 500 || outcome == reqlog.OutcomeStreamError
 	if !okSample && !fail {
 		return
 	}

@@ -52,6 +52,24 @@ func TestUpstreamHealthFailRatioFires(t *testing.T) {
 	}
 }
 
+func TestUpstreamHealthCountsStreamErrorAsFailureNotRecovery(t *testing.T) {
+	now := time.Date(2026, 11, 9, 15, 0, 0, 0, time.Local)
+	h := newTestHealth(&now)
+	for i := 0; i < 7; i++ {
+		h.record(200, reqlog.OutcomeSuccess, time.Second)
+	}
+	for i := 0; i < 3; i++ {
+		h.record(200, reqlog.OutcomeStreamError, time.Second)
+	}
+	total, _, fails, _ := h.windowLocked(now.UnixNano() / int64(upHealthBucket))
+	if total != 10 || fails != 3 {
+		t.Fatalf("200 头后断流必须计入失败样本，total=%d fails=%d", total, fails)
+	}
+	if h.lastWarn.IsZero() {
+		t.Fatal("3/10 的流内失败应触发上游劣化告警")
+	}
+}
+
 // TestUpstreamHealthIgnoresInterrupted 499/中断一律不采样。
 //
 // 反向代价：这条松掉，用户随手点「停止」就能把慢比例和失败比例同时污染，
